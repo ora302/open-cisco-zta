@@ -12,7 +12,14 @@ on:
 
 jobs:
   test:
-    runs-on: macos-latest
+    name: macOS (cargo test)
+    # macos-latest is an arm64 image, and the hosted arm64 pool has cancelled
+    # every recent run with "job was not acquired by Runner of type hosted".
+    # That made this check red on every commit without compiling anything, and
+    # hid a real macOS build break. Pin the Intel image for a required gate;
+    # arm64 behaviour is covered by local runs.
+    runs-on: macos-15-intel
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
@@ -30,5 +37,16 @@ jobs:
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Run library tests
-        run: cargo test --lib --locked --features vendored-openssl
+      # All targets: the binary target has its own build breaks that --lib
+      # cannot see (main.rs, cli.rs, commands/*).
+      - name: Run unit tests (library and binary targets)
+        run: cargo test --locked --features vendored-openssl
+
+      # The release profile is a separate build: LTO, opt-level 3 and the
+      # panic strategy all change what compiles. Nothing else in the matrix
+      # builds a macOS release binary -- release.yml is tag-triggered and has
+      # no macOS job -- so a release-only break would reach a tag before
+      # anyone saw it. Building here also proves the arm64 self-contained
+      # linker path works, which the debug test build only partly covers.
+      - name: Build release binary
+        run: cargo build --release --locked --features vendored-openssl

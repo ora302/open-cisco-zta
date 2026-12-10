@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lib-tests:
-    name: cargo test --lib
+  windows-tests:
+    name: Windows (cargo test)
     # windows-latest keeps the test environment identical to the published
     # artifact: the CNG/TPM paths only compile under cfg(windows), and MSVC is
     # the toolchain release.yml builds with.
@@ -47,9 +47,50 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-test-
 
-      # --lib only: the integration probes under tests/ talk to real endpoints
-      # and are not part of the regression gate.
+      # All targets, not --lib: the binary target (main.rs, cli.rs, commands/*)
+      # is where several build breaks live, and --lib never compiled it.
+      # The integration probes are behind the `probes` feature and stay out.
       # --locked fails the job if Cargo.lock drifted from Cargo.toml.
       # vendored-openssl is required on Windows, where no system OpenSSL exists.
-      - name: Run library unit tests
-        run: cargo test --lib --locked --features vendored-openssl
+      - name: Run unit tests (library and binary targets)
+        run: cargo test --locked --features vendored-openssl
+
+      # Same reasoning as the macOS job: the release profile is a distinct
+      # build (LTO, opt-level 3, panic strategy), and release.yml only runs on
+      # tags. A release-only break would otherwise surface after the tag.
+      - name: Build release binary
+        run: cargo build --release --locked --features vendored-openssl
+
+  linux-tests:
+    name: Linux (cargo test + release build)
+    # Linux is the primary TUN platform and had no PR/push job at all: its first
+    # compile was release.yml, on a tag. System OpenSSL is enough here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-test-
+
+      - name: Run unit tests (library and binary targets)
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
