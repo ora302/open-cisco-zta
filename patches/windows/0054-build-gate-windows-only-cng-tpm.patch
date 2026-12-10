@@ -1,0 +1,448 @@
+From 2768c72d88b8ea4749733bda352f31de56b94ad9 Mon Sep 17 00:00:00 2001
+From: SkywardLab <41895712+SkywardLab@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 02:39:31 +0700
+Subject: [PATCH] fix(build): gate Windows-only CNG/TPM paths so macOS compiles
+
+The macOS target stopped compiling when the Windows transport, posture and renewal work landed: cdp.rs uses ring, server_policy implements a rustls verifier, and the Duo/TPM/CNG paths in enroll.rs, dpop.rs and the posture modules were referenced unconditionally even though their modules are Windows-only.
+
+Move ring to the shared dependencies, gate the rustls verifier and the CNG/TPM entry points behind cfg(target_os = "windows"), and add non-Windows stubs that fail with an actionable message. No Windows behavior changes: every gated path is unchanged there and the stubs are not compiled.
+
+Verified on macOS arm64: cargo test --lib --locked --features vendored-openssl (124 passed), cargo build --release --locked --features vendored-openssl, and a run --help smoke test. Windows was not re-run locally; reinstate this commit to roll back.
+---
+ AGENTS.md                          |  1 +
+ Cargo.toml                         |  5 ++--
+ src/cli.rs                         |  2 +-
+ src/commands/acme.rs               | 16 +++++++++--
+ src/commands/tpm.rs                | 16 ++++++++++-
+ src/control/auto_reauth.rs         | 13 ++++-----
+ src/control/enroll.rs              | 45 ++++++++++++++++++++++++++++++
+ src/crypto/dpop.rs                 | 32 +++++++++++++++++----
+ src/crypto/server_policy.rs        |  7 +++++
+ src/dataplane/posture_inventory.rs | 21 ++++++++++----
+ src/dataplane/posture_report.rs    | 24 ++++++++++++++++
+ src/dataplane/proxy_auth.rs        |  8 ++++--
+ 12 files changed, 162 insertions(+), 28 deletions(-)
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 0ec071a..222a8de 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -66,6 +66,7 @@ Several components interact with Cisco Secure Access cloud endpoints (`*.ztna.ss
+   - `tun` (`[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]`) is shared across Linux and Windows; `libc` and `foreign-types` are Linux-only (`[target.'cfg(target_os = "linux")'.dependencies]`); `schannel` is Windows-only (`[target.'cfg(target_os = "windows")'.dependencies]`, used by `load_windows_root_certs` to populate OpenSSL's trust store from the Windows `ROOT` certificate stores).
+   - Code in `src/net/tun_device.rs` and `src/net/sys_route.rs` is gated behind `#[cfg(any(target_os = "linux", target_os = "windows"))]` with OS-specific branches (`#[cfg(target_os = "linux")]` for `ip`/`resolvectl`/`firewall-cmd`, `#[cfg(target_os = "windows")]` for `netsh`/PowerShell NRPT) and non-Linux/Windows fallbacks (`#[cfg(not(any(target_os = "linux", target_os = "windows")))]`).
+   - Linux-specific privilege/system checks (`libc::geteuid()`, `/proc`, TPM2 PKCS#11) must remain gated behind `#[cfg(target_os = "linux")]`, while Windows TUN privilege checks verify elevated Administrator (`S-1-16-12288`) or SYSTEM (`S-1-16-16384`) mandatory level SIDs via `whoami /groups`.
++  - **Windows-only CNG/TPM/Duo code must be conditionally compiled:** modules such as `crypto::{cng_sign,tpm_sign,rustls_cng,schannel_identity}`, the Duo/TPM paths in `control/enroll.rs`, and the native posture signing in `dataplane/posture_report.rs` are behind `#[cfg(target_os = "windows")]`. Cross-platform callers need a `#[cfg(not(target_os = "windows"))]` stub returning an actionable error, not an unconditional import. `.github/workflows/macos.yml` builds and runs the library tests on macOS, so an ungated reference breaks CI.
+ - **Privilege Separation & Configuration Path Resolution (`src/config/mod.rs`, `src/control/system_check.rs`):**
+   - **`enroll` runs unprivileged:** `check_enroll_privileges` blocks running `enroll` under `root`/`sudo` (unless `--allow-root` is passed) because desktop browsers fail to launch or capture SSO cookies under root, and config files would become root-owned.
+   - **`run` under `sudo` resolves the real user's config:** When `sudo open-cisco-zta run` is executed on Linux, `ConfigManager::default_dir()` inspects `SUDO_USER` so that `/home/<SUDO_USER>/.config/open-cisco-zta` is used instead of `/root/.config/open-cisco-zta`. Preserve this behavior when modifying path resolution.
+diff --git a/Cargo.toml b/Cargo.toml
+index 2633dcd..687e9ca 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -55,6 +55,8 @@ p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+ rcgen = "0.13"
+ sha2 = "0.10"
+ base64 = "0.22"
++# SHA-1 for the CDP WebSocket handshake (macOS/Windows automated SSO).
++ring = "0.17"
+ 
+ h2 = "0.4"
+ http = "1.1"
+@@ -76,9 +78,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
+ [target.'cfg(target_os = "windows")'.dependencies]
+ schannel = "0.1"
+ tokio-schannel = "0.2"
+-# SHA-1 for the CDP WebSocket handshake used by `reauth` (already in the lock
+-# file through rustls; declared directly so the module can use it).
+-ring = "0.17"
+ # rustls + CNG signer: a TLS stack that bypasses the Windows Schannel TLS 1.3
+ # post-handshake failure against the Cisco ZPC proxy, while still using the
+ # official (TPM-protected, non-exportable) client certificate in place.
+diff --git a/src/cli.rs b/src/cli.rs
+index 583a1af..b57d974 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -323,7 +323,7 @@ pub(crate) enum Commands {
+         #[arg(long, default_value = "ocz-acme-account", help = "CNG key container name")]
+         container: String,
+ 
+-        #[arg(long, default_value = open_cisco_zta::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER, help = "CNG KSP provider name")]
++        #[arg(long, default_value = "Microsoft Platform Crypto Provider", help = "CNG KSP provider name")]
+         provider: String,
+ 
+         #[arg(long, help = "Create the key in machine scope (visible to the SYSTEM service)")]
+diff --git a/src/commands/acme.rs b/src/commands/acme.rs
+index 78285e8..998cca8 100644
+--- a/src/commands/acme.rs
++++ b/src/commands/acme.rs
+@@ -344,9 +344,7 @@ pub(crate) async fn cmd_acme_renew(
+                 .to_string();
+             let provider = key_provider_override
+                 .map(str::to_string)
+-                .unwrap_or_else(|| {
+-                    open_cisco_zta::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER.to_string()
+-                });
++                .unwrap_or_else(|| "Microsoft Platform Crypto Provider".to_string());
+             (der, device_id, container, provider)
+         }
+         None => {
+@@ -619,6 +617,7 @@ fn identifier_drift(
+     drift
+ }
+ 
++#[cfg(target_os = "windows")]
+ pub(crate) async fn cmd_acme_create_key(
+     container: &str,
+     provider: &str,
+@@ -655,6 +654,17 @@ pub(crate) async fn cmd_acme_create_key(
+     Ok(())
+ }
+ 
++#[cfg(not(target_os = "windows"))]
++pub(crate) async fn cmd_acme_create_key(
++    _container: &str,
++    _provider: &str,
++    _machine: bool,
++    _force: bool,
++) -> Result<()> {
++    anyhow::bail!("creating a persisted CNG key is only available on Windows")
++}
++
++#[cfg(target_os = "windows")]
+ fn hex_prefix(bytes: &[u8], n: usize) -> String {
+     bytes
+         .iter()
+diff --git a/src/commands/tpm.rs b/src/commands/tpm.rs
+index c8059dd..0cc4535 100644
+--- a/src/commands/tpm.rs
++++ b/src/commands/tpm.rs
+@@ -1,7 +1,11 @@
+-use anyhow::{Context, Result};
++#[cfg(target_os = "windows")]
++use anyhow::Context;
++use anyhow::Result;
++#[cfg(target_os = "windows")]
+ use std::fs;
+ use std::path::PathBuf;
+ 
++#[cfg(target_os = "windows")]
+ pub(crate) async fn cmd_tpm_create_key(
+     out_dir: PathBuf,
+     suffix: Option<String>,
+@@ -59,3 +63,13 @@ pub(crate) async fn cmd_tpm_create_key(
+     println!("    certificate, and a device that never enrolled officially is normally rejected.");
+     Ok(())
+ }
++
++#[cfg(not(target_os = "windows"))]
++pub(crate) async fn cmd_tpm_create_key(
++    _out_dir: PathBuf,
++    _suffix: Option<String>,
++    _force: bool,
++    _sign_test: bool,
++) -> Result<()> {
++    anyhow::bail!("creating a TPM-resident key is only available on Windows")
++}
+diff --git a/src/control/auto_reauth.rs b/src/control/auto_reauth.rs
+index b6129af..6c2ce8d 100644
+--- a/src/control/auto_reauth.rs
++++ b/src/control/auto_reauth.rs
+@@ -618,17 +618,16 @@ mod tests {
+         assert!(gate.ready(at(5 * 60)));
+     }
+ 
++    #[cfg(target_os = "windows")]
+     #[test]
+     fn quoting_matches_commandline_to_argv_rules() {
+-        #[cfg(target_os = "windows")]
+-        {
+-            assert_eq!(win::quote("plain"), "plain");
+-            assert_eq!(win::quote("a b"), "\"a b\"");
+-            assert_eq!(win::quote(r#"a"b"#), "\"a\\\"b\"");
+-            assert_eq!(win::quote(r"C:\path\"), r"C:\path\");
+-        }
++        assert_eq!(win::quote("plain"), "plain");
++        assert_eq!(win::quote("a b"), "\"a b\"");
++        assert_eq!(win::quote(r#"a"b"#), "\"a\\\"b\"");
++        assert_eq!(win::quote(r"C:\path\"), r"C:\path\");
+     }
+ 
++    #[cfg(target_os = "windows")]
+     #[test]
+     fn command_line_starts_with_the_exe() {
+         let line = win::build_command_line(
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index 2aadc95..9308a33 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -621,6 +621,7 @@ impl EnrollmentService {
+     ///
+     /// Without this step `dhaEnrollDone` fails with `500 "404 response from
+     /// DUO"` because the txid has no device registered on the Duo side.
++    #[cfg(target_os = "windows")]
+     pub async fn register_duo_device(
+         &self,
+         org_id: &str,
+@@ -1099,6 +1100,7 @@ impl EnrollmentService {
+     /// header {typ: JWT, alg: ES256, kid: "2019-01-01", x5c: [leaf, ...]},
+     /// payload {"token": <challenge token>}, ES256 signature via the client
+     /// certificate CNG key.
++    #[cfg(target_os = "windows")]
+     pub fn build_renewal_jwt(
+         token: &str,
+         x5c: &[String],
+@@ -1130,6 +1132,7 @@ impl EnrollmentService {
+     /// Renewal-mode ACME issuance against an existing (official) enrollment:
+     /// same order flow, but answers the `ztna-renew` challenge with the
+     /// certificate-key-signed renewal JWT (see respond_challenge_renewal).
++    #[cfg(target_os = "windows")]
+     pub async fn issue_certificate_renewal(
+         &self,
+         acme_dir_url: &str,
+@@ -1408,6 +1411,7 @@ fn resolve_computer_key() -> Result<(Vec<u8>, Vec<u8>)> {    const DUO_KEYS_DIR:
+ /// (`ExportTpmEcdsaPublicKeyAsCng` → `ExportCngPublicKeyAsAsn1Der` →
+ /// `ExportDerKeyAsPem`). The result is what `SseRegistrationData.DevicePublicKey`
+ /// carries (a `string`, per the field signature `06 0e`).
++#[cfg(target_os = "windows")]
+ fn tpm_pubkey_pem(pub_blob: &[u8]) -> Result<String> {
+     let u16_at = |i: usize| -> Result<u16> {
+         if i + 2 > pub_blob.len() {
+@@ -1501,6 +1505,47 @@ fn tpm_pubkey_pem(pub_blob: &[u8]) -> Result<String> {
+     Ok(pem)
+ }
+ 
++/// Non-Windows stubs for the official-client (TPM/CNG) flows. They keep the
++/// command surface compiling everywhere and fail at the call site with an
++/// actionable message instead of a missing-method error.
++#[cfg(not(target_os = "windows"))]
++impl EnrollmentService {
++    pub async fn register_duo_device(
++        &self,
++        _org_id: &str,
++        _init_jwt: &str,
++        _dha_base_url: &str,
++        _base_dir: &Path,
++        _reg_sig_mode: &str,
++        _reg_sig_key: &str,
++    ) -> Result<String> {
++        bail!("Duo device registration (TPM/CNG) is only available on Windows")
++    }
++
++    pub fn build_renewal_jwt(
++        _token: &str,
++        _x5c: &[String],
++        _key_container: &str,
++    ) -> Result<String> {
++        bail!("certificate renewal with the CNG key is only available on Windows")
++    }
++
++    pub async fn issue_certificate_renewal(
++        &self,
++        _acme_dir_url: &str,
++        _device_id: &str,
++        _enrollment_id: &str,
++        _san_map: &HashMap<String, String>,
++        _dpop: &DpopSigner,
++        _key_container: &str,
++        _x5c: &[String],
++        _output_dir: &Path,
++        _challenge_type: &str,
++    ) -> Result<()> {
++        bail!("certificate renewal with the CNG key is only available on Windows")
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/crypto/dpop.rs b/src/crypto/dpop.rs
+index 0ba6713..0afed3e 100644
+--- a/src/crypto/dpop.rs
++++ b/src/crypto/dpop.rs
+@@ -1,4 +1,6 @@
+-use anyhow::{Context, Result};
++#[cfg(windows)]
++use anyhow::Context;
++use anyhow::Result;
+ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+ use base64::Engine;
+ use p256::ecdsa::signature::Signer;
+@@ -112,6 +114,18 @@ impl DpopSigner {
+         Self::from_cng_parts(key_name, provider, &x, &y)
+     }
+ 
++    /// Non-Windows stub: official-client renewal signs through CNG, which only
++    /// exists on Windows. Fail at the call site instead of at link time.
++    #[cfg(not(windows))]
++    pub fn from_cng(_key_name: &str) -> Result<Self> {
++        anyhow::bail!("CNG-backed DPoP signing is only available on Windows")
++    }
++
++    #[cfg(not(windows))]
++    pub fn from_cng_prov(_key_name: &str, _provider: &str) -> Result<Self> {
++        anyhow::bail!("CNG-backed DPoP signing is only available on Windows")
++    }
++
+     #[cfg(windows)]
+     fn from_cng_parts(key_name: &str, provider: &str, x: &[u8], y: &[u8]) -> Result<Self> {
+         let jwk = JwkEcKey {
+@@ -432,10 +446,18 @@ impl DpopSigner {
+         let signing_input = format!("{}.{}", header_b64, claims_b64);
+ 
+         let raw_sig: Vec<u8> = if let Some(ext) = &self.external {
+-            use sha2::Digest as _;
+-            let digest = Sha256::digest(signing_input.as_bytes());
+-            crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov(&ext.key_name, &digest, &ext.provider)
+-                .context("CNG DPoP signature failed")?
++            #[cfg(windows)]
++            {
++                use sha2::Digest as _;
++                let digest = Sha256::digest(signing_input.as_bytes());
++                crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov(&ext.key_name, &digest, &ext.provider)
++                    .context("CNG DPoP signature failed")?
++            }
++            #[cfg(not(windows))]
++            {
++                let _ = ext;
++                anyhow::bail!("CNG DPoP signing is only available on Windows")
++            }
+         } else {
+             let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
+             signature.to_bytes().to_vec()
+diff --git a/src/crypto/server_policy.rs b/src/crypto/server_policy.rs
+index b282559..4593461 100644
+--- a/src/crypto/server_policy.rs
++++ b/src/crypto/server_policy.rs
+@@ -16,10 +16,14 @@
+ //! additive.
+ 
+ use anyhow::{bail, Context, Result};
++#[cfg(target_os = "windows")]
+ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
++#[cfg(target_os = "windows")]
+ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
++#[cfg(target_os = "windows")]
+ use rustls::{DigitallySignedStruct, SignatureScheme};
+ use sha2::Digest;
++#[cfg(target_os = "windows")]
+ use std::sync::Arc;
+ 
+ /// What to check on top of the default WebPKI validation.
+@@ -181,18 +185,21 @@ pub fn spki_sha256_b64(der: &[u8]) -> Result<String> {
+ }
+ 
+ /// Wraps the WebPKI verifier: PKI first, then our policy.
++#[cfg(target_os = "windows")]
+ #[derive(Debug)]
+ pub struct PolicyVerifier {
+     inner: Arc<dyn ServerCertVerifier>,
+     policy: ServerCertPolicy,
+ }
+ 
++#[cfg(target_os = "windows")]
+ impl PolicyVerifier {
+     pub fn new(inner: Arc<dyn ServerCertVerifier>, policy: ServerCertPolicy) -> Self {
+         Self { inner, policy }
+     }
+ }
+ 
++#[cfg(target_os = "windows")]
+ impl ServerCertVerifier for PolicyVerifier {
+     fn verify_server_cert(
+         &self,
+diff --git a/src/dataplane/posture_inventory.rs b/src/dataplane/posture_inventory.rs
+index b5d631d..7873e9f 100644
+--- a/src/dataplane/posture_inventory.rs
++++ b/src/dataplane/posture_inventory.rs
+@@ -1030,12 +1030,21 @@ pub fn collect() -> Inventory {
+         product_id: system_product_id(),
+         os_version: os_version(),
+         os_edition: os_edition_label(&os_edition_id()),
+-        os_display_version: reg_string(
+-            HKLM_WOW64_64KEY,
+-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+-            "DisplayVersion",
+-        )
+-        .unwrap_or_default(),
++        os_display_version: {
++            #[cfg(target_os = "windows")]
++            {
++                reg_string(
++                    HKLM_WOW64_64KEY,
++                    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
++                    "DisplayVersion",
++                )
++                .unwrap_or_default()
++            }
++            #[cfg(not(target_os = "windows"))]
++            {
++                String::new()
++            }
++        },
+         is_windows_server: is_windows_server(),
+         is_virtual_machine: is_virtual_machine(),
+         is_encryption_enabled: is_encryption_enabled().unwrap_or(false),
+diff --git a/src/dataplane/posture_report.rs b/src/dataplane/posture_report.rs
+index d8744c2..23d5028 100644
+--- a/src/dataplane/posture_report.rs
++++ b/src/dataplane/posture_report.rs
+@@ -350,6 +350,30 @@ fn local_timestamp_string() -> String {
+     String::new()
+ }
+ 
++// Native posture signing reads the Duo computer key and CNG/TMP stores, so it
++// is Windows-only. These stubs keep the module compiling on macOS/Linux and
++// make an accidental call fail with a clear message.
++#[cfg(not(target_os = "windows"))]
++fn sign_payload(
++    _signer: Option<&Path>,
++    _privkey: &Path,
++    _pubkey: &Path,
++    _payload_b64: &str,
++    _mode: &str,
++) -> Result<(String, &'static str)> {
++    anyhow::bail!("native posture signing is only implemented on Windows")
++}
++
++#[cfg(not(target_os = "windows"))]
++fn resolve_signer(_base_dir: &Path) -> Option<PathBuf> {
++    None
++}
++
++#[cfg(not(target_os = "windows"))]
++fn resolve_keys(_device_key_id: &str) -> Result<(PathBuf, PathBuf)> {
++    anyhow::bail!("native posture signing is only implemented on Windows")
++}
++
+ /// Runs exactly one attestation POST (CLI entry point, `posture-post`).
+ ///
+ /// This is the direct, dependency-free replacement for the DHA.SSE.Trigger
+diff --git a/src/dataplane/proxy_auth.rs b/src/dataplane/proxy_auth.rs
+index 87d4f55..3dc567b 100644
+--- a/src/dataplane/proxy_auth.rs
++++ b/src/dataplane/proxy_auth.rs
+@@ -327,7 +327,9 @@ pub async fn exchange_auth_code(
+         #[cfg(not(target_os = "windows"))]
+         {
+             let _ = (&mode, &ua, &content_type, &body_str, &path, &request_id, &enrollment);
+-            anyhow::bail!("SSO token exchange requires the Windows CNG identity path")
++            Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
++                "SSO token exchange requires the Windows CNG identity path"
++            ))
+         }
+     })
+     .await
+@@ -443,7 +445,9 @@ pub async fn probe_grant(
+         #[cfg(not(target_os = "windows"))]
+         {
+             let _ = (&path_owned, &host_owned, &body_str, &request_id, &enrollment);
+-            anyhow::bail!("token grant probe requires the Windows CNG identity path")
++            Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
++                "token grant probe requires the Windows CNG identity path"
++            ))
+         }
+     })
+     .await
+-- 
+2.55.0.windows.3
+

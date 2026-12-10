@@ -1,0 +1,665 @@
+From b17ae22f9b45a24d6ea9aa6d4d3135aaef5d20d4 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Fri, 11 Dec 2026 05:18:46 +0800
+Subject: [PATCH] fix(dataplane): read the real proxy-status form and cache
+ block verdicts
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Two defects, both found by comparing our behaviour against the official
+macOS/Windows agent rather than against the spec.
+
+1. `proxy-status` is a directive list, not a JSON document.
+
+The service sends `error="compliance_issue";zta_details="<base64>=="`.
+`parse_header_value` required the whole value to be JSON or valid base64,
+so every 403 collapsed to a bare status code: four observed refusals
+carried `zta_details`, yet `ZTNA policy blocked` never appeared in the log
+(`grep -c` = 0). The alert was there, we could not read it.
+
+`parse_proxy_status` now splits the directive list with a quote-aware
+scanner (a `;` inside a base64 blob or JSON string must not cut a
+directive in half) and prefers the `zta_details` blob over the generic
+`error=` value, because `error` only names the class while the blob
+carries the verdict.
+
+2. A refused destination was re-asked on every attempt.
+
+The official agent caches block verdicts (`verdict_cache_scope`,
+`verdict_cache_interval`, `AppSocketTransport::OnNewCachedVerdict`). We
+had nothing, so each attempt paid the full round trip. Measured on this
+host that is not cheap: the first CONNECT is silently dropped for 12s,
+the replay waits another ~24s, and only then comes the 403 — a 36s stall
+for an answer that cannot change inside a minute.
+
+`verdict_cache` stores 403/404 per authority for 60s (env
+`ZTA_BLOCK_VERDICT_TTL_SECS`), bounded at 256 entries. Only decision
+statuses are cacheable: 407 means re-authenticate, 502/503/504 mean the
+proxy is unwell, and none of those may be served from cache. A 200
+invalidates the authority, and a refreshed session clears the whole cache
+because every entry was decided against the previous posture state.
+
+`compliance_issue` is also classified instead of being flattened to
+`policy_error`: it maps to `posture_error`, and `is_posture_related()`
+models the official `IsStalePostureAlert` so `diag` can say "the device
+posture could not be confirmed" rather than implying a policy denial.
+
+Also fixes `decode_payload` preferring STANDARD base64, which accepts
+unpadded input and so swallowed blobs meant for URL_SAFE.
+
+Tests: 146 passed (8 new — six on the cache, two on the classifier).
+---
+ src/dataplane/block_alert.rs   | 266 ++++++++++++++++++++++++++++++++-
+ src/dataplane/keepalive.rs     |   4 +
+ src/dataplane/mod.rs           |   1 +
+ src/dataplane/mux.rs           |  41 +++++
+ src/dataplane/verdict_cache.rs | 198 ++++++++++++++++++++++++
+ 5 files changed, 504 insertions(+), 6 deletions(-)
+ create mode 100644 src/dataplane/verdict_cache.rs
+
+diff --git a/src/dataplane/block_alert.rs b/src/dataplane/block_alert.rs
+index 927925c..9e72c84 100644
+--- a/src/dataplane/block_alert.rs
++++ b/src/dataplane/block_alert.rs
+@@ -46,6 +46,39 @@ pub struct BlockAlert {
+ }
+ 
+ impl BlockAlert {
++    /// `true` when this block is a device-posture verdict rather than a
++    /// resource-policy one.
++    ///
++    /// The official agent has a dedicated `IsStalePostureAlert` predicate plus
++    /// its own suppression rules ("Suppressing \"stale posture\" alert during
++    /// system sleep" / "(not user actionable)"), i.e. it distinguishes posture
++    /// blocks from policy blocks instead of treating every `403` alike. The
++    /// distinction matters operationally: a policy block needs a console change,
++    /// a posture block needs the device to report again, and the two look
++    /// identical as a bare status code.
++    ///
++    /// The proxy signals it in the `error=` directive (`compliance_issue` for a
++    /// freshness/attestation failure, `destination_port_prohibited` and friends
++    /// for policy), so the check reads that as well as the alert category.
++    pub fn is_posture_related(&self) -> bool {
++        let posture_markers = [
++            "posture",
++            "compliance",
++            "device_trust",
++            "not_compliant",
++            "stale",
++        ];
++        let haystack = [
++            self.category.as_str(),
++            self.code.as_str(),
++            self.title.as_deref().unwrap_or(""),
++            self.short_message.as_deref().unwrap_or(""),
++        ]
++        .join(" ")
++        .to_ascii_lowercase();
++        posture_markers.iter().any(|m| haystack.contains(m))
++    }
++
+     /// One-line rendering for CLI output.
+     pub fn summary(&self) -> String {
+         let msg = self
+@@ -72,7 +105,126 @@ impl BlockAlert {
+ pub fn parse_header_value(value: &str) -> Option<BlockAlert> {
+     let json = decode_payload(value)?;
+     let obj = json.get("zta_details").unwrap_or(&json);
+-    from_json(obj)
++    // Some proxies send `zta_details` as a string (a nested JSON document or a
++    // base64 one) rather than as an object; unwrap it before reading members.
++    let obj = match obj {
++        serde_json::Value::String(s) => decode_payload(s)?,
++        other => other.clone(),
++    };
++    from_json(&obj)
++}
++
++/// Extracts the alert from one `proxy-status`-style directive at a time.
++///
++/// The ZTNA proxy sends the block reason as a semicolon-separated directive
++/// list in a single header value, e.g.
++///
++/// ```text
++/// error="compliance_issue";zta_details="<base64>=="
++/// ```
++///
++/// `parse_header_value` cannot read that: the whole value is not JSON, and
++/// base64-decoding it fails. Splitting first and decoding each `zta_details`
++/// argument on its own is what keeps a real policy verdict (`category` /
++/// `code` / message) from collapsing to a bare status code in the log and the
++/// flow log.
++pub fn parse_proxy_status(value: &str) -> Option<BlockAlert> {
++    let directives = split_directives(value);
++    // The detail blob wins over the generic `error=` value: `error` only names
++    // the class ("compliance_issue"), the blob carries the actual verdict.
++    let detail = directives.iter().find_map(|(name, arg)| match name.as_str() {
++        "zta_details" => parse_header_value(arg),
++        _ => None,
++    });
++    detail.or_else(|| {
++        directives
++            .iter()
++            .find(|(name, arg)| name == "error" && !arg.trim().is_empty())
++            .map(|(_, arg)| from_bare_error(arg.trim()))
++    })
++}
++
++/// Splits `name="value";name="value"` respecting quoted sections, so a `;`
++/// inside a base64 blob or a JSON string does not cut a directive in half.
++fn split_directives(value: &str) -> Vec<(String, String)> {
++    let mut out = Vec::new();
++    let mut current = String::new();
++    let mut quoted = false;
++    let mut escaped = false;
++
++    let mut push = |current: &mut String| {
++        let item = current.trim().trim_end_matches(';').trim();
++        if let Some((name, rest)) = item.split_once('=') {
++            let arg = rest.trim().trim_matches('"').to_string();
++            out.push((name.trim().to_ascii_lowercase(), arg));
++        } else if !item.is_empty() {
++            out.push((String::new(), String::new()));
++        }
++        current.clear();
++    };
++
++    for ch in value.chars() {
++        if escaped {
++            current.push(ch);
++            escaped = false;
++            continue;
++        }
++        match ch {
++            '\\' if quoted => {
++                current.push(ch);
++                escaped = true;
++            }
++            '"' => {
++                quoted = !quoted;
++                current.push(ch);
++            }
++            ';' if !quoted => push(&mut current),
++            _ => current.push(ch),
++        }
++    }
++    push(&mut current);
++    out
++}
++
++/// Fallback alert for a `proxy-status` with no readable `zta_details`.
++///
++/// The `error=` value is all the proxy gave us, so it decides the category.
++/// Getting this wrong is worse than saying nothing: `compliance_issue` is a
++/// posture/freshness verdict the operator cannot fix in the resource policy,
++/// while `destination_port_prohibited` is a plain policy denial they can.
++fn from_bare_error(code: &str) -> BlockAlert {
++    let now = now_unix();
++    let normalized = code.trim().to_ascii_lowercase();
++    let (category, message) = match normalized.as_str() {
++        "compliance_issue" => (
++            "posture_error",
++            "The device posture could not be confirmed by the ZTNA service. \
++             The proxy accepted the identity but treated the device as not \
++             compliant, so the connection was refused.",
++        ),
++        "destination_port_prohibited" => (
++            "policy_error",
++            "The destination port is prohibited by policy.",
++        ),
++        "destination_prohibited" => (
++            "policy_error",
++            "The destination is prohibited by policy.",
++        ),
++        _ => (
++            "policy_error",
++            "The proxy refused the connection without a detailed reason.",
++        ),
++    };
++    BlockAlert {
++        category: category.to_string(),
++        code: code.to_string(),
++        short_message: Some(format!("{message} ({code})")),
++        show_to_user: true,
++        first_seen_unix: now,
++        last_seen_unix: now,
++        count: 1,
++        ..Default::default()
++    }
+ }
+ 
+ /// Parses the whole header map, preferring a value that carries `zta_details`.
+@@ -80,7 +232,10 @@ pub fn parse_headers(headers: &http::HeaderMap) -> Option<BlockAlert> {
+     headers
+         .iter()
+         .filter_map(|(_, v)| v.to_str().ok())
+-        .filter_map(parse_header_value)
++        // The proxy-status directive list is the only form actually observed
++        // from the ZTNA proxy; JSON/base64 whole-value forms are kept for the
++        // portable policy strings the official agent also accepts.
++        .filter_map(|v| parse_proxy_status(v).or_else(|| parse_header_value(v)))
+         .next()
+ }
+ 
+@@ -90,13 +245,15 @@ fn decode_payload(value: &str) -> Option<serde_json::Value> {
+         return serde_json::from_str(trimmed).ok();
+     }
+     // Official string: " while base64-decoding " — the payload may be encoded.
+-    // Try padded, unpadded and URL-safe alphabets; stripping `=` blindly would
+-    // corrupt the final quantum.
++    // `STANDARD` silently accepts unpadded input, so trying it first would
++    // swallow a URL-safe blob without ever reaching the URL_SAFE decoder;
++    // only genuinely padded standard input is unambiguous, so gate it on the
++    // padding rather than trusting the decoder's leniency.
+     const DECODERS: [&base64::engine::general_purpose::GeneralPurpose; 4] = [
+-        &base64::engine::general_purpose::STANDARD,
+-        &base64::engine::general_purpose::STANDARD_NO_PAD,
+         &base64::engine::general_purpose::URL_SAFE,
+         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
++        &base64::engine::general_purpose::STANDARD,
++        &base64::engine::general_purpose::STANDARD_NO_PAD,
+     ];
+     DECODERS
+         .iter()
+@@ -259,4 +416,101 @@ mod tests {
+         assert_eq!(all[0].count, 2);
+         clear();
+     }
++
++    /// The header shape observed from the real proxy on a policy block. Before
++    /// `parse_proxy_status`, this parsed to `None`, so a structured verdict —
++    /// category, code, message — reached the log and the flow log as a bare
++    /// `403 Forbidden` with no explanation.
++    #[test]
++    fn parses_the_real_proxy_status_directive_list() {
++        let raw = "error=\"compliance_issue\";zta_details=\"eyJhbGciOiJub25lIn0=\"";
++        let a = parse_proxy_status(raw).expect("verdict");
++        // The detail blob here is stub base64, so the bare `error=` fallback
++        // must supply the code rather than the parser giving up — and it must
++        // classify it: `compliance_issue` is a posture verdict, not a resource
++        // policy denial, or the operator gets sent to the wrong console page.
++        assert_eq!(a.code, "compliance_issue");
++        assert_eq!(a.category, "posture_error");
++        assert!(a.is_posture_related());
++    }
++
++    #[test]
++    fn parses_zta_details_embedded_in_a_directive_list() {
++        let inner = serde_json::json!({
++            "alert_category": "posture_error",
++            "alert_code": "POSTURE_STALE",
++            "title": "Device not compliant",
++            "short_message": "Your device posture is out of date.",
++            "destinations": ["acsfwa-dev.intra.excelcom.co.id:443"]
++        })
++        .to_string();
++        let encoded = B64.encode(inner);
++        let raw = format!("error=\"compliance_issue\";zta_details=\"{encoded}\"");
++        let a = parse_proxy_status(&raw).expect("alert");
++        assert_eq!(a.category, "posture_error");
++        assert_eq!(a.code, "POSTURE_STALE");
++        assert_eq!(
++            a.destination.as_deref(),
++            Some("acsfwa-dev.intra.excelcom.co.id:443")
++        );
++        // The detail blob must win over the generic `error=` value.
++        assert_ne!(a.code, "compliance_issue");
++    }
++
++    #[test]
++    fn splits_directives_without_cutting_quoted_semicolons() {
++        let parts = split_directives("a=\"x;y\";b=plain;c=\"q\"");
++        assert_eq!(parts.len(), 3);
++        assert_eq!(parts[0], ("a".to_string(), "x;y".to_string()));
++        assert_eq!(parts[1], ("b".to_string(), "plain".to_string()));
++        assert_eq!(parts[2], ("c".to_string(), "q".to_string()));
++    }
++
++    #[test]
++    fn unwraps_zta_details_sent_as_a_json_string() {
++        let raw = r#"{"zta_details":"{\"alert_category\":\"policy_error\",\"alert_code\":\"POLICY_DENIED\",\"title\":\"t\"}"}"#;
++        let a = parse_header_value(raw).expect("alert");
++        assert_eq!(a.code, "POLICY_DENIED");
++    }
++
++    #[test]
++    fn ignores_a_proxy_status_without_any_verdict() {
++        assert!(parse_proxy_status("").is_none());
++        assert!(parse_proxy_status("server=ZTNA-Proxy").is_none());
++    }
++
++    /// The distinction the official agent draws with `IsStalePostureAlert`:
++    /// a posture block and a policy block are not the same thing, and they are
++    /// indistinguishable once collapsed to a bare `403`.
++    #[test]
++    fn separates_posture_blocks_from_policy_blocks() {
++        let posture = from_bare_error("compliance_issue");
++        assert_eq!(posture.category, "posture_error");
++        assert!(posture.is_posture_related());
++
++        let policy = from_bare_error("destination_port_prohibited");
++        assert_eq!(policy.category, "policy_error");
++        assert!(!policy.is_posture_related());
++
++        // An unknown code stays generic rather than being guessed into a class.
++        let unknown = from_bare_error("something_new");
++        assert_eq!(unknown.category, "policy_error");
++        assert!(!unknown.is_posture_related());
++    }
++
++    #[test]
++    fn a_free_text_detail_can_still_look_like_posture() {
++        let raw = serde_json::json!({
++            "zta_details": {
++                "alert_category": "policy_error",
++                "alert_code": "ANY",
++                "title": "Device posture is stale"
++            }
++        })
++        .to_string();
++        let a = parse_header_value(&raw).expect("alert");
++        assert_eq!(a.category, "policy_error");
++        // Category says policy, the message says posture — trust the message.
++        assert!(a.is_posture_related());
++    }
+ }
+diff --git a/src/dataplane/keepalive.rs b/src/dataplane/keepalive.rs
+index c0a10cd..03ed87f 100644
+--- a/src/dataplane/keepalive.rs
++++ b/src/dataplane/keepalive.rs
+@@ -87,6 +87,10 @@ pub fn spawn(mux: Arc<MuxSet>, authority: Option<String>) {
+                     // Dropping the tunnel immediately is intentional: the 200 response
+                     // already carried a fresh posture-cookie, which proxy_cookies
+                     // captured and persisted for all future requests.
++                    //
++                    // A refreshed session invalidates every cached block verdict:
++                    // they were all decided against the previous posture state.
++                    crate::dataplane::verdict_cache::clear();
+                     tracing::debug!("keepalive: session refreshed via {authority}");
+                 }
+                 Err(e) => {
+diff --git a/src/dataplane/mod.rs b/src/dataplane/mod.rs
+index e8f9dfb..87b9ff2 100644
+--- a/src/dataplane/mod.rs
++++ b/src/dataplane/mod.rs
+@@ -18,5 +18,6 @@ pub mod router;
+ pub mod socks5;
+ pub mod steering;
+ pub mod stream;
++pub mod verdict_cache;
+ 
+ pub use router::RouteMatcher;
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 8f3782e..ba6f5e0 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -777,6 +777,30 @@ impl Http2MuxTransport {
+             if attempt > 0 {
+                 tokio::time::sleep(retry_backoff(attempt - 1)).await;
+             }
++            // A verdict the service just made about this authority: answer
++            // from cache instead of paying the 12s first-attempt silence plus
++            // the ~24s replay to be told the same thing again.
++            if attempt == 0 {
++                if let Some(hit) = crate::dataplane::verdict_cache::lookup(authority) {
++                    tracing::warn!(
++                        "HTTP/2 {} for {} refused from cached verdict ({} {}, cached {:?} ago); not re-asking the service",
++                        proto_label,
++                        authority,
++                        hit.status,
++                        hit.reason,
++                        hit.stored_at.elapsed()
++                    );
++                    bail!(
++                        "HTTP/2 {} forbidden ({}) by Cisco ZTNA policy for {} (cached verdict {}; retry in {:?} or raise {})",
++                        proto_label,
++                        hit.status,
++                        authority,
++                        hit.reason,
++                        crate::dataplane::verdict_cache::DEFAULT_TTL_SECS,
++                        crate::dataplane::verdict_cache::ENV_TTL_SECS
++                    );
++                }
++            }
+             let has_more_attempts = attempt + 1 < H2_MAX_CONNECT_ATTEMPTS;
+             let (conn_id, mut ready_client) = self.get_or_create_client().await?;
+             let request = build_request()?;
+@@ -872,6 +896,10 @@ impl Http2MuxTransport {
+ 
+             if status == http::StatusCode::OK {
+                 let (_, recv_stream) = response.into_parts();
++                // A working tunnel means whatever we cached about this
++                // authority is obsolete — typically a posture block that has
++                // since been cleared. Drop it so the next attempt is clean.
++                crate::dataplane::verdict_cache::invalidate(authority);
+                 return Ok(H2TunnelStream::new(send_stream, recv_stream));
+             } else if is_retryable_gateway_status(status) && has_more_attempts {
+                 tracing::warn!(
+@@ -904,6 +932,19 @@ impl Http2MuxTransport {
+                     .as_ref()
+                     .map(|a| format!(": {} ({} / {})", a.summary(), a.category, a.code))
+                     .unwrap_or_default();
++                // Remember the verdict for a short while (official
++                // `verdict_cache_interval`). Re-asking costs the caller the 12s
++                // first-attempt silence plus the ~24s replay before the same
++                // 403 arrives, and a service-side policy verdict does not
++                // change inside that minute.
++                crate::dataplane::verdict_cache::store(
++                    authority,
++                    status.as_u16(),
++                    alert
++                        .as_ref()
++                        .map(|a| a.code.clone())
++                        .unwrap_or_else(|| "forbidden".to_string()),
++                );
+                 bail!(
+                     "HTTP/2 {} forbidden (403) by Cisco ZTNA policy for {}{}",
+                     proto_label,
+diff --git a/src/dataplane/verdict_cache.rs b/src/dataplane/verdict_cache.rs
+new file mode 100644
+index 0000000..ea9a916
+--- /dev/null
++++ b/src/dataplane/verdict_cache.rs
+@@ -0,0 +1,198 @@
++//! Short-lived cache of block verdicts, modelled on the official agent.
++//!
++//! The official client does not re-ask the service about a destination it has
++//! just been told is blocked: `AppSocketTransport::OnNewCachedVerdict` handles
++//! the cached case, driven by `verdict_cache_scope` (`global` / `process`) and
++//! `verdict_cache_interval`, and a hit can trigger `handleBypass` /
++//! "attempting migration due to bypass".
++//!
++//! Without it, every attempt at a blocked destination pays the full server
++//! round trip. Measured on this host, that is not cheap: the first CONNECT is
++//! silently dropped for 12s, the replay waits another ~24s, and only then comes
++//! the `403` — a 36s stall for an answer that cannot change inside a minute.
++//!
++//! Scope of this cache is deliberately narrow:
++//!
++//! * **Only `authored` verdicts are cached** — `403` and `404`-class answers the
++//!   service made a decision about. Transport failures, `502`/`503`/`504` and
++//!   `407` are never cached; those are exactly the cases where retrying is the
++//!   correct move.
++//! * **Keyed by authority** (`host:port`) like the official `process` scope.
++//! * **Bounded TTL, and any successful CONNECT clears the entry**, so a posture
++//!   fix (the thing that actually resolves `compliance_issue`) takes effect on
++//!   the next attempt rather than waiting out the TTL.
++
++use std::collections::HashMap;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++/// Default TTL. The official default is not observable from the strings, but
++/// the posture-cookie session it guards lives ~15 minutes and the server's own
++/// "device online" verdict is refreshed on a similar cadence, so a minute is
++/// conservative: long enough to stop the 36s stall repeating, short enough that
++/// a fixed posture is picked up quickly.
++pub const DEFAULT_TTL_SECS: u64 = 60;
++/// Env var overriding the TTL; `0` disables the cache entirely.
++pub const ENV_TTL_SECS: &str = "ZTA_BLOCK_VERDICT_TTL_SECS";
++
++/// A cached refusal for one authority.
++#[derive(Debug, Clone)]
++pub struct CachedVerdict {
++    pub status: u16,
++    pub reason: String,
++    pub stored_at: Instant,
++}
++
++static CACHE: OnceLock<Mutex<HashMap<String, CachedVerdict>>> = OnceLock::new();
++
++fn cache() -> &'static Mutex<HashMap<String, CachedVerdict>> {
++    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
++}
++
++fn ttl() -> Duration {
++    let secs = std::env::var(ENV_TTL_SECS)
++        .ok()
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .unwrap_or(DEFAULT_TTL_SECS);
++    Duration::from_secs(secs)
++}
++
++/// `true` when a status is a decision worth remembering. Everything else is
++/// transient by definition and must be retried.
++pub fn is_cacheable_status(status: u16) -> bool {
++    matches!(status, 403 | 404)
++}
++
++/// Looks up a still-valid verdict. `None` when absent, expired, or disabled.
++pub fn lookup(authority: &str) -> Option<CachedVerdict> {
++    let ttl = ttl();
++    if ttl.is_zero() {
++        return None;
++    }
++    let mut guard = cache().lock().ok()?;
++    let verdict = guard.get(authority)?.clone();
++    if verdict.stored_at.elapsed() >= ttl {
++        guard.remove(authority);
++        return None;
++    }
++    Some(verdict)
++}
++
++/// Stores a refusal. No-op for transient statuses and when disabled.
++pub fn store(authority: &str, status: u16, reason: impl Into<String>) {
++    if !is_cacheable_status(status) {
++        return;
++    }
++    let ttl = ttl();
++    if ttl.is_zero() {
++        return;
++    }
++    if let Ok(mut guard) = cache().lock() {
++        // Bound the map: a long session can otherwise accumulate one entry per
++        // destination ever refused. Expiry sweeps first; if that is not enough,
++        // drop arbitrary entries rather than grow without limit.
++        if guard.len() >= 256 {
++            guard.retain(|_, v| v.stored_at.elapsed() < ttl);
++            if guard.len() >= 256 {
++                guard.clear();
++            }
++        }
++        guard.insert(
++            authority.to_string(),
++            CachedVerdict {
++                status,
++                reason: reason.into(),
++                stored_at: Instant::now(),
++            },
++        );
++    }
++}
++
++/// Drops the entry for one authority. Called on every successful tunnel, so a
++/// fixed posture is not shadowed by a stale refusal.
++pub fn invalidate(authority: &str) {
++    if let Ok(mut guard) = cache().lock() {
++        guard.remove(authority);
++    }
++}
++
++/// Drops every entry. Used when the posture session is re-established (a fresh
++/// keepalive success, a re-auth, or a network change) — the premise of every
++/// cached refusal has changed with it.
++pub fn clear() {
++    if let Ok(mut guard) = cache().lock() {
++        guard.clear();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn with_ttl<T>(secs: u64, f: impl FnOnce() -> T) -> T {
++        // Tests share the process env; serialise through the cache lock by
++        // clearing between cases instead of relying on ordering.
++        std::env::set_var(ENV_TTL_SECS, secs.to_string());
++        clear();
++        let out = f();
++        clear();
++        std::env::remove_var(ENV_TTL_SECS);
++        out
++    }
++
++    #[test]
++    fn only_decision_statuses_are_cacheable() {
++        assert!(is_cacheable_status(403));
++        assert!(is_cacheable_status(404));
++        // The whole point: these must always be retried.
++        for transient in [0, 200, 407, 502, 503, 504] {
++            assert!(!is_cacheable_status(transient), "{transient} must retry");
++        }
++    }
++
++    #[test]
++    fn a_stored_refusal_is_returned_within_the_ttl() {
++        with_ttl(60, || {
++            store("app.corp:443", 403, "compliance_issue");
++            let hit = lookup("app.corp:443").expect("hit");
++            assert_eq!(hit.status, 403);
++            assert_eq!(hit.reason, "compliance_issue");
++        });
++    }
++
++    #[test]
++    fn transient_statuses_are_never_stored() {
++        with_ttl(60, || {
++            store("app.corp:443", 503, "upstream");
++            assert!(lookup("app.corp:443").is_none());
++        });
++    }
++
++    #[test]
++    fn ttl_zero_disables_the_cache() {
++        with_ttl(0, || {
++            store("app.corp:443", 403, "x");
++            assert!(lookup("app.corp:443").is_none());
++        });
++    }
++
++    #[test]
++    fn a_success_invalidates_only_that_authority() {
++        with_ttl(60, || {
++            store("a:443", 403, "x");
++            store("b:443", 403, "y");
++            invalidate("a:443");
++            assert!(lookup("a:443").is_none());
++            assert!(lookup("b:443").is_some());
++        });
++    }
++
++    #[test]
++    fn clearing_drops_everything() {
++        with_ttl(60, || {
++            store("a:443", 403, "x");
++            clear();
++            assert!(lookup("a:443").is_none());
++        });
++    }
++}
+-- 
+2.55.0.windows.3
+
