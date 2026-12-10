@@ -1,0 +1,135 @@
+From 5f5fbfbe7135da651cb81e2957236a4445e9f757 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Fri, 11 Dec 2026 02:27:24 +0800
+Subject: [PATCH] fix(packaging): stop treating native stderr as a fatal
+ PowerShell error
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Installing the service aborted at the very first nssm call with
+
+    nssm.exe : ZTNA-Client: STOP:
+        + CategoryInfo : NotSpecified
+        + FullyQualifiedErrorId : NativeCommandError
+
+and no file had been changed. `2>&1` under `$ErrorActionPreference = 'Stop'`
+turns every native stderr line into a NativeCommandError record and PowerShell
+treats the first one as terminating, so nssm's ordinary progress text became a
+fatal error. The label and the caller both reason about the exit code anyway;
+the stream merge was only there to capture context for the failure message.
+
+Invoke-Checked and Get-NssmValue now relax the preference for exactly the
+native call and restore it in a finally block, so a genuinely failed call is
+still reported with its full output. Applied to install.ps1, uninstall.ps1 and
+verify.ps1 — uninstall was the live risk, since it calls `nssm stop` and
+`nssm delete` and would have aborted the same way.
+
+Verified by installing: the install now reaches the service-configuration step
+instead of dying on `nssm stop`.
+---
+ packaging/windows/install.ps1   | 29 +++++++++++++++++++++++++----
+ packaging/windows/uninstall.ps1 | 17 ++++++++++++++---
+ packaging/windows/verify.ps1    | 11 ++++++++++-
+ 3 files changed, 49 insertions(+), 8 deletions(-)
+
+diff --git a/packaging/windows/install.ps1 b/packaging/windows/install.ps1
+index 3e5dbda..d4cef01 100644
+--- a/packaging/windows/install.ps1
++++ b/packaging/windows/install.ps1
+@@ -78,9 +78,24 @@ function Test-PathOverlap([string]$A, [string]$B) {
+ }
+ 
+ function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
+-    $output = & $Exe @Arguments 2>&1 | Out-String
+-    if ($LASTEXITCODE -ne 0) {
+-        Fail ("$Label failed with exit code $LASTEXITCODE. Output: " + $output.Trim())
++    # `2>&1` under `$ErrorActionPreference = 'Stop'` turns every native stderr
++    # line into a NativeCommandError record, and PowerShell treats the first one
++    # as a terminating error. nssm writes its ordinary progress text
++    # ("ZTNA-Client: STOP: ") to stderr, so the previous form aborted the
++    # install at the very first service operation — before any file changed —
++    # and reported a failure that had not happened. Merge the streams with the
++    # preference relaxed for exactly this call, then judge the outcome solely by
++    # the exit code, which is what the label and the caller already reason about.
++    $previous = $ErrorActionPreference
++    $ErrorActionPreference = 'Continue'
++    try {
++        $output = (& $Exe @Arguments 2>&1 | Out-String)
++        $code = $LASTEXITCODE
++    } finally {
++        $ErrorActionPreference = $previous
++    }
++    if ($code -ne 0) {
++        Fail ("$Label failed with exit code $code. Output: " + $output.Trim())
+     }
+     return $output
+ }
+@@ -104,7 +119,13 @@ function Get-Sha256Hex([string]$Path) {
+ }
+ 
+ function Get-NssmValue([string]$NssmExe, [string]$Key) {
+-    $raw = & $NssmExe get $ServiceName $Key 2>&1 | Out-String
++    $previous = $ErrorActionPreference
++    $ErrorActionPreference = 'Continue'
++    try {
++        $raw = (& $NssmExe get $ServiceName $Key 2>&1 | Out-String)
++    } finally {
++        $ErrorActionPreference = $previous
++    }
+     return ($raw -replace "`0", '').Trim()
+ }
+ 
+diff --git a/packaging/windows/uninstall.ps1 b/packaging/windows/uninstall.ps1
+index ac8ad4c..81cc933 100644
+--- a/packaging/windows/uninstall.ps1
++++ b/packaging/windows/uninstall.ps1
+@@ -71,9 +71,20 @@ function Test-PathOverlap([string]$A, [string]$B) {
+ }
+ 
+ function Invoke-Checked([string]$Exe, [string[]]$Arguments, [string]$Label) {
+-    $output = & $Exe @Arguments 2>&1 | Out-String
+-    if ($LASTEXITCODE -ne 0) {
+-        Fail ("$Label failed with exit code $LASTEXITCODE. Output: " + $output.Trim())
++    # See install.ps1: `2>&1` under `$ErrorActionPreference = 'Stop'` promotes a
++    # native command's ordinary stderr text into a terminating
++    # NativeCommandError. nssm writes normal progress there, so an uninstall
++    # would abort part-way through tearing the service down.
++    $previous = $ErrorActionPreference
++    $ErrorActionPreference = 'Continue'
++    try {
++        $output = (& $Exe @Arguments 2>&1 | Out-String)
++        $code = $LASTEXITCODE
++    } finally {
++        $ErrorActionPreference = $previous
++    }
++    if ($code -ne 0) {
++        Fail ("$Label failed with exit code $code. Output: " + $output.Trim())
+     }
+     return $output
+ }
+diff --git a/packaging/windows/verify.ps1 b/packaging/windows/verify.ps1
+index 61f764d..97c2b3e 100644
+--- a/packaging/windows/verify.ps1
++++ b/packaging/windows/verify.ps1
+@@ -35,7 +35,16 @@ $logFile = Join-Path $logDir 'service.log'
+ 
+ function Get-NssmValue([string]$Key, [string[]]$Extra = @()) {
+     $arguments = @('get', $ServiceName, $Key) + $Extra
+-    $raw = & $nssm @arguments 2>&1 | Out-String
++    # A native command's stderr must not become a terminating error here; see
++    # install.ps1 for the same pattern. `nssm get` on an unset key writes its
++    # complaint to stderr while still returning a usable (empty) value.
++    $previous = $ErrorActionPreference
++    $ErrorActionPreference = 'Continue'
++    try {
++        $raw = (& $nssm @arguments 2>&1 | Out-String)
++    } finally {
++        $ErrorActionPreference = $previous
++    }
+     return ($raw -replace "`0", '').Trim()
+ }
+ 
+-- 
+2.55.0.windows.3
+

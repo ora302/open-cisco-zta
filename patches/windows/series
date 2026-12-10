@@ -55,3 +55,9 @@
 0054-build-gate-windows-only-cng-tpm.patch
 0055-dataplane-proxy-status-verdict-cache.patch
 0056-docs-macos-device-id-report.patch
+0058-packaging-native-stderr-not-fatal.patch
+0059-build-cache-patched-tree.patch
+0061-ci-note-cross-platform-gate.patch
+0062-ci-pin-macos-and-test-all-targets.patch
+0063-ci-release-profile-on-every-platform.patch
+0064-build-test-same-features-as-build.patch

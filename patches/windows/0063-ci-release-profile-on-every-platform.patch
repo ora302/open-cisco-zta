@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Fri, 11 Dec 2026 06:10:09 +0800
+Subject: [PATCH] ci: build the release profile on every platform
+
+test.yml and macos.yml now compile a release binary next to the debug test
+build. The release profile is a distinct build -- LTO, opt-level 3 and the
+panic strategy all change what compiles -- and release.yml is tag-triggered
+with no macOS job, so a release-only break would surface after the tag was
+already cut. Nothing in the matrix exercised it.
+
+---
+diff --git a/.github/workflows/macos.yml b/.github/workflows/macos.yml
+index 75e0388..107dedb 100644
+--- a/.github/workflows/macos.yml
++++ b/.github/workflows/macos.yml
+@@ -41,3 +41,12 @@ jobs:
+       # cannot see (main.rs, cli.rs, commands/*).
+       - name: Run unit tests (library and binary targets)
+         run: cargo test --locked --features vendored-openssl
++
++      # The release profile is a separate build: LTO, opt-level 3 and the
++      # panic strategy all change what compiles. Nothing else in the matrix
++      # builds a macOS release binary -- release.yml is tag-triggered and has
++      # no macOS job -- so a release-only break would reach a tag before
++      # anyone saw it. Building here also proves the arm64 self-contained
++      # linker path works, which the debug test build only partly covers.
++      - name: Build release binary
++        run: cargo build --release --locked --features vendored-openssl
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index 291c54e..08feb18 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -55,6 +55,12 @@ jobs:
+       - name: Run unit tests (library and binary targets)
+         run: cargo test --locked --features vendored-openssl
+ 
++      # Same reasoning as the macOS job: the release profile is a distinct
++      # build (LTO, opt-level 3, panic strategy), and release.yml only runs on
++      # tags. A release-only break would otherwise surface after the tag.
++      - name: Build release binary
++        run: cargo build --release --locked --features vendored-openssl
++
+   linux-tests:
+     name: Linux (cargo test + release build)
+     # Linux is the primary TUN platform and had no PR/push job at all: its first

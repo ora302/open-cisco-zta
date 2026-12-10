@@ -1,0 +1,113 @@
+From a5b866b6c2af5c5bc3cacc7dee817c50fe0632fc Mon Sep 17 00:00:00 2001
+From: SkywardLab <41895712+SkywardLab@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 04:18:58 +0700
+Subject: [PATCH] ci: pin macOS to an Intel runner and test all targets on
+ Windows/Linux
+
+The macOS job ran on macos-latest (arm64), whose hosted pool cancelled every recent run before checkout. The check was red on every commit without compiling anything, and it hid the ring/rustls/CNG build break that 2768c72 fixed only after a local run.
+
+Both test workflows ran cargo test --lib, so the binary target (main.rs, cli.rs, commands/*) was never compiled; the macOS fix needed six binary-only changes. Linux had no PR/push job at all, only a tag-triggered release build.
+
+Pin macOS to macos-15-intel, run all test targets on Windows and macOS, and add an Ubuntu job with system OpenSSL that runs the tests and a release build. Workflow-only change; Cargo and Rust code are untouched. YAML validated with PyYAML. The PR checks are the verification.
+---
+ .github/workflows/macos.yml | 15 +++++++++---
+ .github/workflows/test.yml  | 47 ++++++++++++++++++++++++++++++++-----
+ 2 files changed, 53 insertions(+), 9 deletions(-)
+
+diff --git a/.github/workflows/macos.yml b/.github/workflows/macos.yml
+index 47ee805..75e0388 100644
+--- a/.github/workflows/macos.yml
++++ b/.github/workflows/macos.yml
+@@ -12,7 +12,14 @@ on:
+ 
+ jobs:
+   test:
+-    runs-on: macos-latest
++    name: macOS (cargo test)
++    # macos-latest is an arm64 image, and the hosted arm64 pool has cancelled
++    # every recent run with "job was not acquired by Runner of type hosted".
++    # That made this check red on every commit without compiling anything, and
++    # hid a real macOS build break. Pin the Intel image for a required gate;
++    # arm64 behaviour is covered by local runs.
++    runs-on: macos-15-intel
++    timeout-minutes: 30
+     steps:
+       - uses: actions/checkout@v5
+ 
+@@ -30,5 +37,7 @@ jobs:
+             target/
+           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+ 
+-      - name: Run library tests
+-        run: cargo test --lib --locked --features vendored-openssl
++      # All targets: the binary target has its own build breaks that --lib
++      # cannot see (main.rs, cli.rs, commands/*).
++      - name: Run unit tests (library and binary targets)
++        run: cargo test --locked --features vendored-openssl
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index cd1ba0e..291c54e 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -19,8 +19,8 @@ concurrency:
+   cancel-in-progress: true
+ 
+ jobs:
+-  lib-tests:
+-    name: cargo test --lib
++  windows-tests:
++    name: Windows (cargo test)
+     # windows-latest keeps the test environment identical to the published
+     # artifact: the CNG/TPM paths only compile under cfg(windows), and MSVC is
+     # the toolchain release.yml builds with.
+@@ -47,9 +47,44 @@ jobs:
+           restore-keys: |
+             ${{ runner.os }}-cargo-test-
+ 
+-      # --lib only: the integration probes under tests/ talk to real endpoints
+-      # and are not part of the regression gate.
++      # All targets, not --lib: the binary target (main.rs, cli.rs, commands/*)
++      # is where several build breaks live, and --lib never compiled it.
++      # The integration probes are behind the `probes` feature and stay out.
+       # --locked fails the job if Cargo.lock drifted from Cargo.toml.
+       # vendored-openssl is required on Windows, where no system OpenSSL exists.
+-      - name: Run library unit tests
+-        run: cargo test --lib --locked --features vendored-openssl
++      - name: Run unit tests (library and binary targets)
++        run: cargo test --locked --features vendored-openssl
++
++  linux-tests:
++    name: Linux (cargo test + release build)
++    # Linux is the primary TUN platform and had no PR/push job at all: its first
++    # compile was release.yml, on a tag. System OpenSSL is enough here.
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    steps:
++      - uses: actions/checkout@v5
++
++      - name: Install Rust toolchain
++        uses: dtolnay/rust-toolchain@stable
++
++      - name: Install OpenSSL headers
++        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
++
++      - name: Cache Cargo dependencies
++        uses: actions/cache@v5
++        with:
++          path: |
++            ~/.cargo/bin/
++            ~/.cargo/registry/index/
++            ~/.cargo/registry/cache/
++            ~/.cargo/git/db/
++            target/
++          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
++          restore-keys: |
++            ${{ runner.os }}-cargo-test-
++
++      - name: Run unit tests (library and binary targets)
++        run: cargo test --locked
++
++      - name: Build release binary
++        run: cargo build --release --locked
+-- 
+2.55.0.windows.3
+

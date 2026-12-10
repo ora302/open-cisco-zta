@@ -1,0 +1,53 @@
+From e00b5b922b063c53155502e007a757fd2b54e7d2 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Thu, 10 Dec 2026 23:24:33 +0800
+Subject: [PATCH] fix(build): give cargo test the same features as cargo build
+
+The vendored-OpenSSL build was the only path that ever worked, because only
+`cargo build` received `--features vendored-openssl`. `cargo test` did not, so
+it compiled `openssl-sys` against a system OpenSSL this toolchain does not
+have and aborted the whole script with
+
+  Could not find directory of OpenSSL installation, and this `-sys` crate
+  cannot proceed without this knowledge.
+
+before the build step was ever reached. The flags are now assembled once and
+passed to both, so the release gate exercises the same feature set it ships.
+
+Found while producing a deployment package: the build had been run with
+-SkipTests on the previous host, which hid this.
+---
+ scripts/windows/build.ps1 | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/scripts/windows/build.ps1 b/scripts/windows/build.ps1
+index bff8885..2ce9033 100644
+--- a/scripts/windows/build.ps1
++++ b/scripts/windows/build.ps1
+@@ -118,12 +118,21 @@ if (Test-Path -LiteralPath (Join-Path $selfContained 'dlltool.exe')) {
+ $rustcVersion = (& $rustcExe -Vv 2>&1 | Out-String).Trim()
+ $cargoVersion = (& $CargoExe -V 2>&1 | Out-String).Trim()
+ 
++# `cargo test` and `cargo build` must be given the SAME feature set. They were
++# not, and that cost a full rebuild: the test compile resolved `openssl-sys`
++# without `vendored-openssl`, so it went looking for a system OpenSSL that this
++# toolchain does not have ("Could not find directory of OpenSSL installation"),
++# while the build below it would have succeeded. A release gate that cannot run
++# is worse than no gate, so the flags are assembled once and shared.
++$featureArgs = @()
++if ($Features) { $featureArgs = @('--features', $Features) }
++
+ if (-not $SkipTests) {
+-    Invoke-Checked $CargoExe @('test', '--locked', '--manifest-path', (Join-Path $sourceDir 'Cargo.toml')) 'cargo test'
++    Invoke-Checked $CargoExe (@('test', '--locked', '--manifest-path', (Join-Path $sourceDir 'Cargo.toml')) + $featureArgs) 'cargo test'
+ }
+ 
+ $buildArgs = @('build', '--release', '--locked', '--manifest-path', (Join-Path $sourceDir 'Cargo.toml'))
+-if ($Features) { $buildArgs += @('--features', $Features) }
++$buildArgs += $featureArgs
+ Invoke-Checked $CargoExe $buildArgs 'cargo build'
+ 
+ $exe = Join-Path $sourceDir 'target\release\open-cisco-zta.exe'
+-- 
+2.55.0.windows.3
+

@@ -1,0 +1,31 @@
+From a5b866b6c2af5c5bc3cacc7dee817c50fe0632fc Mon Sep 17 00:00:00 2001
+From: SkywardLab <41895712+SkywardLab@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 04:18:58 +0700
+Subject: [PATCH] ci: pin macOS to an Intel runner and test all targets on
+ Windows/Linux
+
+The macOS job ran on macos-latest (arm64), whose hosted pool cancelled every recent run before checkout. The check was red on every commit without compiling anything, and it hid the ring/rustls/CNG build break that 2768c72 fixed only after a local run.
+
+Both test workflows ran cargo test --lib, so the binary target (main.rs, cli.rs, commands/*) was never compiled; the macOS fix needed six binary-only changes. Linux had no PR/push job at all, only a tag-triggered release build.
+
+Pin macOS to macos-15-intel, run all test targets on Windows and macOS, and add an Ubuntu job with system OpenSSL that runs the tests and a release build. Workflow-only change; Cargo and Rust code are untouched. YAML validated with PyYAML. The PR checks are the verification.
+---
+ AGENTS.md | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 222a8de..48cff97 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -66,7 +66,7 @@ Several components interact with Cisco Secure Access cloud endpoints (`*.ztna.ss
+   - `tun` (`[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]`) is shared across Linux and Windows; `libc` and `foreign-types` are Linux-only (`[target.'cfg(target_os = "linux")'.dependencies]`); `schannel` is Windows-only (`[target.'cfg(target_os = "windows")'.dependencies]`, used by `load_windows_root_certs` to populate OpenSSL's trust store from the Windows `ROOT` certificate stores).
+   - Code in `src/net/tun_device.rs` and `src/net/sys_route.rs` is gated behind `#[cfg(any(target_os = "linux", target_os = "windows"))]` with OS-specific branches (`#[cfg(target_os = "linux")]` for `ip`/`resolvectl`/`firewall-cmd`, `#[cfg(target_os = "windows")]` for `netsh`/PowerShell NRPT) and non-Linux/Windows fallbacks (`#[cfg(not(any(target_os = "linux", target_os = "windows")))]`).
+   - Linux-specific privilege/system checks (`libc::geteuid()`, `/proc`, TPM2 PKCS#11) must remain gated behind `#[cfg(target_os = "linux")]`, while Windows TUN privilege checks verify elevated Administrator (`S-1-16-12288`) or SYSTEM (`S-1-16-16384`) mandatory level SIDs via `whoami /groups`.
+-  - **Windows-only CNG/TPM/Duo code must be conditionally compiled:** modules such as `crypto::{cng_sign,tpm_sign,rustls_cng,schannel_identity}`, the Duo/TPM paths in `control/enroll.rs`, and the native posture signing in `dataplane/posture_report.rs` are behind `#[cfg(target_os = "windows")]`. Cross-platform callers need a `#[cfg(not(target_os = "windows"))]` stub returning an actionable error, not an unconditional import. `.github/workflows/macos.yml` builds and runs the library tests on macOS, so an ungated reference breaks CI.
++  - **Windows-only CNG/TPM/Duo code must be conditionally compiled:** modules such as `crypto::{cng_sign,tpm_sign,rustls_cng,schannel_identity}`, the Duo/TPM paths in `control/enroll.rs`, and the native posture signing in `dataplane/posture_report.rs` are behind `#[cfg(target_os = "windows")]`. Cross-platform callers need a `#[cfg(not(target_os = "windows"))]` stub returning an actionable error, not an unconditional import. `.github/workflows/test.yml` runs all targets on Windows and Ubuntu; `.github/workflows/macos.yml` does the same on a pinned Intel macOS runner (`macos-15-intel`, because the arm64 pool cancels jobs). An ungated reference breaks CI.
+ - **Privilege Separation & Configuration Path Resolution (`src/config/mod.rs`, `src/control/system_check.rs`):**
+   - **`enroll` runs unprivileged:** `check_enroll_privileges` blocks running `enroll` under `root`/`sudo` (unless `--allow-root` is passed) because desktop browsers fail to launch or capture SSO cookies under root, and config files would become root-owned.
+   - **`run` under `sudo` resolves the real user's config:** When `sudo open-cisco-zta run` is executed on Linux, `ConfigManager::default_dir()` inspects `SUDO_USER` so that `/home/<SUDO_USER>/.config/open-cisco-zta` is used instead of `/root/.config/open-cisco-zta`. Preserve this behavior when modifying path resolution.
+-- 
+2.55.0.windows.3
+
