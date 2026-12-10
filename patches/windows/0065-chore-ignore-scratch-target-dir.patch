@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Fri, 11 Dec 2026 07:30:00 +0800
+Subject: [PATCH] chore: ignore the scratch CARGO_TARGET_DIR
+
+The macOS build and the release-profile test runs use .build-tmp/ as a
+CARGO_TARGET_DIR, so that an isolated build never shares fingerprints with
+target/. It was never added to .gitignore: a single such run left 16,177
+untracked entries in git status, enough that the real one-line diff was
+buried unless the output was filtered.
+
+Same class as .build-cache/: generated, reproducible, never committed.
+
+---
+diff --git a/.gitignore b/.gitignore
+index 408871e..0192c4a 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -55,3 +55,5 @@ Thumbs.db
+ /work/
+ # Build-cache objects: reproduced locally, never committed.
+ .build-cache/
++# Scratch CARGO_TARGET_DIR, used to keep an isolated build out of target/.
++.build-tmp/

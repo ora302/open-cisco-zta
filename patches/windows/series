@@ -61,3 +61,4 @@
 0062-ci-pin-macos-and-test-all-targets.patch
 0063-ci-release-profile-on-every-platform.patch
 0064-build-test-same-features-as-build.patch
+0065-chore-ignore-scratch-target-dir.patch
