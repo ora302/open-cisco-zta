@@ -87,6 +87,10 @@ pub fn spawn(mux: Arc<MuxSet>, authority: Option<String>) {
                     // Dropping the tunnel immediately is intentional: the 200 response
                     // already carried a fresh posture-cookie, which proxy_cookies
                     // captured and persisted for all future requests.
+                    //
+                    // A refreshed session invalidates every cached block verdict:
+                    // they were all decided against the previous posture state.
+                    crate::dataplane::verdict_cache::clear();
                     tracing::debug!("keepalive: session refreshed via {authority}");
                 }
                 Err(e) => {

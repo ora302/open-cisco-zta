@@ -777,6 +777,30 @@ impl Http2MuxTransport {
             if attempt > 0 {
                 tokio::time::sleep(retry_backoff(attempt - 1)).await;
             }
+            // A verdict the service just made about this authority: answer
+            // from cache instead of paying the 12s first-attempt silence plus
+            // the ~24s replay to be told the same thing again.
+            if attempt == 0 {
+                if let Some(hit) = crate::dataplane::verdict_cache::lookup(authority) {
+                    tracing::warn!(
+                        "HTTP/2 {} for {} refused from cached verdict ({} {}, cached {:?} ago); not re-asking the service",
+                        proto_label,
+                        authority,
+                        hit.status,
+                        hit.reason,
+                        hit.stored_at.elapsed()
+                    );
+                    bail!(
+                        "HTTP/2 {} forbidden ({}) by Cisco ZTNA policy for {} (cached verdict {}; retry in {:?} or raise {})",
+                        proto_label,
+                        hit.status,
+                        authority,
+                        hit.reason,
+                        crate::dataplane::verdict_cache::DEFAULT_TTL_SECS,
+                        crate::dataplane::verdict_cache::ENV_TTL_SECS
+                    );
+                }
+            }
             let has_more_attempts = attempt + 1 < H2_MAX_CONNECT_ATTEMPTS;
             let (conn_id, mut ready_client) = self.get_or_create_client().await?;
             let request = build_request()?;
@@ -872,6 +896,10 @@ impl Http2MuxTransport {
 
             if status == http::StatusCode::OK {
                 let (_, recv_stream) = response.into_parts();
+                // A working tunnel means whatever we cached about this
+                // authority is obsolete — typically a posture block that has
+                // since been cleared. Drop it so the next attempt is clean.
+                crate::dataplane::verdict_cache::invalidate(authority);
                 return Ok(H2TunnelStream::new(send_stream, recv_stream));
             } else if is_retryable_gateway_status(status) && has_more_attempts {
                 tracing::warn!(
@@ -904,6 +932,19 @@ impl Http2MuxTransport {
                     .as_ref()
                     .map(|a| format!(": {} ({} / {})", a.summary(), a.category, a.code))
                     .unwrap_or_default();
+                // Remember the verdict for a short while (official
+                // `verdict_cache_interval`). Re-asking costs the caller the 12s
+                // first-attempt silence plus the ~24s replay before the same
+                // 403 arrives, and a service-side policy verdict does not
+                // change inside that minute.
+                crate::dataplane::verdict_cache::store(
+                    authority,
+                    status.as_u16(),
+                    alert
+                        .as_ref()
+                        .map(|a| a.code.clone())
+                        .unwrap_or_else(|| "forbidden".to_string()),
+                );
                 bail!(
                     "HTTP/2 {} forbidden (403) by Cisco ZTNA policy for {}{}",
                     proto_label,

@@ -18,5 +18,6 @@ pub mod router;
 pub mod socks5;
 pub mod steering;
 pub mod stream;
+pub mod verdict_cache;
 
 pub use router::RouteMatcher;
