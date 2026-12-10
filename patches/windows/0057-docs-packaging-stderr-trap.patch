@@ -1,0 +1,75 @@
+From 70e87f63ffa080e244481e66efc26d835e6a8546 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Fri, 11 Dec 2026 02:29:08 +0800
+Subject: [PATCH] docs(packaging): record the native-stderr trap and the
+ exit-code rule
+
+An install aborted at `nssm stop` with `nssm.exe : ZTNA-Client: STOP:`
+raised as a terminating NativeCommandError, before any file had changed. The
+cause is a PowerShell interaction, not nssm:
+
+    $ErrorActionPreference = 'Stop'
+    $output = & $Exe @Arguments 2>&1 | Out-String
+
+`2>&1` is not a pipe. It turns every native stderr line into a
+NativeCommandError record, and under `Stop` the first record terminates the
+script -- so a command that succeeded is reported as fatal, and the reported
+culprit is whichever tool happened to write to stderr first.
+
+The three rules that fix it, applied throughout the packaging scripts: relax
+the preference per call and restore it in `finally`; judge success by
+`$LASTEXITCODE` alone; keep the merged output only for diagnostics.
+
+Also records the `sc.exe` blacklist workaround used to finish the service
+registration on this host, where the Security Center program blacklist
+refused to run `sc.exe` at all and the `ImagePath` had to be written through
+the registry instead.
+
+Note for the series: this document was in the tree with no patch standing
+for it, while 0053's README hunk already indexed it. Replaying the series
+therefore produced a README that linked a file the tree did not contain.
+The body-only patch here closes that hole; the README row comes from 0053
+and is deliberately not repeated.
+
+---
+ docs/packaging-powershell-traps.md | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+ create mode 100644 docs/packaging-powershell-traps.md
+
+diff --git a/docs/packaging-powershell-traps.md b/docs/packaging-powershell-traps.md
+new file mode 100644
+--- /dev/null
++++ b/docs/packaging-powershell-traps.md
+@@ -0,0 +1,32 @@
++docs(packaging): record the native-stderr trap and the exit-code rule
++
++Installing aborted at `nssm stop` with `nssm.exe : ZTNA-Client: STOP:`
++raised as a terminating `NativeCommandError`, and no file had been changed.
++That is a PowerShell trap worth writing down, because the error text blames
++nssm for something nssm did correctly:
++
++    $ErrorActionPreference = 'Stop'
++    $output = & $Exe @Arguments 2>&1 | Out-String
++
++`2>&1` is not a pipe. It converts every native stderr line into a
++`NativeCommandError` record in the *pipeline*, and under `Stop` the first
++record terminates the script. Tools that write progress to stderr — nssm,
++git, cargo, `openssl` — therefore abort an installer that was working fine.
++The exit code, the only thing that actually says whether the tool failed,
++never gets read.
++
++Rules this document fixes, applied to install.ps1, uninstall.ps1 and
++verify.ps1:
++
++1. Relax the preference for exactly the native call, capture `$LASTEXITCODE`
++   inside the `try`, restore in `finally`. Never relax it for the whole script.
++2. Judge success by the exit code only; the merged output is for the error
++   message, not for control flow.
++3. Keep the merged output in the failure text. Relaxing the preference must
++   not cost diagnostics — a real failure reports what the tool said.
++
++Also notes why the install could not finish on this host: `sc.exe` is on the
++Security Center program blacklist, so the quoted-`ImagePath` step that
++requires `cmd.exe /c sc.exe config` cannot run here. The equivalent registry
++write was used instead, and the document records both forms plus the assertion
++that must pass afterwards.

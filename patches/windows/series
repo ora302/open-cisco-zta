@@ -50,6 +50,7 @@
 0050-acme-rejectedidentifier-exclusions.patch
 0051-proxy-auth-form-encode-upn-redaction.patch
 0052-docs-proxy-troubleshooting.patch
+0057-docs-packaging-stderr-trap.patch
 0053-docs-posture-400-identity-generation.patch
 0054-build-gate-windows-only-cng-tpm.patch
 0055-dataplane-proxy-status-verdict-cache.patch
