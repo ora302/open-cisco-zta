@@ -20,7 +20,7 @@ The staged commands expose each hop:
 
 | Command | What it does | What it leaves on disk |
 |---|---|---|
-| `dha-init` | `POST dhaEnrollInit` | `init_jwt.txt` (init JWT), `dha_dpop_key.pem` |
+| `dha-init` | `POST dhaEnrollInit` | `init_jwt.txt` (init JWT); `dha_dpop_key.pem` only on the first run, or with `--new-key` |
 | `dha-register` | `POST /registration/complete` (Duo side) | — (server-side device record) |
 | `dha-done` | `POST dhaEnrollDone` | `done_jwt.txt`, `dha_done_response.txt` |
 | `acme` | ACME order → challenge → finalize | `client_cert.pem`, `client_key.pem` |
@@ -130,6 +130,16 @@ A failed `registration/complete` consumes the session. Retrying
 Every attempt needs a fresh `dha-init` first. The same applies after
 `dha-done`: the done JWT has a one-hour life, so a long debugging session will
 outlive it.
+
+Re-running `dha-init` is cheap and safe because it **reuses** the persisted
+`dha_dpop_key.pem` rather than minting a new key. This matters: the server
+derives `ztna_device_id` / `duo_device_id` from the submitted
+`dha_enroll_pubkey`, so a fresh key per call registers a *new device* every time
+and strands the previous one in the tenant. Earlier builds did exactly that —
+`register_dha_init_token` called `DpopSigner::new_random()` unconditionally —
+and repeated debugging left several orphaned device records behind. Pass
+`--new-key` if a fresh identity is genuinely wanted; nothing else should need
+it.
 
 ---
 
