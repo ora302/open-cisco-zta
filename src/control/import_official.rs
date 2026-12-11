@@ -26,6 +26,31 @@ pub struct ImportOutcome {
     pub ztna_device_id: String,
     pub cert_fingerprint: Option<String>,
     pub resource_count: usize,
+    /// Service-level config directory that also received the import, when one
+    /// exists and differs from the directory the command was run against.
+    pub service_dir_synced: Option<PathBuf>,
+}
+
+/// The directory the Windows service actually reads.
+///
+/// The service is registered with an explicit `-c` pointing at this path (see
+/// the nssm `AppParameters`), so it is deliberately *not* `default_dir()`:
+/// `default_dir()` resolves to `%APPDATA%\open-cisco-zta` for an interactive
+/// user and to the systemprofile's `AppData` for LocalSystem, neither of which
+/// is where the service lives.
+///
+/// Returns `None` when no service directory exists, so a plain user-level
+/// install is left untouched.
+#[cfg(target_os = "windows")]
+fn service_config_dir() -> Option<PathBuf> {
+    let pd = std::env::var("ProgramData").ok()?;
+    let dir = PathBuf::from(pd).join("open-cisco-zta").join("config");
+    dir.is_dir().then_some(dir)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn service_config_dir() -> Option<PathBuf> {
+    None
 }
 
 /// Default locations where the official Cisco Secure Client stores its ZTNA
@@ -235,6 +260,13 @@ pub fn import(mgr: &ConfigManager, enrollment: Option<PathBuf>, config: Option<P
         config_source = Some(cp);
     }
 
+    // --- 6. Mirror into the service directory, when it is a different place ---
+    // The service reads its own `-c` directory, so an import run as an
+    // interactive user would otherwise land somewhere the daemon never looks:
+    // `status`/`sync` keep working off the old files while the operator sees a
+    // successful import.
+    let service_dir_synced = mirror_to_service_dir(mgr.base_dir(), service_config_dir());
+
     Ok(ImportOutcome {
         enrollment_source: enrollment_path,
         config_source,
@@ -243,5 +275,123 @@ pub fn import(mgr: &ConfigManager, enrollment: Option<PathBuf>, config: Option<P
         ztna_device_id,
         cert_fingerprint,
         resource_count,
+        service_dir_synced,
     })
+}
+
+/// Copy the freshly written state files into `service_dir` when it differs from
+/// `source_dir`. Returns the directory that received the copy.
+///
+/// Files are copied rather than regenerated so both directories stay
+/// byte-identical; a partial failure is logged and reported as "not synced" so
+/// the caller cannot claim a mirror that did not happen.
+fn mirror_to_service_dir(source_dir: &Path, service_dir: Option<PathBuf>) -> Option<PathBuf> {
+    let dir = service_dir.filter(|d| d != source_dir)?;
+    let mut all_copied = true;
+    for name in ["enrollment.json", "ztna_config.json"] {
+        let src = source_dir.join(name);
+        if !src.exists() {
+            continue;
+        }
+        if let Err(e) = fs::copy(&src, dir.join(name)) {
+            tracing::warn!("could not mirror {name} into {}: {e}", dir.display());
+            all_copied = false;
+        }
+    }
+    all_copied.then_some(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mirror_to_service_dir;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// A throwaway directory that cleans itself up, so these tests can run in
+    /// parallel without touching any real config location.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "zta-mirror-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn mirrors_both_files_into_a_different_service_dir() {
+        let user = TempDir::new("user");
+        let svc = TempDir::new("svc");
+        fs::write(user.path().join("enrollment.json"), "{\"a\":1}").unwrap();
+        fs::write(user.path().join("ztna_config.json"), "{\"b\":2}").unwrap();
+
+        let got = mirror_to_service_dir(user.path(), Some(svc.path().clone()));
+
+        assert_eq!(got.as_deref(), Some(svc.path().as_path()), "must report the mirrored dir");
+        assert_eq!(
+            fs::read_to_string(svc.path().join("enrollment.json")).unwrap(),
+            "{\"a\":1}",
+            "enrollment must be byte-identical"
+        );
+        assert_eq!(
+            fs::read_to_string(svc.path().join("ztna_config.json")).unwrap(),
+            "{\"b\":2}",
+            "config must be byte-identical"
+        );
+    }
+
+    /// The common case for a plain user-level install: no service directory at
+    /// all. Nothing to do, and the caller must not claim a mirror.
+    #[test]
+    fn no_service_dir_is_a_no_op() {
+        let user = TempDir::new("nosvc");
+        fs::write(user.path().join("enrollment.json"), "{}").unwrap();
+
+        assert!(mirror_to_service_dir(user.path(), None).is_none());
+    }
+
+    /// When the service directory *is* the one we just wrote to, copying onto
+    /// itself is pointless and must not be reported as a mirror.
+    #[test]
+    fn same_directory_is_not_a_mirror() {
+        let dir = TempDir::new("same");
+        fs::write(dir.path().join("enrollment.json"), "{}").unwrap();
+
+        assert!(mirror_to_service_dir(dir.path(), Some(dir.path().clone())).is_none());
+    }
+
+    /// Only the files that exist are copied: the import may legitimately hold
+    /// no cached config, leaving `ztna_config.json` to ConfigSync.
+    #[test]
+    fn missing_source_files_are_skipped() {
+        let user = TempDir::new("partial-user");
+        let svc = TempDir::new("partial-svc");
+        fs::write(user.path().join("enrollment.json"), "{\"only\":\"enrollment\"}").unwrap();
+
+        let got = mirror_to_service_dir(user.path(), Some(svc.path().clone()));
+
+        assert!(got.is_some(), "enrollment still gets mirrored");
+        assert!(svc.path().join("enrollment.json").exists());
+        assert!(
+            !svc.path().join("ztna_config.json").exists(),
+            "an absent source file must not create an empty target"
+        );
+    }
 }

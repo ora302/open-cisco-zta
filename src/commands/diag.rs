@@ -447,6 +447,9 @@ pub(crate) async fn cmd_import_official(
         println!("  Cert Fingerprint  : {}", fp);
     }
     println!("  Identity Source   : Windows certificate store (TPM, Schannel)");
+    if let Some(ref sd) = outcome.service_dir_synced {
+        println!("  Service Copy      : {:?} (mirrored)", sd);
+    }
 
     println!("\n[OK] Imported. mTLS will use the official client's TPM-backed certificate.");
     println!("     No ACME enrollment is required. You can now run:");
@@ -454,6 +457,12 @@ pub(crate) async fn cmd_import_official(
     println!("       open-cisco-zta.exe status | sync | run\n");
     #[cfg(not(target_os = "windows"))]
     println!("       open-cisco-zta status | sync | run\n");
+    if outcome.service_dir_synced.is_some() {
+        // Worth saying out loud: the daemon reads its own directory, so an
+        // operator who imports without the mirror would silently see the old
+        // identity in `status`.
+        println!("     The service reads its own config directory; both copies now match.");
+    }
     Ok(())
 }
 
