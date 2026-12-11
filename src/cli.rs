@@ -79,10 +79,12 @@ pub(crate) enum Commands {
     #[command(about = "Check certificate days-to-expiry and whether the ACME renewal window is open (dry-run)")]
     RenewalStatus,
 
-    #[command(about = "Re-run dhaEnrollInit using persisted SSO/DR/DPoP credentials; optionally override dha_enroll_pubkey with a PEM file")]
+    #[command(about = "Re-run dhaEnrollInit using persisted SSO/DR/DPoP credentials; reuses dha_dpop_key.pem unless --new-key; optionally override dha_enroll_pubkey with a PEM file")]
     DhaInit {
         #[arg(long, help = "PEM file whose public key is sent as dha_enroll_pubkey")]
         pubkey: Option<PathBuf>,
+        #[arg(long, help = "Mint a new DHA keypair instead of reusing dha_dpop_key.pem (registers a new device server-side)")]
+        new_key: bool,
     },
 
     #[command(about = "Duo-side device registration (registration/complete) using the persisted init JWT; TPM computer key signs the payload")]

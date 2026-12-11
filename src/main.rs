@@ -42,7 +42,9 @@ async fn main() -> Result<()> {
         Commands::Status => commands::diag::cmd_status(&config_mgr).await,
         Commands::RenewalStatus => commands::diag::cmd_renewal_status(&config_mgr).await,
         Commands::DevReg { reuse_id } => commands::enrollment::cmd_devreg(&config_mgr, reuse_id).await,
-        Commands::DhaInit { pubkey } => commands::enrollment::cmd_dha_init(&config_mgr, pubkey.as_deref()).await,
+        Commands::DhaInit { pubkey, new_key } => {
+            commands::enrollment::cmd_dha_init(&config_mgr, pubkey.as_deref(), new_key).await
+        }
         Commands::DhaRegister { reg_sig, reg_sig_key } => {
             commands::enrollment::cmd_dha_register(&config_mgr, &reg_sig, &reg_sig_key).await
         }

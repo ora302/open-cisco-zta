@@ -432,6 +432,13 @@ impl EnrollmentService {
     /// capture whatever `dhaEnrollInit` hands back — including the init JWT,
     /// which carries the `duo_enrollment_token` (txid) needed by
     /// `dha-register` — so the caller can decide what to do with it.
+    ///
+    /// `reuse_key` lets the caller supply an existing DHA keypair instead of
+    /// minting a fresh one. This matters more than it looks: the server derives
+    /// the `ztna_device_id` / `duo_device_id` from the submitted public key, so
+    /// a fresh key on every call creates a *new device* every time and strands
+    /// the previous one. A re-run against an existing enrollment must pass the
+    /// persisted key here.
     pub async fn register_dha_init_token(
         &self,
         dha_reg_url: &str,
@@ -440,10 +447,16 @@ impl EnrollmentService {
         dpop: &DpopSigner,
         os_profile: crate::plugins::OsProfile,
         dha_enroll_pubkey_override: Option<&str>,
+        reuse_key: Option<DpopSigner>,
     ) -> Result<(String, SsoClaims, DpopSigner, String)> {
-        let dha_dpop = DpopSigner::new_random();
+        let dha_dpop = match reuse_key {
+            Some(k) => k,
+            None => DpopSigner::new_random(),
+        };
         let dha_enroll_pubkey = match dha_enroll_pubkey_override {
             Some(pem) => pem.to_string(),
+            // An explicit --pubkey override wins, and then the reusable key is
+            // only carried for the caller; the server binds to the PEM above.
             None => dha_dpop.public_key_pem()?,
         };
         let acidex = crate::plugins::acidex::AcidexPayload::with_profile(os_profile).acidex;

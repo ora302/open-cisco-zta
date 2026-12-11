@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use open_cisco_zta::config::ConfigManager;
+use open_cisco_zta::crypto::dpop::DpopSigner;
 use open_cisco_zta::plugins::OsProfile;
 use std::fs;
 use std::path::PathBuf;
@@ -547,13 +548,56 @@ pub(crate) async fn cmd_enroll(
     Ok(())
 }
 
+/// Decide which DHA keypair to send to `dhaEnrollInit`, and whether the caller
+/// must persist a new one afterwards.
+///
+/// Split out from [`cmd_dha_init`] so the decision is testable without a network
+/// round-trip. The rule it encodes: the server derives the device ids from the
+/// submitted public key, so the key must stay stable across re-runs. A new key
+/// is minted only on the first run (no file yet) or when explicitly requested.
+///
+/// Returns `(key, needs_persist)`. `None` for the key means "mint one"; the
+/// service mints it and hands it back, which is why persistence is decided
+/// here rather than by re-checking the filesystem later.
+fn select_dha_key(
+    persisted: Option<&str>,
+    new_key: bool,
+    override_pubkey: bool,
+) -> (Option<DpopSigner>, bool) {
+    // A pubkey override binds the registration to someone else's key; our own
+    // keypair is then only carried along, so don't touch the file.
+    if override_pubkey {
+        return (None, false);
+    }
+    if new_key {
+        return (None, true);
+    }
+    match persisted {
+        Some(pem) => match DpopSigner::from_pem(pem) {
+            Ok(k) => (Some(k), false),
+            // Unreadable key: mint a replacement rather than fail the run. The
+            // caller persists it, which also repairs the file.
+            Err(_) => (None, true),
+        },
+        None => (None, true),
+    }
+}
+
 /// Re-run dhaEnrollInit with persisted credentials. If `pubkey` is given, its
 /// PEM public key is sent as the `dha_enroll_pubkey` body field so the server
 /// binds the registration payload to that key (used for CNG-container signing).
-pub(crate) async fn cmd_dha_init(mgr: &ConfigManager, pubkey: Option<&std::path::Path>) -> Result<()> {
+///
+/// The DHA keypair is reused from `dha_dpop_key.pem` when present. Only the
+/// first run on a host mints a key: the server derives the device ids from the
+/// submitted public key, so minting a new one on every call registers a new
+/// device and abandons the previous one. `new_key` restores the old behaviour
+/// for the case where a fresh key is genuinely wanted.
+pub(crate) async fn cmd_dha_init(
+    mgr: &ConfigManager,
+    pubkey: Option<&std::path::Path>,
+    new_key: bool,
+) -> Result<()> {
     use open_cisco_zta::control::enroll::EnrollmentService;
-    use open_cisco_zta::crypto::dpop::DpopSigner;
-    use open_cisco_zta::plugins::OsProfile;
 
     let dir = mgr.base_dir();
     let sso_jwt = fs::read_to_string(dir.join("sso_jwt.txt"))
@@ -575,6 +619,15 @@ pub(crate) async fn cmd_dha_init(mgr: &ConfigManager, pubkey: Option<&std::path:
         None => None,
     };
 
+    // A missing file is the first-run case, so fall back to minting there.
+    let dha_key_path = dir.join("dha_dpop_key.pem");
+    let persisted_pem = fs::read_to_string(&dha_key_path).ok();
+    let (reuse_key, needs_persist) =
+        select_dha_key(persisted_pem.as_deref(), new_key, override_pem.is_some());
+    if reuse_key.is_some() {
+        println!("  Reusing existing DHA keypair from {}", dha_key_path.display());
+    }
+
     let dha_reg_url = "https://enroll.ztna.sse.cisco.com/dhaEnrollInit";
     let svc = EnrollmentService::new();
     let (dha_jwt, dha_claims, dha_dpop, jwt_type) = svc
@@ -585,14 +638,17 @@ pub(crate) async fn cmd_dha_init(mgr: &ConfigManager, pubkey: Option<&std::path:
             &dpop,
             OsProfile::Windows,
             override_pem.as_deref(),
+            reuse_key,
         )
         .await
         .context("dhaEnrollInit failed")?;
 
-    // Without a pubkey override the random dha_dpop key is the one registered
-    // as dha_enroll_pubkey — persist it for dha-register's payload signature.
-    if override_pem.is_none() {
-        fs::write(dir.join("dha_dpop_key.pem"), dha_dpop.private_key_pem()?)?;
+    // Persist only when the key is new, so a re-run cannot rewrite the file that
+    // `dha-register` will sign with. `needs_persist` (not `!exists`) drives this:
+    // with --new-key the file already exists yet must be replaced.
+    if needs_persist {
+        fs::write(&dha_key_path, dha_dpop.private_key_pem()?)?;
+        println!("  Wrote DHA keypair to {}", dha_key_path.display());
     }
 
     let init_jwt_path = dir.join("init_jwt.txt");
@@ -917,4 +973,78 @@ pub(crate) async fn cmd_dha_done(
         anyhow::bail!("dhaEnrollDone rejected with HTTP {}", status);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_dha_key;
+    use open_cisco_zta::crypto::dpop::DpopSigner;
+
+    /// The behaviour this whole change exists for: a second `dha-init` must
+    /// present the same public key, because the server derives the device ids
+    /// from it. Reusing the persisted key is what keeps the device stable.
+    #[test]
+    fn persisted_key_is_reused_and_not_rewritten() {
+        let original = DpopSigner::new_random();
+        let pem = original.private_key_pem().unwrap();
+
+        let (key, needs_persist) = select_dha_key(Some(&pem), false, false);
+
+        let key = key.expect("an existing key must be reused, not re-minted");
+        assert!(!needs_persist, "a reused key must not be written back");
+        assert_eq!(
+            key.jkt(),
+            original.jkt(),
+            "reuse must preserve the JWK thumbprint, i.e. the device identity"
+        );
+    }
+
+    /// First run on a host: no file yet, so mint one and write it.
+    #[test]
+    fn first_run_mints_and_persists() {
+        let (key, needs_persist) = select_dha_key(None, false, false);
+
+        assert!(key.is_none(), "nothing to reuse on a first run");
+        assert!(needs_persist, "the freshly minted key must be saved");
+    }
+
+    /// `--new-key` must both mint and overwrite. Guarding persistence on
+    /// `!path.exists()` instead would silently skip the write here, because the
+    /// old file is still present — that was the bug this flag exposed.
+    #[test]
+    fn new_key_mints_and_overwrites_even_when_a_file_exists() {
+        let original = DpopSigner::new_random();
+        let pem = original.private_key_pem().unwrap();
+
+        let (key, needs_persist) = select_dha_key(Some(&pem), true, false);
+
+        assert!(key.is_none(), "--new-key must not reuse the persisted key");
+        assert!(
+            needs_persist,
+            "--new-key must persist even though dha_dpop_key.pem already exists"
+        );
+    }
+
+    /// A `--pubkey` override binds the server to that PEM, so our keypair is
+    /// incidental and the file must be left alone.
+    #[test]
+    fn pubkey_override_leaves_the_file_alone() {
+        let original = DpopSigner::new_random();
+        let pem = original.private_key_pem().unwrap();
+
+        for (persisted, new_key) in [(Some(pem.as_str()), false), (None, true)] {
+            let (key, needs_persist) = select_dha_key(persisted, new_key, true);
+            assert!(key.is_none(), "override path does not reuse our key");
+            assert!(!needs_persist, "override path must not touch dha_dpop_key.pem");
+        }
+    }
+
+    /// A corrupt file should not abort the run; mint a replacement and repair it.
+    #[test]
+    fn unreadable_persisted_key_is_replaced() {
+        let (key, needs_persist) = select_dha_key(Some("not a pem"), false, false);
+
+        assert!(key.is_none(), "an unparseable key cannot be reused");
+        assert!(needs_persist, "the bad file must be replaced");
+    }
 }
