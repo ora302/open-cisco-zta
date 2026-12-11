@@ -63,3 +63,5 @@
 0064-build-test-same-features-as-build.patch
 0065-chore-ignore-scratch-target-dir.patch
 0066-docs-tls-intermediate-ca.patch
+0067-dha-init-reuse-key.patch
+0068-docs-dha-init-reuse.patch

@@ -1,0 +1,47 @@
+From 235d4d462bbcdb2440c8674194d47cb3c5912633 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Fri, 11 Dec 2026 10:41:23 +0800
+Subject: [PATCH] docs(dha): note that re-running dha-init no longer strands a
+ device
+
+The txid-session section told readers every attempt needs a fresh `dha-init`,
+which under the old behaviour meant a new device record per retry. Say why that
+is now safe, and record the mechanism so nobody reintroduces the mint: device
+ids come from the submitted public key.
+---
+ docs/dha-staged-enrollment.md | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/docs/dha-staged-enrollment.md b/docs/dha-staged-enrollment.md
+index d711e06..78eabba 100644
+--- a/docs/dha-staged-enrollment.md
++++ b/docs/dha-staged-enrollment.md
+@@ -20,7 +20,7 @@ The staged commands expose each hop:
+ 
+ | Command | What it does | What it leaves on disk |
+ |---|---|---|
+-| `dha-init` | `POST dhaEnrollInit` | `init_jwt.txt` (init JWT), `dha_dpop_key.pem` |
++| `dha-init` | `POST dhaEnrollInit` | `init_jwt.txt` (init JWT); `dha_dpop_key.pem` only on the first run, or with `--new-key` |
+ | `dha-register` | `POST /registration/complete` (Duo side) | — (server-side device record) |
+ | `dha-done` | `POST dhaEnrollDone` | `done_jwt.txt`, `dha_done_response.txt` |
+ | `acme` | ACME order → challenge → finalize | `client_cert.pem`, `client_key.pem` |
+@@ -131,6 +131,16 @@ Every attempt needs a fresh `dha-init` first. The same applies after
+ `dha-done`: the done JWT has a one-hour life, so a long debugging session will
+ outlive it.
+ 
++Re-running `dha-init` is cheap and safe because it **reuses** the persisted
++`dha_dpop_key.pem` rather than minting a new key. This matters: the server
++derives `ztna_device_id` / `duo_device_id` from the submitted
++`dha_enroll_pubkey`, so a fresh key per call registers a *new device* every time
++and strands the previous one in the tenant. Earlier builds did exactly that —
++`register_dha_init_token` called `DpopSigner::new_random()` unconditionally —
++and repeated debugging left several orphaned device records behind. Pass
++`--new-key` if a fresh identity is genuinely wanted; nothing else should need
++it.
++
+ ---
+ 
+ ## Two real defects this path exposed
+-- 
+2.55.0.windows.3
+
