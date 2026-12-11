@@ -1,0 +1,99 @@
+From 68c4287cf8c0f8da5bf75bf3c22abb4dbc0e3cd7 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Fri, 11 Dec 2026 17:28:32 +0800
+Subject: [PATCH] enroll: reuse the persisted DHA key so re-enrollment cannot
+ strand a device
+
+register_dha_with_pubkey was the second mint site and still called
+new_random() unconditionally, so `enroll` registered a fresh device on
+every run even after the dha-init fix. The server derives the device ids
+from the submitted public key, which is why the previous device was left
+orphaned each time.
+
+Thread a reuse_key parameter through the call and have cmd_enroll feed
+it the persisted dha_dpop_key.pem. Persistence is now driven by an
+explicit needs_persist flag instead of a bare path-exists check, because
+the old guard silently skipped the write when the key was new.
+---
+ src/commands/enrollment.rs | 21 +++++++++++++++++----
+ src/control/enroll.rs      | 13 +++++++++++--
+ 2 files changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index 744516b..32d4742 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -276,8 +276,19 @@ pub(crate) async fn cmd_enroll(
+     let (auth_jwt, device_id, user_id, duo_device_id, dha_base_url, san_map, auth_dpop) =
+         if let Some(ref dha_reg_url) = claims.dha_reg_url {
+             println!("  DHA Registration URL : {}", dha_reg_url);
++            // Re-enroll against the identity already on disk when there is one:
++            // the server keys the device ids off the submitted public key, so
++            // minting a fresh key here would register yet another device and
++            // orphan the previous one. `dha-init` behaves the same way.
++            let dha_key_path = mgr.base_dir().join("dha_dpop_key.pem");
++            let persisted_pem = fs::read_to_string(&dha_key_path).ok();
++            let (reuse_key, needs_persist) =
++                select_dha_key(persisted_pem.as_deref(), false, false);
++            if reuse_key.is_some() {
++                println!("  Reusing existing DHA keypair from {}", dha_key_path.display());
++            }
+             let (dha_jwt, dha_claims, dha_dpop) = svc
+-                .register_dha(dha_reg_url, &raw_token, &dr_jwt, &dpop, os_profile)
++                .register_dha_with_pubkey(dha_reg_url, &raw_token, &dr_jwt, &dpop, os_profile, None, reuse_key)
+                 .await
+                 .context("Failed to complete DHA posture registration with Cisco Cloud")?;
+ 
+@@ -295,9 +306,11 @@ pub(crate) async fn cmd_enroll(
+             // Persist the DHA init JWT for offline experiments (injection txid etc.)
+             let init_jwt_path = mgr.base_dir().join("init_jwt.txt");
+             fs::write(&init_jwt_path, &dha_jwt)?;
+-            // The enrollInit-registered key (used for the Duo registration
+-            // payload signature and the ACME challenge proof).
+-            fs::write(mgr.base_dir().join("dha_dpop_key.pem"), dha_dpop.private_key_pem()?)?;
++            // Persist only when the key is new, so a re-run against an existing
++            // identity cannot rewrite the key the device is bound to.
++            if needs_persist {
++                fs::write(&dha_key_path, dha_dpop.private_key_pem()?)?;
++            }
+ 
+             // Duo-side device registration — required before dhaEnrollDone,
+             // otherwise the server returns 500 "404 response from DUO".
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index 2b9b444..2557379 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -315,7 +315,7 @@ impl EnrollmentService {
+         dpop: &DpopSigner,
+         os_profile: crate::plugins::OsProfile,
+     ) -> Result<(String, SsoClaims, DpopSigner)> {
+-        self.register_dha_with_pubkey(dha_reg_url, sso_jwt, dr_jwt, dpop, os_profile, None)
++        self.register_dha_with_pubkey(dha_reg_url, sso_jwt, dr_jwt, dpop, os_profile, None, None)
+             .await
+     }
+ 
+@@ -330,11 +330,20 @@ impl EnrollmentService {
+         dpop: &DpopSigner,
+         os_profile: crate::plugins::OsProfile,
+         dha_enroll_pubkey_override: Option<&str>,
++        reuse_key: Option<DpopSigner>,
+     ) -> Result<(String, SsoClaims, DpopSigner)> {
+         // The key pair whose public key is registered here is bound to the
+         // returned DHA_ENROLL_DONE_JWT. Callers must reuse it to sign the
+         // subsequent ACME ztna-jwt challenge proof.
+-        let dha_dpop = DpopSigner::new_random();
++        //
++        // The server derives the device ids from that public key, so minting a
++        // fresh one on every call registers a *new* device and strands the
++        // previous one. `reuse_key` lets a caller re-enroll against an existing
++        // identity instead.
++        let dha_dpop = match reuse_key {
++            Some(k) => k,
++            None => DpopSigner::new_random(),
++        };
+         let dha_enroll_pubkey = match dha_enroll_pubkey_override {
+             Some(pem) => pem.to_string(),
+             None => dha_dpop.public_key_pem()?,
+-- 
+2.55.0.windows.3
+
