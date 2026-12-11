@@ -315,7 +315,7 @@ impl EnrollmentService {
         dpop: &DpopSigner,
         os_profile: crate::plugins::OsProfile,
     ) -> Result<(String, SsoClaims, DpopSigner)> {
-        self.register_dha_with_pubkey(dha_reg_url, sso_jwt, dr_jwt, dpop, os_profile, None)
+        self.register_dha_with_pubkey(dha_reg_url, sso_jwt, dr_jwt, dpop, os_profile, None, None)
             .await
     }
 
@@ -330,11 +330,20 @@ impl EnrollmentService {
         dpop: &DpopSigner,
         os_profile: crate::plugins::OsProfile,
         dha_enroll_pubkey_override: Option<&str>,
+        reuse_key: Option<DpopSigner>,
     ) -> Result<(String, SsoClaims, DpopSigner)> {
         // The key pair whose public key is registered here is bound to the
         // returned DHA_ENROLL_DONE_JWT. Callers must reuse it to sign the
         // subsequent ACME ztna-jwt challenge proof.
-        let dha_dpop = DpopSigner::new_random();
+        //
+        // The server derives the device ids from that public key, so minting a
+        // fresh one on every call registers a *new* device and strands the
+        // previous one. `reuse_key` lets a caller re-enroll against an existing
+        // identity instead.
+        let dha_dpop = match reuse_key {
+            Some(k) => k,
+            None => DpopSigner::new_random(),
+        };
         let dha_enroll_pubkey = match dha_enroll_pubkey_override {
             Some(pem) => pem.to_string(),
             None => dha_dpop.public_key_pem()?,

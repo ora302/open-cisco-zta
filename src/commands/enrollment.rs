@@ -276,8 +276,19 @@ pub(crate) async fn cmd_enroll(
     let (auth_jwt, device_id, user_id, duo_device_id, dha_base_url, san_map, auth_dpop) =
         if let Some(ref dha_reg_url) = claims.dha_reg_url {
             println!("  DHA Registration URL : {}", dha_reg_url);
+            // Re-enroll against the identity already on disk when there is one:
+            // the server keys the device ids off the submitted public key, so
+            // minting a fresh key here would register yet another device and
+            // orphan the previous one. `dha-init` behaves the same way.
+            let dha_key_path = mgr.base_dir().join("dha_dpop_key.pem");
+            let persisted_pem = fs::read_to_string(&dha_key_path).ok();
+            let (reuse_key, needs_persist) =
+                select_dha_key(persisted_pem.as_deref(), false, false);
+            if reuse_key.is_some() {
+                println!("  Reusing existing DHA keypair from {}", dha_key_path.display());
+            }
             let (dha_jwt, dha_claims, dha_dpop) = svc
-                .register_dha(dha_reg_url, &raw_token, &dr_jwt, &dpop, os_profile)
+                .register_dha_with_pubkey(dha_reg_url, &raw_token, &dr_jwt, &dpop, os_profile, None, reuse_key)
                 .await
                 .context("Failed to complete DHA posture registration with Cisco Cloud")?;
 
@@ -295,9 +306,11 @@ pub(crate) async fn cmd_enroll(
             // Persist the DHA init JWT for offline experiments (injection txid etc.)
             let init_jwt_path = mgr.base_dir().join("init_jwt.txt");
             fs::write(&init_jwt_path, &dha_jwt)?;
-            // The enrollInit-registered key (used for the Duo registration
-            // payload signature and the ACME challenge proof).
-            fs::write(mgr.base_dir().join("dha_dpop_key.pem"), dha_dpop.private_key_pem()?)?;
+            // Persist only when the key is new, so a re-run against an existing
+            // identity cannot rewrite the key the device is bound to.
+            if needs_persist {
+                fs::write(&dha_key_path, dha_dpop.private_key_pem()?)?;
+            }
 
             // Duo-side device registration — required before dhaEnrollDone,
             // otherwise the server returns 500 "404 response from DUO".
