@@ -1,0 +1,30 @@
+# Cargo configuration.
+#
+# Shipped artefacts are always built with:
+#     cargo build --release --features vendored-openssl
+# The dev and test profiles exist only for `cargo test` and quick local checks.
+#
+# Why debug = 0 here:
+#   target/debug had grown to 16.4 GB, and almost none of it was the dependency
+#   graph. The bulk sat in target/debug/build/open-cisco-zta/<unit-hash>/, which
+#   Cargo keeps per distinct unit hash: 34 such directories, each holding a full
+#   copy of the executable at ~240 MB. Nearly all of those 240 MB is DWARF,
+#   because the Windows GNU toolchain embeds debuginfo in the binary instead of
+#   emitting a separate .pdb. Cargo never prunes stale unit hashes, so every
+#   build made under a different feature/env combination leaves one more copy
+#   behind. Turning debuginfo off shrinks each copy by roughly an order of
+#   magnitude, so a stray hash costs megabytes instead of a quarter gigabyte.
+#
+# What it costs: `cargo test` backtraces lose file/line detail, and a debugger
+# sees no locals. When you actually need that for one run, override it:
+#     CARGO_PROFILE_DEV_DEBUG=2 cargo test
+#
+# What it does not fix: already-written unit-hash directories. Cargo has no
+# garbage collector for them; remove target/debug (or target/debug/build) to
+# reclaim the space.
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
