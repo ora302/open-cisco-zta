@@ -79,6 +79,9 @@ pub(crate) enum Commands {
     #[command(about = "Check certificate days-to-expiry and whether the ACME renewal window is open (dry-run)")]
     RenewalStatus,
 
+    #[command(about = "Print the device identity recorded in every credential file and flag any disagreement between the done JWT, enrollment.json and the local DHA key — no network calls")]
+    IdentityCheck,
+
     #[command(about = "Re-run dhaEnrollInit using persisted SSO/DR/DPoP credentials; reuses dha_dpop_key.pem unless --new-key; optionally override dha_enroll_pubkey with a PEM file")]
     DhaInit {
         #[arg(long, help = "PEM file whose public key is sent as dha_enroll_pubkey")]

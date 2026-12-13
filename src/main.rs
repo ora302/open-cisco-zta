@@ -41,6 +41,7 @@ async fn main() -> Result<()> {
     let res = match cli.command {
         Commands::Status => commands::diag::cmd_status(&config_mgr).await,
         Commands::RenewalStatus => commands::diag::cmd_renewal_status(&config_mgr).await,
+        Commands::IdentityCheck => commands::enrollment::cmd_identity_check(&config_mgr),
         Commands::DevReg { reuse_id } => commands::enrollment::cmd_devreg(&config_mgr, reuse_id).await,
         Commands::DhaInit { pubkey, new_key, os_profile } => {
             commands::enrollment::cmd_dha_init(&config_mgr, pubkey.as_deref(), new_key, os_profile).await

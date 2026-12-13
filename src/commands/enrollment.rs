@@ -603,9 +603,6 @@ pub(crate) async fn cmd_enroll(
     Ok(())
 }
 
-/// Decide which DHA keypair to send to `dhaEnrollInit`, and whether the caller
-/// must persist a new one afterwards.
-///
 /// Decodes the payload segment of a JWT into JSON, or `None` when the file is
 /// missing / not a well-formed JWT.
 fn jwt_payload(tok: &str) -> Option<serde_json::Value> {
@@ -628,68 +625,172 @@ fn recorded_client_generated_id(mgr: &ConfigManager) -> Option<String> {
         .map(String::from)
 }
 
-/// Prints the device identity recorded in each credential file and refuses to
-/// continue when `done_jwt.txt` disagrees with `enrollment.json`.
+/// Every device identity this host records, plus what the local DHA key says
+/// about itself. Collected once so the pre-flight check and `identity-check`
+/// cannot drift apart.
+struct IdentitySnapshot {
+    state: Option<String>,
+    dr: Option<String>,
+    done: Option<String>,
+    /// The done JWT's `dha_pub_key_hash` claim: the key the CA will hold us to.
+    done_key_hash: Option<String>,
+    /// RFC 7638 thumbprint of the key we would actually sign with.
+    local_key_jkt: Option<String>,
+    has_local_key: bool,
+}
+
+impl IdentitySnapshot {
+    fn read(mgr: &ConfigManager) -> Self {
+        let dir = mgr.base_dir();
+        let claim = |file: &str, key: &str| -> Option<String> {
+            let tok = fs::read_to_string(dir.join(file)).ok()?;
+            jwt_payload(&tok)?
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        };
+        let key_pem = fs::read_to_string(dir.join("dha_dpop_key.pem")).ok();
+        Self {
+            state: fs::read_to_string(dir.join("enrollment.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v["ztna_device_id"].as_str().map(String::from)),
+            dr: claim("dr_jwt.txt", "module_device_id"),
+            done: claim("done_jwt.txt", "ztna_device_id"),
+            done_key_hash: claim("done_jwt.txt", "dha_pub_key_hash"),
+            local_key_jkt: key_pem
+                .as_deref()
+                .and_then(|p| DpopSigner::from_pem(p).ok())
+                .map(|s| s.jkt()),
+            has_local_key: key_pem.is_some(),
+        }
+    }
+
+    /// Nothing on disk yet: a genuine first run, with nothing to be incoherent
+    /// with.
+    fn is_empty(&self) -> bool {
+        self.state.is_none() && self.done.is_none() && self.dr.is_none()
+    }
+
+    /// The device ids disagree with each other.
+    fn device_mismatch(&self) -> Option<(&str, &str)> {
+        match (self.done.as_deref(), self.state.as_deref()) {
+            (Some(done), Some(state)) if done != state => Some((done, state)),
+            _ => None,
+        }
+    }
+
+    /// The done JWT was issued for a key other than the one we would sign with.
+    ///
+    /// This is the mismatch that actually reaches the CA: ACME presents the done
+    /// JWT as the DPoP bearer, so the challenge answer is a proof signed by the
+    /// local key while the JWT asserts a *different* key's thumbprint. The
+    /// refusal is correct — the JWT simply belongs to another device.
+    fn key_mismatch(&self) -> Option<(&str, &str)> {
+        match (self.done_key_hash.as_deref(), self.local_key_jkt.as_deref()) {
+            (Some(claim), Some(local)) if claim != local => Some((claim, local)),
+            _ => None,
+        }
+    }
+
+    fn report(&self) {
+        let show = |v: &Option<String>| v.clone().unwrap_or_else(|| "<none>".to_string());
+        println!("  Identity on disk:");
+        println!("    enrollment.json     : {}", show(&self.state));
+        println!("    dr_jwt.txt          : {}", show(&self.dr));
+        println!("    done_jwt.txt        : {}", show(&self.done));
+        println!(
+            "    dha_pub_key_hash    : {} (claimed by done_jwt.txt)",
+            show(&self.done_key_hash)
+        );
+        println!(
+            "    dha_dpop_key.pem    : {}{}",
+            if self.has_local_key { "present" } else { "<none>" },
+            match &self.local_key_jkt {
+                Some(jkt) => format!(" (jkt {jkt})"),
+                None => String::new(),
+            }
+        );
+    }
+}
+
+/// Prints the identity snapshot and refuses to continue when it is incoherent.
 ///
 /// `done_jwt.txt` is the only file that tells ACME which device we claim to be,
-/// and it is written by `dhaEnrollDone` on every run. A stale one is worse than
-/// a missing one: ACME will happily use it, the CA then rejects the binding
-/// between that device id and the signing key, and the failure surfaces as a
-/// `rejectedIdentifier` that looks like a server-side policy problem. It is not
-/// — the two files simply describe different devices.
+/// and it is rewritten by `dhaEnrollDone` on every run. A stale one is worse
+/// than a missing one: ACME will happily use it, the challenge answer is then
+/// signed by a key the JWT does not name, and the CA answers
+/// `rejectedIdentifier` — which reads like a server-side policy problem but is
+/// really two files describing different devices.
 fn check_identity_coherence(mgr: &ConfigManager) -> Result<()> {
-    let dir = mgr.base_dir();
-    let claim = |file: &str, key: &str| -> Option<String> {
-        let tok = fs::read_to_string(dir.join(file)).ok()?;
-        jwt_payload(&tok)?
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(String::from)
-    };
-
-    let state = fs::read_to_string(dir.join("enrollment.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["ztna_device_id"].as_str().map(String::from));
-    let done = claim("done_jwt.txt", "ztna_device_id");
-    let dr = claim("dr_jwt.txt", "module_device_id");
-
-    // Nothing on disk yet: genuine first run, nothing to be incoherent with.
-    if state.is_none() && done.is_none() && dr.is_none() {
+    let snap = IdentitySnapshot::read(mgr);
+    if snap.is_empty() {
         return Ok(());
     }
+    snap.report();
 
-    println!("  Identity on disk:");
-    println!(
-        "    enrollment.json     : {}",
-        state.as_deref().unwrap_or("<none>")
-    );
-    println!("    dr_jwt.txt          : {}", dr.as_deref().unwrap_or("<none>"));
-    println!(
-        "    done_jwt.txt        : {}",
-        done.as_deref().unwrap_or("<none>")
-    );
-    println!(
-        "    dha_dpop_key.pem    : {}",
-        if dir.join("dha_dpop_key.pem").exists() {
-            "present"
-        } else {
-            "<none>"
-        }
-    );
-
-    if let (Some(done), Some(state)) = (done.as_deref(), state.as_deref()) {
-        if done != state {
-            anyhow::bail!(
-                "done_jwt.txt names device {done} but enrollment.json names {state}.\n\
-                 The done JWT is stale, and ACME would answer it with rejectedIdentifier\n\
-                 because the CA will not bind that device id to this host's signing key.\n\
-                 Remove {} and re-run `enroll` so a fresh done JWT is issued for the\n\
-                 current identity.",
-                dir.join("done_jwt.txt").display()
-            );
-        }
+    let dir = mgr.base_dir();
+    if let Some((done, state)) = snap.device_mismatch() {
+        anyhow::bail!(
+            "done_jwt.txt names device {done} but enrollment.json names {state}.\n\
+             The done JWT is stale, and ACME would answer it with rejectedIdentifier\n\
+             because the CA will not bind that device id to this host's signing key.\n\
+             Remove {} and re-run `enroll` so a fresh done JWT is issued for the\n\
+             current identity.",
+            dir.join("done_jwt.txt").display()
+        );
     }
+    if let Some((claim, local)) = snap.key_mismatch() {
+        anyhow::bail!(
+            "done_jwt.txt was issued for dha_pub_key_hash={claim}, but\n\
+             {} hashes to {local}.\n\
+             The done JWT belongs to a different device: ACME would sign the challenge\n\
+             answer with a key the JWT does not name, and the CA would answer\n\
+             rejectedIdentifier — correctly. Re-mint the done JWT (`dha-init` then\n\
+             `dha-done`), or restore the key this JWT was issued against.",
+            dir.join("dha_dpop_key.pem").display()
+        );
+    }
+    Ok(())
+}
+
+/// `identity-check`: the same checks as the `enroll` pre-flight, without a
+/// network round-trip, so an identity problem can be diagnosed on its own.
+///
+/// Returns an error only when the files disagree; a host with no enrollment at
+/// all is reported as such and exits 0.
+pub(crate) fn cmd_identity_check(mgr: &ConfigManager) -> Result<()> {
+    let snap = IdentitySnapshot::read(mgr);
+    println!("Config directory: {}", mgr.base_dir().display());
+    if snap.is_empty() {
+        println!("  No enrollment on this host.");
+        return Ok(());
+    }
+    snap.report();
+
+    let mut problems = 0;
+    if let Some((done, state)) = snap.device_mismatch() {
+        println!("\n  [X] device id: done_jwt.txt={done} != enrollment.json={state}");
+        problems += 1;
+    } else if snap.done.is_some() && snap.state.is_some() {
+        println!("\n  [OK] device id: done_jwt.txt and enrollment.json agree");
+    }
+    if let Some((claim, local)) = snap.key_mismatch() {
+        println!("\n  [X] bearer key: done_jwt.txt claims {claim}");
+        println!("                     local key is {local}");
+        problems += 1;
+    } else if snap.done_key_hash.is_some() && snap.local_key_jkt.is_some() {
+        println!("  [OK] bearer key: done_jwt.txt names the local key");
+    }
+    if snap.done_key_hash.is_some() && !snap.has_local_key {
+        println!("\n  [!] done_jwt.txt names a key but dha_dpop_key.pem is missing");
+        problems += 1;
+    }
+
+    if problems > 0 {
+        anyhow::bail!("{problems} identity inconsistency(ies) found");
+    }
+    println!("\n  Identity is coherent.");
     Ok(())
 }
 
