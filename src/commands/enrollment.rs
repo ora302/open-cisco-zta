@@ -589,7 +589,9 @@ async fn issue_then_save(
     issue
         .await
         .context("Failed to issue genuine client mTLS certificate via Cisco ACME")?;
-    mgr.save_enrollment(enrollment)
+    mgr.save_enrollment(enrollment).with_context(|| {
+        "Certificate was issued but enrollment.json could not be saved; re-run enroll"
+    })
 }
 
 /// Decide which DHA keypair to send to `dhaEnrollInit`, and whether the caller

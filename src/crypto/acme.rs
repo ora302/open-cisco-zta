@@ -388,7 +388,9 @@ impl AcmeClient {
         if !status.is_success() {
             return Err(acme_response_error("order submission", status, &text));
         }
-        println!("  [order response] {}", text.chars().take(1200).collect::<String>());
+        if std::env::var("ZTA_DUMP").is_ok() {
+            println!("  [order response] {}", text.chars().take(1200).collect::<String>());
+        }
 
         let order_url = headers
             .get("location")
@@ -417,7 +419,9 @@ impl AcmeClient {
 
         let raw: serde_json::Value = serde_json::from_str(&text)
             .map_err(|_| anyhow::anyhow!("Invalid ACME authorization response (HTTP {})", status.as_u16()))?;
-        println!("  [authz FULL] {}", text.chars().take(2000).collect::<String>());
+        if std::env::var("ZTA_DUMP").is_ok() {
+            println!("  [authz FULL] {}", text.chars().take(2000).collect::<String>());
+        }
 
         let authz: AcmeAuthorization = serde_json::from_str(&text)
             .map_err(|_| anyhow::anyhow!("Invalid ACME authorization response (HTTP {})", status.as_u16()))?;
@@ -467,9 +471,11 @@ impl AcmeClient {
             .await?;
 
         if !status.is_success() {
-            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(text.trim()) {
-                if let Ok(s) = String::from_utf8(raw) {
-                    println!("  [ACME problem] {}", s);
+            if std::env::var("ZTA_DUMP").is_ok() {
+                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(text.trim()) {
+                    if let Ok(s) = String::from_utf8(raw) {
+                        println!("  [ACME problem] {}", s);
+                    }
                 }
             }
             return Err(acme_response_error("challenge response", status, &text));
