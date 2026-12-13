@@ -1,0 +1,189 @@
+From 1aa44caea315c39fcf58692560407c1c6147f783 Mon Sep 17 00:00:00 2001
+From: Sky <skylabward@gmail.com>
+Date: Sun, 13 Dec 2026 19:11:25 +0700
+Subject: [PATCH] acidex: accept the documented macos profile spelling
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+clap derives the ValueEnum name `mac-os` from `MacOS`, so `--os-profile
+macos` — the spelling used in README and docs — was rejected before any
+request was made. Give the variant the documented name and keep the old
+aliases working.
+
+The macOS payload fields also take `ZTA_OS_{NAME,VERSION,ARCH,PLATFORM}`
+and `ZTA_CLIENT_PLATFORM` overrides so a tenant allow-list can be probed
+without a browser round-trip; the defaults remain the detected macOS
+values.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ docs/architecture.md  |  3 ++-
+ docs/cli-reference.md |  5 +++--
+ docs/configuration.md |  5 ++++-
+ docs/features.md      |  2 ++
+ src/plugins/acidex.rs | 41 +++++++++++++++++++++++++++++++++++------
+ 5 files changed, 46 insertions(+), 10 deletions(-)
+
+diff --git a/docs/architecture.md b/docs/architecture.md
+index f50ebba..e34f264 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -355,10 +355,11 @@ The payload contains three core sections:
+ 
+ ### 5.2 OS Profiles (`OsProfile`)
+ 
+-Three profiles are supported:
++Four profiles are supported:
+ - `auto`: Automatically detects the host operating system and queries local hardware info.
+ - `linux`: Generates a compliant Linux profile (`Ubuntu 22.04 LTS`, `linux-x86_64`, Linux 6.5 kernel).
+ - `windows`: Generates a compliant Windows profile (`Windows 11 Enterprise`, `10.0.22631`).
++- `macos` (also `mac-os`, `mac`, `darwin`): Reports the native macOS identity and hardware facts.
+ 
+ ### 5.3 Multi-Stage Invariant Consistency
+ 
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index bcf5d4f..7d1986b 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -35,7 +35,7 @@ open-cisco-zta enroll [OPTIONS]
+ | Flag / Option | Type | Default | Description |
+ | :--- | :--- | :--- | :--- |
+ | `--token <JWT>` | String | *None* | Pass corporate SSO JWT token directly to bypass automated browser login. |
+-| `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | `auto` | OS posture profile (`auto`, `linux`, `windows`). |
++| `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | `auto` | OS posture profile (`auto`, `linux`, `windows`, `macos`). |
+ | `--allow-root` | Flag | `false` | Allow running enrollment as root/sudo (normally blocked to protect browser cookies and user permissions). |
+ | `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom directory to save configuration and certificates. |
+ 
+@@ -71,7 +71,7 @@ open-cisco-zta run [OPTIONS]
+ | :--- | :--- | :--- | :--- |
+ | `--proxy-only` | Flag | `false` | Run in userspace SOCKS5h proxy mode only (no TUN interface, no root/Administrator needed). On Windows, omit it to use Wintun TUN mode. |
+ | `-f, --force` | Flag | `false` | Force start even if conflicting official Cisco daemons (`csc_zta_agent`, `acsockd`) are detected. |
+-| `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | Profile from `enrollment.json` | Override client OS posture profile (`auto`, `linux`, `windows`). |
++| `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | Profile from `enrollment.json` | Override client OS posture profile (`auto`, `linux`, `windows`, `macos`). |
+ | `--socks-addr <IP:PORT>` | SocketAddr | `127.0.0.1:1080` | Local SOCKS5h proxy listen address. |
+ | `--dns-addr <IP:PORT>` | SocketAddr | `127.0.0.1:1053` | Embedded Fake-IP DNS server listen address. |
+ | `--upstream-dns <IP:PORT>` | SocketAddr | `1.1.1.1:53` | Upstream DNS resolver for non-corporate public domains. |
+@@ -474,6 +474,7 @@ jq '.flow_log | group_by(.verdict) | map({v: .[0].verdict, n: length})' /tmp/ztn
+ | `ZTA_ACME_ACCOUNT_ONLY_EXISTING` | Probe `newAccount` with `onlyReturnExisting` instead of creating a new account. |
+ | `ZTA_SAN_DHAID` | Override the `urn:cisco:sse:dhaid` identifier used in the ACME order. |
+ | `ZTA_SAN_MAP_FILE` | JSON file that completely replaces the ACME SAN map before order submission. |
++| `ZTA_OS_NAME` / `ZTA_OS_VERSION` / `ZTA_OS_ARCH` / `ZTA_OS_PLATFORM` / `ZTA_CLIENT_PLATFORM` | macOS profile only. Diagnostic overrides for the `acidex` OS fields during enrollment debugging; defaults are the detected macOS values. |
+ | `ZTA_REG_SIG_MODE` | `dha` (default) or `ksp` for Duo `registration/complete` signature parity. |
+ | `ZTA_POSTURE_SIGN_MODE` | Posture report signing mode: `tpm` (in-process TBS), `subprocess` (duosign.exe), `auto` (default, TPM then external), or `software` (plaintext P-256 PEM signing for hosts without a TPM, e.g. cloud VMs). |
+ | `ZTA_POSTURE_PRIVKEY_PEM` | Required for `ZTA_POSTURE_SIGN_MODE=software`. Path to a PKCS#8 PEM P-256 private key; must be the private half of the server-registered device public key. Convert a SEC1 key with `openssl pkcs8 -topk8 -nocrypt` first. |
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 66fd712..5b916be 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -115,6 +115,9 @@ open-cisco-zta/
+ ├── client_cert.pem        # Signed mTLS client certificate chain
+ ├── client_key.pem         # Client EC P-256 private key (PEM format)
+ ├── machine_id             # Persistent hardware UDID for posture stability
++├── dpop_key.pem           # Enrollment DPoP key (reused across re-enrollment)
++├── dha_dpop_key.pem       # DHA enroll key; the server derives device IDs from it
++├── duo_computer_key.pem   # Non-Windows software stand-in for the Duo TPM key
+ ├── .update_cache.json     # Cached latest release version and check timestamp
+ ├── renewal_state.json     # Renewal attempts, backoff and last installed thumbprint
+ ├── proxy_cookies.json     # Proxy-issued cookies (e.g. posture-cookie) to replay
+@@ -165,7 +168,7 @@ Key fields:
+ - `ztna_device_id`: Canonical device ID issued by Cisco Umbrella.
+ - `config_sync_url`: Cloud URL used for dynamic policy sync via HTTP/1.1 mTLS.
+ - `config_etag`: ETag string received during the last successful policy sync.
+-- `os_profile`: OS posture profile selected during enrollment (`auto`, `linux`, `windows`).
++- `os_profile`: OS posture profile selected during enrollment (`auto`, `linux`, `windows`, `macos`).
+ 
+ ---
+ 
+diff --git a/docs/features.md b/docs/features.md
+index 7790534..e8b1391 100644
+--- a/docs/features.md
++++ b/docs/features.md
+@@ -52,6 +52,8 @@ Enterprise posture rules often restrict access to specific operating systems (fo
+   - `auto`: Uses the native host OS information.
+   - `linux`: Emulates an authorized Ubuntu 22.04 LTS x86_64 workstation with modern kernel metadata.
+   - `windows`: Emulates an enterprise Windows 11 Enterprise installation (`10.0.22631`).
++  - `macos`: Reports the native macOS identity, version, model and hardware serial.
++- **Server-side OS verdict:** A tenant's DHA service can reject a profile with `400 unsupported OS`; changing posture fields does not alter that verdict. On platforms without a TPM, `enroll` completes the staged Duo step with a persisted software P-256 key (`duo_computer_key.pem`).
+ - **Protocol Consistency:** Posture attributes are consistently applied across all stages:
+   1. **Device Enrollment:** Hardware and OS identity exchanged during DHA registration (`register_dha`).
+   2. **ConfigSync:** Attached to mTLS policy synchronization requests.
+diff --git a/src/plugins/acidex.rs b/src/plugins/acidex.rs
+index baeee58..9cf30a0 100644
+--- a/src/plugins/acidex.rs
++++ b/src/plugins/acidex.rs
+@@ -7,6 +7,7 @@ pub enum OsProfile {
+     Auto,
+     Linux,
+     Windows,
++    #[value(name = "macos", alias = "mac-os", alias = "mac", alias = "darwin")]
+     MacOS,
+ }
+ 
+@@ -338,7 +339,18 @@ impl AcidexPayload {
+             OsProfile::MacOS => {
+                 let udid = detect_macos_udid(&udid);
+                 let global_udid = udid.replace('-', "").to_uppercase();
+-                let arch = detect_macos_arch();
++                // Diagnostic overrides used to match the tenant's OS allow-list
++                // without a browser round-trip; unset in normal operation.
++                let arch = std::env::var("ZTA_OS_ARCH")
++                    .unwrap_or_else(|_| detect_macos_arch().to_string());
++                let os_name =
++                    std::env::var("ZTA_OS_NAME").unwrap_or_else(|_| "macOS".to_string());
++                let os_version = std::env::var("ZTA_OS_VERSION")
++                    .unwrap_or_else(|_| detect_macos_version());
++                let os_platform =
++                    std::env::var("ZTA_OS_PLATFORM").unwrap_or_else(|_| "mac".to_string());
++                let client_platform = std::env::var("ZTA_CLIENT_PLATFORM")
++                    .unwrap_or_else(|_| format!("mac-{arch}"));
+                 Self {
+                     status: OriginStatus {
+                         origin_type_name: "ztna_client".to_string(),
+@@ -347,14 +359,14 @@ impl AcidexPayload {
+                         client: ClientDetail {
+                             name: "Zero Trust Access".to_string(),
+                             version: "5.1.17.5300".to_string(),
+-                            platform: format!("mac-{arch}"),
++                            platform: client_platform,
+                             global_udid,
+                         },
+                         os: OsDetail {
+-                            name: "macOS".to_string(),
+-                            version: detect_macos_version(),
+-                            arch: arch.to_string(),
+-                            platform: "mac".to_string(),
++                            name: os_name,
++                            version: os_version,
++                            arch,
++                            platform: os_platform,
+                         },
+                         system: SystemDetail {
+                             hostname,
+@@ -392,6 +404,23 @@ mod tests {
+         assert_eq!("darwin".parse::<OsProfile>().unwrap(), OsProfile::MacOS);
+     }
+ 
++    /// The docs and README spell it `macos`; clap's derived name used to be
++    /// `mac-os` only, so the documented command was rejected.
++    #[test]
++    fn test_clap_accepts_documented_macos_spelling() {
++        use clap::Parser;
++        #[derive(Parser)]
++        struct Args {
++            #[arg(long)]
++            os_profile: OsProfile,
++        }
++        for spelling in ["macos", "mac-os", "mac", "darwin"] {
++            let parsed = Args::try_parse_from(["test", "--os-profile", spelling])
++                .unwrap_or_else(|e| panic!("{spelling} rejected: {e}"));
++            assert_eq!(parsed.os_profile, OsProfile::MacOS);
++        }
++    }
++
+     #[test]
+     fn test_spoofed_linux_profile() {
+         let payload = AcidexPayload::with_profile(OsProfile::Linux);
+-- 
+2.39.5 (Apple Git-154)
+

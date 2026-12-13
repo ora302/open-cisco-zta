@@ -1,0 +1,57 @@
+From d46122c65e06115aaae6cc5f199bc19c49f30399 Mon Sep 17 00:00:00 2001
+From: Sky <skylabward@gmail.com>
+Date: Sun, 13 Dec 2026 19:11:09 +0700
+Subject: [PATCH] steering: accept proxy server URLs without a scheme
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Cisco's policy emits some `proxy_servers[].url` values as bare hosts
+(`proxy-<org>.zpc.sse.cisco.com`). `url::Url::parse` rejected them, so the
+whole steering rule — and its pause state — was silently dropped and every
+flow fell back to the default headend. Default to https when the raw value
+does not parse.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/dataplane/steering.rs | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/dataplane/steering.rs b/src/dataplane/steering.rs
+index 47f1ab1..8cca317 100644
+--- a/src/dataplane/steering.rs
++++ b/src/dataplane/steering.rs
+@@ -89,7 +89,12 @@ pub struct HeadendSelector {
+ }
+ 
+ fn parse_server_url(id: &str, label: Option<String>, raw: &str) -> Option<HeadendEndpoint> {
+-    let parsed = url::Url::parse(raw).ok()?;
++    // Cisco's policy sends some server URLs without a scheme
++    // (`proxy-<org>.zpc.sse.cisco.com`). Without defaulting to https the whole
++    // steering rule — and its pause state — is silently dropped.
++    let parsed = url::Url::parse(raw)
++        .or_else(|_| url::Url::parse(&format!("https://{raw}")))
++        .ok()?;
+     let host = parsed.host_str()?.to_string();
+     if host.is_empty() {
+         return None;
+@@ -871,6 +876,16 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn scheme_less_server_url_still_steers() {
++        let mut c = cfg();
++        c.proxy_servers.as_mut().unwrap()[0].url = "proxy-a.zpc.sse.cisco.com".into();
++        let s = HeadendSelector::from_config(&c, "fallback.sse.cisco.com".into(), 443);
++        let a = s.select("app.apac.corp:443");
++        assert_eq!(a.endpoint.host, "proxy-a.zpc.sse.cisco.com");
++        assert_eq!(a.proxy_config_id.as_deref(), Some("pc-a"));
++    }
++
+     #[test]
+     fn test_multi_headend_selection() {
+         let s = HeadendSelector::from_config(&cfg(), "fallback.sse.cisco.com".into(), 443);
+-- 
+2.39.5 (Apple Git-154)
+

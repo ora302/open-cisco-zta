@@ -68,3 +68,6 @@
 0069-import-official-mirror-service-dir.patch
 0070-enroll-reuse-dha-key.patch
 0071-cargo-config-dev-debuginfo.patch
+0072-steering-scheme-less-url.patch
+0073-acidex-macos-profile.patch
+0074-enroll-staged-duo-software-key.patch
