@@ -1,0 +1,239 @@
+diff --git a/src/crypto/acme.rs b/src/crypto/acme.rs
+index 5e8b49e..f237159 100644
+--- a/src/crypto/acme.rs
++++ b/src/crypto/acme.rs
+@@ -54,6 +54,31 @@ pub struct AcmeAuthorization {
+     pub challenges: Vec<AcmeChallenge>,
+ }
+ 
++/// Reports an ACME failure as stage + HTTP status + a recognized problem code.
++/// Never echoes the response body: it can carry tenant identifiers and
++/// server-supplied detail.
++fn acme_response_error(stage: &str, status: reqwest::StatusCode, text: &str) -> anyhow::Error {
++    let problem = serde_json::from_str::<serde_json::Value>(text).ok();
++    let kind = problem
++        .as_ref()
++        .and_then(|body| body.get("type").or_else(|| body.get("error")?.get("type")))
++        .and_then(|kind| kind.as_str())
++        .and_then(|kind| kind.strip_prefix("urn:ietf:params:acme:error:"));
++    let category = match kind {
++        Some("badCSR") => "badCSR",
++        Some("badNonce") => "badNonce",
++        Some("malformed") => "malformed",
++        Some("orderNotReady") => "orderNotReady",
++        Some("rateLimited") => "rateLimited",
++        Some("rejectedIdentifier") => "rejectedIdentifier",
++        Some("serverInternal") => "serverInternal",
++        Some("unauthorized") => "unauthorized",
++        Some("unsupportedIdentifier") => "unsupportedIdentifier",
++        _ => "unclassified response",
++    };
++    anyhow::anyhow!("ACME {stage} failed (HTTP {}): {category}", status.as_u16())
++}
++
+ /// Optional external signer for the ACME account key (experiment line 1).
+ /// The official csc_zta_agent sources its ACME account key from a persisted
+ /// hardware-backed machine key store (`GetAccountPubKey` callback +
+@@ -322,7 +347,7 @@ impl AcmeClient {
+         }
+ 
+         if !status.is_success() && status != reqwest::StatusCode::OK && status != reqwest::StatusCode::CREATED {
+-            bail!("Failed to create ACME account ({status}): {text}");
++            return Err(acme_response_error("account creation", status, &text));
+         }
+ 
+         let account_url = headers
+@@ -361,7 +386,7 @@ impl AcmeClient {
+             .await?;
+ 
+         if !status.is_success() {
+-            bail!("Failed to submit ACME order ({status}): {text}");
++            return Err(acme_response_error("order submission", status, &text));
+         }
+         println!("  [order response] {}", text.chars().take(1200).collect::<String>());
+ 
+@@ -372,7 +397,7 @@ impl AcmeClient {
+             .to_string();
+ 
+         let order: AcmeOrder = serde_json::from_str(&text)
+-            .with_context(|| format!("Failed to parse ACME order response: {text}"))?;
++            .map_err(|_| anyhow::anyhow!("Invalid ACME order response (HTTP {})", status.as_u16()))?;
+ 
+         Ok((order_url, order))
+     }
+@@ -387,15 +412,15 @@ impl AcmeClient {
+             .await?;
+ 
+         if !status.is_success() {
+-            bail!("Failed to fetch ACME authorization ({status}): {text}");
++            return Err(acme_response_error("authorization fetch", status, &text));
+         }
+ 
+         let raw: serde_json::Value = serde_json::from_str(&text)
+-            .with_context(|| format!("Failed to parse authorization response: {text}"))?;
++            .map_err(|_| anyhow::anyhow!("Invalid ACME authorization response (HTTP {})", status.as_u16()))?;
+         println!("  [authz FULL] {}", text.chars().take(2000).collect::<String>());
+ 
+         let authz: AcmeAuthorization = serde_json::from_str(&text)
+-            .with_context(|| format!("Failed to parse authorization response: {text}"))?;
++            .map_err(|_| anyhow::anyhow!("Invalid ACME authorization response (HTTP {})", status.as_u16()))?;
+ 
+         let ident_value = raw["identifier"]["value"].as_str().map(|s| s.to_string());
+         let mut challs: Vec<AcmeChallenge> = authz.challenges;
+@@ -447,7 +472,7 @@ impl AcmeClient {
+                     println!("  [ACME problem] {}", s);
+                 }
+             }
+-            bail!("Failed to respond to ACME challenge ({status}): {text}");
++            return Err(acme_response_error("challenge response", status, &text));
+         }
+ 
+         Ok(())
+@@ -500,7 +525,7 @@ impl AcmeClient {
+             .await?;
+ 
+         if !status.is_success() {
+-            bail!("Failed to respond to ACME renewal challenge ({status}): {text}");
++            return Err(acme_response_error("renewal challenge response", status, &text));
+         }
+ 
+         Ok(())
+@@ -518,10 +543,10 @@ impl AcmeClient {
+         // Re-fetch is avoided by re-querying: simplest is to re-issue the POST.
+         let (status, _headers, text) = self.send_jws(authz_url, new_nonce_url, b"", &[]).await?;
+         if !status.is_success() {
+-            bail!("Failed to fetch ACME authorization ({status}): {text}");
++            return Err(acme_response_error("authorization fetch", status, &text));
+         }
+         let authz: AcmeAuthorization = serde_json::from_str(&text)
+-            .with_context(|| format!("Failed to parse authorization response: {text}"))?;
++            .map_err(|_| anyhow::anyhow!("Invalid ACME authorization response (HTTP {})", status.as_u16()))?;
+         let _ = &mut chall;
+         for c in authz.challenges {
+             if c.r#type == challenge_type {
+@@ -547,11 +572,11 @@ impl AcmeClient {
+             .await?;
+ 
+         if !status.is_success() {
+-            bail!("Failed to finalize ACME order ({status}): {text}");
++            return Err(acme_response_error("order finalization", status, &text));
+         }
+ 
+         let order: AcmeOrder = serde_json::from_str(&text)
+-            .with_context(|| format!("Failed to parse finalize response: {text}"))?;
++            .map_err(|_| anyhow::anyhow!("Invalid ACME finalize response (HTTP {})", status.as_u16()))?;
+ 
+         Ok(order)
+     }
+@@ -570,11 +595,11 @@ impl AcmeClient {
+                 .await?;
+ 
+             if !status.is_success() {
+-                bail!("Failed polling ACME order ({status}): {text}");
++                return Err(acme_response_error("order polling", status, &text));
+             }
+ 
+             let order: AcmeOrder = serde_json::from_str(&text)
+-                .with_context(|| format!("Failed to parse polled order: {text}"))?;
++                .map_err(|_| anyhow::anyhow!("Invalid ACME poll response (HTTP {})", status.as_u16()))?;
+ 
+             tracing::info!("ACME order poll attempt {}/{}: status={}", attempt, max_attempts, order.status);
+ 
+@@ -582,7 +607,7 @@ impl AcmeClient {
+                 return Ok(order);
+             }
+             if order.status == "invalid" {
+-                bail!("ACME order marked as invalid by server: {text}");
++                return Err(acme_response_error("order validation (invalid order)", status, &text));
+             }
+         }
+ 
+@@ -612,11 +637,11 @@ impl AcmeClient {
+                 .await?;
+ 
+             if !status.is_success() {
+-                bail!("Failed polling ACME challenge ({status}): {text}");
++                return Err(acme_response_error("challenge polling", status, &text));
+             }
+ 
+             let v: serde_json::Value = serde_json::from_str(&text)
+-                .with_context(|| format!("Failed to parse polled challenge: {text}"))?;
++                .map_err(|_| anyhow::anyhow!("Invalid ACME polled challenge response (HTTP {})", status.as_u16()))?;
+             let st = v["status"]
+                 .as_str()
+                 .or_else(|| v["challengeStatus"].as_str())
+@@ -629,7 +654,11 @@ impl AcmeClient {
+             match st {
+                 "valid" => return Ok(()),
+                 "invalid" | "failed" | "rejected" => {
+-                    bail!("ACME challenge marked {st} by server: {text}")
++                    return Err(acme_response_error(
++                        &format!("challenge marked {st} by server"),
++                        status,
++                        &text,
++                    ));
+                 }
+                 _ => {} // pending / processing / (none): keep polling
+             }
+@@ -665,11 +694,12 @@ impl AcmeClient {
+             .send()
+             .await?;
+ 
++        let status = resp.status();
+         let text = resp.text().await?;
+         if text.contains("BEGIN CERTIFICATE") {
+             Ok(text)
+         } else {
+-            bail!("Failed to download certificate from {cert_url}: {text}")
++            Err(acme_response_error("certificate download (GET)", status, &text))
+         }
+     }
+ 
+@@ -737,10 +767,14 @@ impl AcmeClient {
+             .send_jws(authz_url, new_nonce_url, b"", &[])
+             .await?;
+         if !status.is_success() {
+-            bail!("Failed to fetch authorization for challenge listing ({status}): {text}");
++            return Err(acme_response_error(
++                "authorization fetch for challenge listing",
++                status,
++                &text,
++            ));
+         }
+         let authz: AcmeAuthorization = serde_json::from_str(&text)
+-            .with_context(|| format!("Failed to parse authorization: {text}"))?;
++            .map_err(|_| anyhow::anyhow!("Invalid ACME authorization response (HTTP {})", status.as_u16()))?;
+         Ok(authz
+             .challenges
+             .into_iter()
+@@ -753,6 +787,30 @@ impl AcmeClient {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn acme_response_errors_only_report_recognized_problem_types() {
++        let cases = [
++            (
++                r#"{"type":"urn:ietf:params:acme:error:rejectedIdentifier","detail":"private-fixture"}"#,
++                "rejectedIdentifier",
++            ),
++            (
++                r#"{"error":{"type":"urn:ietf:params:acme:error:malformed","detail":"private-fixture"}}"#,
++                "malformed",
++            ),
++            (r#"{"type":"urn:ietf:params:acme:error:private-fixture"}"#, "unclassified response"),
++            (r#"{"detail":"rejectedIdentifier private-fixture"}"#, "unclassified response"),
++            ("opaque response private-fixture", "unclassified response"),
++        ];
++        for (body, expected) in cases {
++            let error = acme_response_error("challenge response", reqwest::StatusCode::BAD_REQUEST, body);
++            let report = format!("{error:#?}");
++            assert!(report.contains("ACME challenge response failed (HTTP 400)"));
++            assert!(!report.contains("private-fixture"), "raw response leaked: {report}");
++            assert!(report.contains(expected), "unexpected error: {report}");
++        }
++    }
++
+     #[test]
+     fn test_generate_key_and_csr() {
+         let san_uris = vec![

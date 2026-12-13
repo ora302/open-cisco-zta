@@ -73,3 +73,5 @@
 0074-enroll-staged-duo-software-key.patch
 0075-remote-signer.patch
 0076-audit-fixes.patch
+0077-enroll-save-after-issuance.patch
+0078-acme-error-redaction.patch
