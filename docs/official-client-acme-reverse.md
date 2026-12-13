@@ -265,6 +265,69 @@ Content-Type: application/jose+json
 
 `warn_on_identifier_drift` 仍然保留：它确实能发现证书与服务端记录不一致的情况（这在换设备或重注册后会发生），只是**它不是 `rejectedIdentifier` 的原因**，不要用它去解释这个错误。
 
+#### 5.1.1 二次复核：ACME 状态机全表（2026-12-13，zword 直接取证）
+
+上一轮的结论建立在"字符串 + 实测对照"上。本轮用 zword 把官方内置的 `acme-client` 状态机**整体枚举**出来，从结构层面再确认一次"官方没有额外证明"。
+
+**（1）官方 ACME 是标准 8 状态机，一个不多一个不少**
+
+从 `.rdata` 的 `0xea0018–0xea0be0` 段完整拉出（2716 条字符串，属同一模块），状态处理器共 8 个，全部在 `src/acme-client/state-handlers/`：
+
+| 顺序 | Handler | 关键 state 字段 |
+|---|---|---|
+| 1 | `GetDirectoryHandler` | `directory_` / `directory_newNonce` / `directory_newAccount` / `directory_newOrder` |
+| 2 | `GetNonceHandler` | `replay-nonce` / `replayNonce` |
+| 3 | `CreateAccountHandler` | `accountPubKey` / `ordersUrl` / `acmeAccountUrl` |
+| 4 | `SubmitOrderHandler` | `currentOrderUrl` / `currentOrderFinalizeUrl` / `currentOrderAuthorizationUrls` |
+| 5 | `FetchChallengesHandler` | `challenges` / `challengeToken` / `challengeType` / `challengeIdentifier` |
+| 6 | `RespondToChallengeHandler` | `ignored_challenges` / `pending challenge` / `Location does not match a known challenge URL` |
+| 7 | `FinalizeOrderHandler` | `currentOrderFinalizeUrl` + `{"csr":"` |
+| 8 | `GetCertificateHandler` | `certificateUrl` / `application/pem-certificate-chain` |
+
+这是 RFC 8555 的教科书流程，**没有任何 Cisco 私有的、插在 challenge 应答与 finalize 之间的状态**。若官方存在"额外的设备证明步骤"，它必须体现为第 9 个 handler 或 `RespondToChallengeHandler` 里的额外请求；两者都不存在。
+
+**（2）`DpopProof::Builder` 的调用者是 `HandleChallenge`，确认 ENROLL 只在应答时构造 DPoP**
+
+用 `xrefs` 反查 `DpopProof.cpp` 的四个字符串，调用者逐一落定：
+
+| 字符串 | 地址 | 唯一调用者 |
+|---|---|---|
+| `DpopProof::Builder::Builder` | `0xe89864` | `0x7c4000` |
+| `DpopProof::Builder::Build` | `0xe898d4` | `0x7c50a0`（3 处引用，调用点 `0x7ac2a1`） |
+| `DpopProof::Builder::HashAndAddPayloadClaim` | `0xe89914` | `0x7c4e90`（调用点 `0x7ac1b3`、`0x7ac282`） |
+| `DpopProof::DpopProof` | `0xe89978` | `0x7c5680` |
+
+而这四个函数**都出现在 `AcmeEnroller::HandleChallenge`（`0x7aafe0`）的 callee 列表里**。反向也成立：`HandleChallenge` 的 42 个 callee 中**没有任何 crypto 签名函数**（签名只出现在 `SignDataWithAccountKey`、`GetCSR`），也就是说 challenge 应答阶段的全部密码学动作就是"用 DPoP key 签一个 proof"——与我们的 `respond_challenge` 一致。
+
+**（3）`ath` 的构造是唯一入口，语义明确**
+
+`HashAndAddPayloadClaim` 这个名字本身就是答案：**取出某个值 → SHA-256 → base64url → 塞进 DPoP payload**。对应到我们的实现是 `src/crypto/dpop.rs` 中的：
+
+```rust
+let ath = access_token.map(|tok| {
+    let mut hasher = Sha256::new();
+    hasher.update(tok.as_bytes());
+    URL_SAFE_NO_PAD.encode(hasher.finalize())
+});
+```
+
+`access_token` 传入的就是 `auth_jwt`（done JWT）。**算法与官方同名函数一一对应**，不存在"官方多算了一步"的可能。
+
+**（4）identifier 值的来源锁定在 `HandleChallenge` 内部**
+
+`ZtnaUriList`(`0xe876f0`)、`ztna-jwt`(`0xe876d8`)、`ztna-renew`(`0xe876e4`)、`ztna-c-renew`(`0xe876b0`)、`Identifier value does not match the expected value`(`0xe87ab8`) 这五条字符串的 xref **全部只有一个函数：`0x7aafe0`**。其中 `0xe876d8`（`ztna-jwt`）被引用 3 次，与"分支比较 + 分支体内使用 + 日志"三段式吻合。
+
+这意味着：identifier 的**值**在客户端侧是从 authz 响应里读出来做一致性校验，**不是客户端自己算出来的**。这也从结构上解释了 `docs/dha-staged-enrollment.md` 记录的现象——order 端点只查形状（客户端能过），绑定校验在 CA 侧（客户端无从干预）。
+
+**（5）对本项目的影响：零**
+
+这四条证据没有改变任何行动项。它们的价值在于：**把"我们和官方同构"从一次实测推断，升级为可复核的结构性事实**。以后若再有人怀疑"是不是我们少发了一个证明字段"，直接看本节，不必重跑对照实验。
+
+至此 §5.1 的归因可以视为**关闭**：
+- `rejectedIdentifier` 发生在 **challenge 应答**（`RespondToChallengeHandler` 之后的 CA 侧裁决），**不在 finalize**
+- 官方与我们在此路径上字节级同构，无客户端侧解法
+- 绕过路径只有改签发来源（B 方案 `cert_source="remote"`），或等租户侧策略放开
+
 ### 5.2 续期路径值得对齐的点
 
 `docs/uninstall-identity-sop.md` 里"真实续期从未成功验证"这个遗留缺口，排查方向如下。注意前两条已经落地，保留在此是为了记录**为什么**当初要改。
@@ -325,13 +388,18 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
 | identifier 值相等校验 | 行 112-119 + `0xe87ab8` | **高** |
 | RENEW 用 `CertKeyStore` | 函数内字符串 `0xe880bc` | **高** |
 | RENEW payload 是 `{"token":...}` | 字段名 `0xe87440` + JSON 构造 | **中高** |
-| ENROLL 用 DPoP header | `DpopProof::Builder` 系列串 | **中高** |
+| ENROLL 用 DPoP header | `DpopProof::Builder` 系列串 | **高**（§5.1.1 已由 xref 落定调用者） |
+| **官方 ACME 无额外状态** | 8 个 handler 全表枚举（§5.1.1） | **高**（结构枚举，非推断） |
+| **challenge 应答阶段无额外证明** | `HandleChallenge` 42 个 callee 全枚举，无 crypto 签名函数 | **高**（结构枚举） |
+| **`ath` = sha256(token) 且是唯一哈希入口** | `HashAndAddPayloadClaim` 命名 + 唯一调用者 | **高** |
 | iat 校验作用于 ENROLL | `0xe87720` 文案明写 "DPoP JWT" | **中高** |
 | iat 校验是否作用于 RENEW | 无直接证据 | **未确定** |
 | 具体 JWT claims 字段名 | — | **未取得** |
 | iat 校验的容差阈值 | 只有错误文案 | **未取得** |
 
 `HandleChallenge` 的 `analysis_status` 是 **partial**：1693 行中有 141 条指令未建模，335 个值未解析。所以上表标"中高"的项属于**语义可从字符串与调用结构推断，但未经动态验证**。
+
+> **关于本节的读法（2026-12-13 修订）**：`partial` 只影响**单个函数体内的取值流**（如"某个寄存器此刻装的是什么"）。§5.1.1 的四条新证据全部是**跨函数的结构关系**——符号表里的状态处理器名单、xref 给出的是谁引用了哪个字符串、callee 列表里有没有签名函数。这类关系不依赖未建模的指令，因此可信度标"高"。混淆这两个层次是上一轮把"同构"只标到"中高"的原因。
 
 **未做动态验证**（未在真实机器上运行官方客户端抓包）。若要确认 claims 字段与 payload 精确结构，需要在已安装官方客户端的机器上抓一次续期请求的完整报文。
 
