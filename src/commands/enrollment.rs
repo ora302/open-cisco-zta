@@ -108,6 +108,7 @@ pub(crate) async fn cmd_enroll(
     token_file: Option<PathBuf>,
     os_profile: OsProfile,
     allow_root: bool,
+    new_id: bool,
 ) -> Result<()> {
     open_cisco_zta::control::check_enroll_privileges(allow_root)?;
 
@@ -260,7 +261,33 @@ pub(crate) async fn cmd_enroll(
     println!("  Config Sync URL : {}", config_sync_url);
     println!("  OS Profile      : {}", os_profile);
 
-    let client_gen_id = Uuid::new_v4().to_string();
+    // Refuse to proceed on a stale identity *before* a fresh done JWT is minted
+    // (an incoherent one would be silently overwritten, hiding the problem).
+    check_identity_coherence(mgr)?;
+
+    // Reuse the id already recorded in dr_jwt.txt. Umbrella keys the device
+    // record off client_generated_id, so minting a fresh UUID on every run
+    // creates a *new* device and abandons the one the persisted DHA keypair is
+    // bound to. A fresh UUID is only correct on a genuine first run, or when
+    // `--new-id` says a second device is actually wanted.
+    let client_gen_id = if new_id {
+        let id = Uuid::new_v4().to_string();
+        println!("  client_generated_id : {id} (fresh, --new-id)");
+        id
+    } else {
+        match recorded_client_generated_id(mgr) {
+            Some(id) => {
+                println!("  client_generated_id : {id} (reused from dr_jwt.txt)");
+                id
+            }
+            // First run on this host: there is no prior identity to reuse.
+            None => {
+                let id = Uuid::new_v4().to_string();
+                println!("  client_generated_id : {id} (fresh, no dr_jwt.txt)");
+                id
+            }
+        }
+    };
     let (dr_jwt, dev_reg_device_id) = svc
         .register_device(&dev_reg_url, &raw_token, &dpop, &client_gen_id)
         .await
@@ -579,6 +606,93 @@ pub(crate) async fn cmd_enroll(
 /// Decide which DHA keypair to send to `dhaEnrollInit`, and whether the caller
 /// must persist a new one afterwards.
 ///
+/// Decodes the payload segment of a JWT into JSON, or `None` when the file is
+/// missing / not a well-formed JWT.
+fn jwt_payload(tok: &str) -> Option<serde_json::Value> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use base64::Engine as _;
+    let b64 = tok.trim().trim_matches('"').split('.').nth(1)?;
+    serde_json::from_slice(&B64.decode(b64).ok()?).ok()
+}
+
+/// Reads the `client_generated_id` that Umbrella already assigned to this host.
+///
+/// The DR JWT carries it as `module_device_id`, which is the only local record
+/// of what we submitted last time. `None` means "never registered on this host".
+fn recorded_client_generated_id(mgr: &ConfigManager) -> Option<String> {
+    let dr = fs::read_to_string(mgr.base_dir().join("dr_jwt.txt")).ok()?;
+    let payload = jwt_payload(&dr)?;
+    payload["module_device_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Prints the device identity recorded in each credential file and refuses to
+/// continue when `done_jwt.txt` disagrees with `enrollment.json`.
+///
+/// `done_jwt.txt` is the only file that tells ACME which device we claim to be,
+/// and it is written by `dhaEnrollDone` on every run. A stale one is worse than
+/// a missing one: ACME will happily use it, the CA then rejects the binding
+/// between that device id and the signing key, and the failure surfaces as a
+/// `rejectedIdentifier` that looks like a server-side policy problem. It is not
+/// — the two files simply describe different devices.
+fn check_identity_coherence(mgr: &ConfigManager) -> Result<()> {
+    let dir = mgr.base_dir();
+    let claim = |file: &str, key: &str| -> Option<String> {
+        let tok = fs::read_to_string(dir.join(file)).ok()?;
+        jwt_payload(&tok)?
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    };
+
+    let state = fs::read_to_string(dir.join("enrollment.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["ztna_device_id"].as_str().map(String::from));
+    let done = claim("done_jwt.txt", "ztna_device_id");
+    let dr = claim("dr_jwt.txt", "module_device_id");
+
+    // Nothing on disk yet: genuine first run, nothing to be incoherent with.
+    if state.is_none() && done.is_none() && dr.is_none() {
+        return Ok(());
+    }
+
+    println!("  Identity on disk:");
+    println!(
+        "    enrollment.json     : {}",
+        state.as_deref().unwrap_or("<none>")
+    );
+    println!("    dr_jwt.txt          : {}", dr.as_deref().unwrap_or("<none>"));
+    println!(
+        "    done_jwt.txt        : {}",
+        done.as_deref().unwrap_or("<none>")
+    );
+    println!(
+        "    dha_dpop_key.pem    : {}",
+        if dir.join("dha_dpop_key.pem").exists() {
+            "present"
+        } else {
+            "<none>"
+        }
+    );
+
+    if let (Some(done), Some(state)) = (done.as_deref(), state.as_deref()) {
+        if done != state {
+            anyhow::bail!(
+                "done_jwt.txt names device {done} but enrollment.json names {state}.\n\
+                 The done JWT is stale, and ACME would answer it with rejectedIdentifier\n\
+                 because the CA will not bind that device id to this host's signing key.\n\
+                 Remove {} and re-run `enroll` so a fresh done JWT is issued for the\n\
+                 current identity.",
+                dir.join("done_jwt.txt").display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Split out from [`cmd_dha_init`] so the decision is testable without a network
 /// round-trip. The rule it encodes: the server derives the device ids from the
 /// submitted public key, so the key must stay stable across re-runs. A new key

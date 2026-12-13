@@ -290,6 +290,14 @@ pub(crate) enum Commands {
             help = "Allow running enrollment with root/sudo privileges (not recommended)"
         )]
         allow_root: bool,
+
+        #[arg(
+            long = "new-id",
+            help = "Mint a fresh client_generated_id instead of reusing the one in dr_jwt.txt. \
+                    Only correct for a genuinely new device: reusing the recorded id keeps the \
+                    server-side device record (and the DHA key binding) stable across re-runs."
+        )]
+        new_id: bool,
     },
 
     #[command(about = "Import enrollment & config from an installed official Cisco Secure Client, reusing its Windows certificate-store (TPM) mTLS identity")]

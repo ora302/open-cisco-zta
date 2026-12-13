@@ -139,7 +139,18 @@ async fn main() -> Result<()> {
             token_file,
             os_profile,
             allow_root,
-        } => commands::enrollment::cmd_enroll(&config_mgr, token, token_file, os_profile, allow_root).await,
+            new_id,
+        } => {
+            commands::enrollment::cmd_enroll(
+                &config_mgr,
+                token,
+                token_file,
+                os_profile,
+                allow_root,
+                new_id,
+            )
+            .await
+        }
         Commands::ImportOfficial { enrollment, config } => {
             commands::diag::cmd_import_official(&config_mgr, enrollment, config).await
         }

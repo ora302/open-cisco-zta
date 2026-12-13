@@ -286,12 +286,38 @@ impl EnrollmentService {
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        let assigned_device_id = body
+        // The server keys the device record off the *submitted*
+        // client_generated_id, so an absent echo is not an error — but a
+        // *different* echo means the server reassigned us, and silently keeping
+        // the old value would hand ACME a device id that no server-side key
+        // binding points at. That mismatch is exactly why the rejectedIdentifier
+        // investigation ran for weeks: the two ids diverged with no output.
+        let assigned_device_id = match body
             .get("ztna_device_id")
             .or_else(|| body.get("device_id"))
             .and_then(|v| v.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| client_generated_id.to_string());
+        {
+            Some(id) if id == client_generated_id => id.to_string(),
+            Some(id) => {
+                tracing::warn!(
+                    submitted = client_generated_id,
+                    assigned = id,
+                    "Device registration reassigned the device id; the local \
+                     client_generated_id is now stale"
+                );
+                println!(
+                    "  [!] server assigned device id {id} (submitted {client_generated_id})"
+                );
+                id.to_string()
+            }
+            None => {
+                tracing::info!(
+                    client_generated_id,
+                    "Registration response carried no device id; keeping the submitted value"
+                );
+                client_generated_id.to_string()
+            }
+        };
 
         let effective_jwt = if dr_jwt.is_empty() {
             tracing::info!("DR_JWT not returned separately, continuing with SSO JWT");
