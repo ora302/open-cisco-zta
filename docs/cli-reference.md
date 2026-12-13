@@ -359,10 +359,10 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" token-grant --grant cli
 Per-`proxy_config` pause, matching the official agent's semantics: a pause is
 time-boxed and expires on its own, a config with `pausable = false` refuses
 user pauses, and a pause from a higher-priority source (`mdm`, `policy`,
-`captive-portal`) cannot be overridden by a user pause.
+`captive-portal`) cannot be overridden or cleared by the CLI.
 
 ```bash
-open-cisco-zta pause [--config <ID>] [--duration <SECS>] [--reason <TEXT>] [--source user|mdm|policy]
+open-cisco-zta pause [--config <ID>] [--duration <SECS>] [--reason <TEXT>]
 open-cisco-zta unpause [--config <ID>]
 open-cisco-zta pause-status
 ```
@@ -370,9 +370,12 @@ open-cisco-zta pause-status
 | Flag / Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--config <ID>` | String | the only config, if there is exactly one | Proxy config to act on. Refuses to guess when the policy has several. |
-| `--duration <SECS>` | u64 | policy `max_pause_duration_s` | Pause length, clamped to the per-config cap. |
+| `--duration <SECS>` | u64 | policy `max_pause_duration_s` | Pause length, clamped to the per-config cap and the `global_settings.max_pause_duration_s` ceiling. |
 | `--reason <TEXT>` | String | `manual pause` | Reason shown in `pause-status` and logs. |
-| `--source <SRC>` | String | `user` | Who asked. A `user` pause never overrides an `mdm`/`policy`/`captive-portal` one. |
+
+The CLI always records a `user` pause, and `unpause` only clears `user` pauses;
+a pause owned by the captive portal, MDM or policy lifts itself when its
+condition clears.
 
 Pause state lives in `pause_state.json` in the config directory, so it survives
 a restart rather than silently unpausing.

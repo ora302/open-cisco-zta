@@ -136,7 +136,12 @@ impl Socks5Server {
                 }
             };
 
-            let authority = format!("{}:{}", target_host, target_port);
+            // A bare IPv6 literal (`fd00::1:443`) is not a valid HTTP
+            // authority; `Request::uri` rejects it, so bracket it.
+            let authority = match target_ip {
+                Some(std::net::IpAddr::V6(v6)) => format!("[{}]:{}", v6, target_port),
+                _ => format!("{}:{}", target_host, target_port),
+            };
             let is_corporate = router.should_route(&target_host, target_ip);
 
             tracing::info!(

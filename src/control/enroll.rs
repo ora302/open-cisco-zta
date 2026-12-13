@@ -416,7 +416,10 @@ impl EnrollmentService {
             let debug_dir = crate::config::ConfigManager::default_dir().join("debug");
             if fs::create_dir_all(&debug_dir).is_ok() {
                 let dump = format_dha_dump(status, &dump_headers, &text);
-                let _ = fs::write(debug_dir.join("dha_reg_response_dump.txt"), dump.as_bytes());
+                let _ = crate::config::write_private(
+                    &debug_dir.join("dha_reg_response_dump.txt"),
+                    dump.as_bytes(),
+                );
             }
         }
 
@@ -929,14 +932,24 @@ impl EnrollmentService {
         let reg_sig_val: serde_json::Value = serde_json::from_str(&reg_sig_b64)?;
 
         if std::env::var("ZTA_DUMP").is_ok() {
-            let _ = fs::write(base_dir.join("dbg_payload.json"), inner_json.as_bytes());
-            let _ = fs::write(base_dir.join("dbg_signed.bin"), payload_bytes);
-            let _ = fs::write(base_dir.join("dbg_device_sig.b64"), device_sig_b64.as_bytes());
-            let _ = fs::write(
-                base_dir.join("dbg_reg_sig.b64"),
+            // The payload embeds a live DHA JWT, so keep the whole dump private.
+            let _ = crate::config::write_private(
+                &base_dir.join("dbg_payload.json"),
+                inner_json.as_bytes(),
+            );
+            let _ = crate::config::write_private(&base_dir.join("dbg_signed.bin"), payload_bytes);
+            let _ = crate::config::write_private(
+                &base_dir.join("dbg_device_sig.b64"),
+                device_sig_b64.as_bytes(),
+            );
+            let _ = crate::config::write_private(
+                &base_dir.join("dbg_reg_sig.b64"),
                 reg_sig_val.as_str().unwrap_or("").as_bytes(),
             );
-            let _ = fs::write(base_dir.join("dbg_device_pub.pem"), device_pub_pem.as_bytes());
+            let _ = crate::config::write_private(
+                &base_dir.join("dbg_device_pub.pem"),
+                device_pub_pem.as_bytes(),
+            );
             println!("  dumped payload/signatures into {}", base_dir.display());
         }
 
@@ -1365,8 +1378,7 @@ impl EnrollmentService {
 
         fs::create_dir_all(output_dir)
             .with_context(|| format!("Failed to create output directory {:?}", output_dir))?;
-        fs::write(&key_file, priv_key_pem.as_bytes())
-            .with_context(|| format!("Failed to write private key to {:?}", key_file))?;
+        crate::config::write_private(&key_file, priv_key_pem.as_bytes())?;
         fs::write(&cert_file, cert_chain_pem.as_bytes())
             .with_context(|| format!("Failed to write certificate chain to {:?}", cert_file))?;
 
@@ -1559,7 +1571,7 @@ fn resolve_computer_key(base_dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
         Ok(pem) => pem,
         Err(_) => {
             let pem = DpopSigner::new_random().private_key_pem()?;
-            fs::write(&path, &pem).with_context(|| format!("write {}", path.display()))?;
+            crate::config::write_private(&path, pem.as_bytes())?;
             println!("  computer key        : software P-256 at {}", path.display());
             pem
         }

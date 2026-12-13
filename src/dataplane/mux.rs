@@ -8,7 +8,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -383,16 +383,17 @@ pub(crate) fn configure_proxy_tcp_socket(tcp: &TcpStream) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn configure_proxy_tcp_socket(_tcp: &TcpStream) {}
 
-/// Set when a renewed certificate has been installed into the certificate
-/// store. Checked once per connection lookup so every live transport drops a
-/// connection that was negotiated with the previous identity.
-static IDENTITY_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Bumped when a renewed certificate has been installed into the certificate
+/// store. Each transport remembers the generation it last saw, so *every*
+/// headend drops its connection negotiated with the previous identity (a
+/// single bool would be consumed by whichever mux asked first).
+static IDENTITY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Ask live mux transports to drop their cached connection because the stored
 /// identity changed. The next flow re-negotiates TLS and picks up the new
 /// certificate through `find_ztna_cert`.
 pub fn notify_identity_reload() {
-    IDENTITY_RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+    IDENTITY_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Canonical persistence key for proxy cookies: one bucket per headend.
@@ -418,6 +419,7 @@ pub struct Http2MuxTransport {
     cached_client: Arc<RwLock<Option<CachedH2Client>>>,
     connecting_lock: Arc<Mutex<()>>,
     next_conn_id: AtomicU64,
+    seen_identity_generation: AtomicU64,
     connect_timeout: Duration,
     /// `certMatchPolicy` DN rules + `trusted_cert_pins`. Additive to WebPKI
     /// validation, never a replacement for it.
@@ -446,6 +448,7 @@ impl Http2MuxTransport {
             cached_client: Arc::new(RwLock::new(None)),
             connecting_lock: Arc::new(Mutex::new(())),
             next_conn_id: AtomicU64::new(1),
+            seen_identity_generation: AtomicU64::new(IDENTITY_GENERATION.load(Ordering::SeqCst)),
             connect_timeout: H2_CONNECT_TIMEOUT,
             server_policy: ServerCertPolicy::none(),
         }
@@ -509,8 +512,14 @@ impl Http2MuxTransport {
     }
 
     async fn get_or_create_client(&self) -> Result<(u64, h2::client::SendRequest<Bytes>)> {
-        if IDENTITY_RELOAD_REQUESTED.swap(false, Ordering::SeqCst) {
-            self.reset_connections("certificate identity was renewed").await;
+        let generation = IDENTITY_GENERATION.load(Ordering::SeqCst);
+        if self
+            .seen_identity_generation
+            .swap(generation, Ordering::SeqCst)
+            != generation
+        {
+            self.reset_connections("certificate identity was renewed")
+                .await;
         }
         if let Some(pair) = self.try_get_viable_client().await {
             return Ok(pair);
@@ -847,20 +856,24 @@ impl Http2MuxTransport {
             let response = match tokio::time::timeout(attempt_timeout, response_future).await {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(e)) => {
-                    if e.is_io() || e.is_go_away() || e.is_library() || e.is_remote() {
+                    // A `RST_STREAM` fails one stream; I/O errors and GOAWAY
+                    // mean the multiplexed connection itself is unusable.
+                    // Invalidating on a stream reset would abort every other
+                    // tunnel that shares the connection.
+                    if !e.is_reset() {
                         self.invalidate_client(conn_id).await;
-                        if has_more_attempts {
-                            tracing::warn!(
-                                "H2 connection #{} error awaiting {} response for {} ({:?}); reconnecting and retrying ({}/{})",
-                                conn_id,
-                                proto_label,
-                                authority,
-                                e,
-                                attempt + 1,
-                                H2_MAX_CONNECT_ATTEMPTS
-                            );
-                            continue;
-                        }
+                    }
+                    if (e.is_io() || e.is_go_away() || e.is_reset()) && has_more_attempts {
+                        tracing::warn!(
+                            "H2 connection #{} error awaiting {} response for {} ({:?}); retrying ({}/{})",
+                            conn_id,
+                            proto_label,
+                            authority,
+                            e,
+                            attempt + 1,
+                            H2_MAX_CONNECT_ATTEMPTS
+                        );
+                        continue;
                     }
                     bail!("{} response error: {:?}", proto_label, e);
                 }
@@ -878,10 +891,9 @@ impl Http2MuxTransport {
                         );
                         continue;
                     }
-                    self.invalidate_client(conn_id).await;
                     if has_more_attempts {
                         tracing::warn!(
-                            "Timed out ({:?}) awaiting HTTP/2 {} response for {} on connection #{}; reconnecting and retrying ({}/{})",
+                            "Timed out ({:?}) awaiting HTTP/2 {} response for {} on connection #{}; keeping the shared connection and retrying ({}/{})",
                             attempt_timeout,
                             proto_label,
                             authority,
@@ -1087,9 +1099,15 @@ impl Http2MuxTransport {
                 // after `407` carries the freshly refreshed token.
                 let (host_str, port_num, headers) =
                     self.build_flow_headers(authority, 53, src_addr);
+                // RFC 3986 IP-literals are bracketed; the flow headers use the
+                // bare address, but the URI path must not.
+                let uri_host = match host_str.parse::<std::net::IpAddr>() {
+                    Ok(std::net::IpAddr::V6(v6)) => format!("[{}]", v6),
+                    _ => host_str.clone(),
+                };
                 let masque_uri = format!(
                     "https://{}/.well-known/masque/udp/{}/{}/",
-                    self.proxy_host, host_str, port_num
+                    self.proxy_host, uri_host, port_num
                 );
                 let mut req = Request::builder()
                     .method(Method::CONNECT)
@@ -1113,6 +1131,15 @@ impl Http2MuxTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every transport must observe the renewal, not just the first one that
+    /// polls the flag: the generation only moves forward.
+    #[test]
+    fn identity_generation_bumps_on_notify() {
+        let before = IDENTITY_GENERATION.load(Ordering::SeqCst);
+        notify_identity_reload();
+        assert!(IDENTITY_GENERATION.load(Ordering::SeqCst) > before);
+    }
 
     /// The 407 hint must not carry a real account name into the log.
     #[test]

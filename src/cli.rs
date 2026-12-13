@@ -361,11 +361,6 @@ pub(crate) enum Commands {
         /// Reason surfaced in logs / status
         #[arg(long)]
         reason: Option<String>,
-
-        /// Who asked for the pause: user (default) | mdm | policy. A user pause
-        /// can never override a higher-priority one.
-        #[arg(long, default_value = "user")]
-        source: String,
     },
 
     #[command(about = "Resume a paused proxy config")]

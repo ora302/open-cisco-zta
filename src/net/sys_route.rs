@@ -358,8 +358,17 @@ impl SystemRouteManager {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            // Best-effort callers discard the error with `let _ =`, so keep a
+            // warning here; critical `?` callers also get the context.
             tracing::warn!(
                 "Command {} {:?} returned exit code {:?}: {}",
+                program,
+                args,
+                output.status.code(),
+                stderr.trim()
+            );
+            anyhow::bail!(
+                "Command {} {:?} failed with exit code {:?}: {}",
                 program,
                 args,
                 output.status.code(),

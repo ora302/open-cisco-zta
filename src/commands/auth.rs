@@ -57,7 +57,7 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
         );
     }
     let path = dir.join(proxy_auth::TOKEN_FILE);
-    std::fs::write(&path, format!("{}\n", effective))?;
+    open_cisco_zta::config::write_private(&path, format!("{}\n", effective).as_bytes())?;
     // Immediately make the running client pick it up.
     proxy_auth::reload_from_disk();
     Ok(effective)
@@ -103,6 +103,15 @@ pub(crate) fn spawn_auth_watch(mgr: &ConfigManager) {
                         .unwrap_or(0);
                     let archived = dir.join(format!("proxy_auth_token_inbox.txt.done-{stamp}"));
                     let _ = std::fs::rename(&inbox, &archived);
+                    // The archived file still holds the raw SSO cookie.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &archived,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
                     *last_sig.lock().unwrap() = String::new();
                 }
                 Err(e) => {

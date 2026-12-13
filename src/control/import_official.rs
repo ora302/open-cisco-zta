@@ -74,7 +74,7 @@ fn official_enrollment_dirs() -> Vec<PathBuf> {
 
 /// Pick the most recently modified `*.json` in a directory (excluding
 /// subdirectories). When `prefer_stem` is set, a file with that stem wins.
-fn newest_json(dir: &Path, prefer_stem: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn newest_json(dir: &Path, prefer_stem: Option<&str>) -> Result<PathBuf> {
     let entries = fs::read_dir(dir)
         .with_context(|| format!("Failed to read official directory {:?}", dir))?;
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();

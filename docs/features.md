@@ -136,7 +136,7 @@ Traditional DNS queries for internal enterprise domains often fail or leak when 
 
 ### 11. DoH Resolution and Server-Certificate Policy
 
-- **DoH for public names (`net/doh.rs`):** With `global_settings.doh_url` set, non-corporate names resolve over RFC 8484 (`POST application/dns-message`) behind a TTL-aware cache (300 s cap, 15 s negative) and fall back to the plain UDP resolver on a miss. Corporate names never leave the device either way.
+- **DoH for public names (`net/doh.rs`):** With `global_settings.doh_url` set, non-corporate `A`/`AAAA` names resolve over RFC 8484 (`POST application/dns-message`) behind a TTL-aware cache (300 s cap, 15 s negative) and fall back to the plain UDP resolver on a miss; other record types use the UDP resolver directly. Corporate names never leave the device either way.
 - **`certMatchPolicy` and pinning:** DN rules and base64 SHA-256 SPKI pins wrap the WebPKI verifier rather than replacing it, so they can only reject. This is what stops a valid certificate for a *different* Cisco tenant from being accepted when DNS or the network is redirected.
 - **Posture freshness:** `status` reports whether posture self-reporting is stale (two consecutive failures), whether the last error is user-actionable (only HTTP 403/409/410/422 are), and the bounded retry back-off.
 

@@ -165,8 +165,7 @@ async fn main() -> Result<()> {
             config,
             duration,
             reason,
-            source,
-        } => commands::policy::cmd_pause(&config_mgr, config, duration, reason, source).await,
+        } => commands::policy::cmd_pause(&config_mgr, config, duration, reason).await,
         Commands::Unpause { config } => commands::policy::cmd_unpause(&config_mgr, config).await,
         Commands::PauseStatus => commands::policy::cmd_pause_list(&config_mgr).await,
         Commands::Reenroll {

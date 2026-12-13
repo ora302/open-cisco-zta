@@ -8,7 +8,7 @@ pub use schema::{EnrollmentState, ZtnaConfig, ZtnaConfigWrapper};
 
 static CUSTOM_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn lookup_user_home_dir(username: &str) -> Option<PathBuf> {
     use std::ffi::{CStr, CString};
 
@@ -35,6 +35,55 @@ fn lookup_user_home_dir(username: &str) -> Option<PathBuf> {
     None
 }
 
+/// Writes a file that carries a token, cookie or private key.
+///
+/// On Unix the parent directory is created 0700 and the file is replaced
+/// atomically with mode 0600. `OpenOptions::mode` only applies to a newly
+/// created file, so the mode is also set explicitly: an older 0644 file (or a
+/// leftover temp file) must not survive the rewrite.
+#[cfg(unix)]
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .with_context(|| format!("Failed to create config dir {:?}", parent))?;
+
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("state")
+    ));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("Failed to open {:?}", tmp))?;
+    f.write_all(bytes)
+        .with_context(|| format!("Failed to write {:?}", tmp))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    drop(f);
+    fs::rename(&tmp, path).with_context(|| format!("Failed to replace {:?}", path))?;
+    Ok(())
+}
+
+/// Windows keeps the file private through `%APPDATA%` ACLs. `fs::rename`
+/// cannot replace an existing file there, so write in place.
+#[cfg(not(unix))]
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create config dir {:?}", parent))?;
+    }
+    fs::write(path, bytes).with_context(|| format!("Failed to write {:?}", path))?;
+    Ok(())
+}
+
 pub struct ConfigManager {
     base_dir: PathBuf,
 }
@@ -57,7 +106,7 @@ impl ConfigManager {
             PathBuf::from(userprofile).join(".config").join("open-cisco-zta")
         } else if let Ok(sudo_user) = std::env::var("SUDO_USER") {
             if sudo_user != "root" {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if let Some(home) = lookup_user_home_dir(&sudo_user) {
                     return home.join(".config").join("open-cisco-zta");
                 }
@@ -119,39 +168,33 @@ impl ConfigManager {
     }
 
     fn find_official_enrollment_file() -> Option<PathBuf> {
-        let mut candidates = vec![PathBuf::from("/opt/cisco/secureclient/zta/enrollments")];
-        if let Ok(pd) = std::env::var("ProgramData") {
-            candidates.push(PathBuf::from(pd).join("Cisco").join("Cisco Secure Client").join("ZTA").join("enrollments"));
-        }
-        for dir in candidates {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
-                        return Some(path);
-                    }
-                }
-            }
-        }
-        None
+        Self::find_newest_official(&["/opt/cisco/secureclient/zta/enrollments"], "enrollments")
     }
 
     fn find_official_config_file() -> Option<PathBuf> {
-        let mut candidates = vec![PathBuf::from("/opt/cisco/secureclient/zta/enrollments/cached_configs")];
+        Self::find_newest_official(
+            &["/opt/cisco/secureclient/zta/enrollments/cached_configs"],
+            "enrollments/cached_configs",
+        )
+    }
+
+    /// Newest `*.json` in the official client's directory. `read_dir` order is
+    /// arbitrary, so picking the first entry could load another tenant's
+    /// enrollment when the machine has more than one.
+    fn find_newest_official(unix_dirs: &[&str], windows_suffix: &str) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = unix_dirs.iter().map(PathBuf::from).collect();
         if let Ok(pd) = std::env::var("ProgramData") {
-            candidates.push(PathBuf::from(pd).join("Cisco").join("Cisco Secure Client").join("ZTA").join("enrollments").join("cached_configs"));
+            candidates.push(
+                PathBuf::from(pd)
+                    .join("Cisco")
+                    .join("Cisco Secure Client")
+                    .join("ZTA")
+                    .join(windows_suffix),
+            );
         }
-        for dir in candidates {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
-                        return Some(path);
-                    }
-                }
-            }
-        }
-        None
+        candidates
+            .into_iter()
+            .find_map(|dir| crate::control::import_official::newest_json(&dir, None).ok())
     }
 
     pub fn load_enrollment(&self) -> Result<EnrollmentState> {
@@ -173,12 +216,9 @@ impl ConfigManager {
     }
 
     pub fn save_enrollment(&self, state: &EnrollmentState) -> Result<()> {
-        fs::create_dir_all(&self.base_dir)
-            .with_context(|| format!("Failed to create config dir {:?}", self.base_dir))?;
         let path = self.base_dir.join("enrollment.json");
         let content = serde_json::to_string_pretty(state)?;
-        fs::write(&path, content)?;
-        Ok(())
+        write_private(&path, content.as_bytes())
     }
 
     /// Mirrors the official agent's `UpdateEnrollmentAfterCertRenewal`:
@@ -215,14 +255,41 @@ impl ConfigManager {
     }
 
     pub fn save_ztna_config(&self, config: &ZtnaConfig) -> Result<()> {
-        fs::create_dir_all(&self.base_dir)
-            .with_context(|| format!("Failed to create config dir {:?}", self.base_dir))?;
         let path = self.base_dir.join("ztna_config.json");
         let wrapper = ZtnaConfigWrapper {
             ztna_config: config.clone(),
         };
         let content = serde_json::to_string_pretty(&wrapper)?;
-        fs::write(&path, content)?;
-        Ok(())
+        write_private(&path, content.as_bytes())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn write_private_is_owner_only_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("ocz-wp-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("state.json");
+
+        write_private(&path, b"one").expect("first write");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o077,
+            0,
+            "config dir must not be group/world accessible"
+        );
+
+        write_private(&path, b"two").expect("replacement write");
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(entries, 1, "temp file was left behind");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

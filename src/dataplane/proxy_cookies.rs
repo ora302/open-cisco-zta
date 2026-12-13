@@ -78,11 +78,7 @@ pub fn init(base_dir: &Path) {
 fn persist_locked(map: &Store) {
     let Some(dir) = BASE_DIR.get() else { return };
     if let Ok(json) = serde_json::to_string(map) {
-        let final_path = dir.join(COOKIE_FILE);
-        let tmp_path = dir.join(format!("{COOKIE_FILE}.tmp"));
-        if fs::write(&tmp_path, json).is_ok() {
-            let _ = fs::rename(&tmp_path, &final_path);
-        }
+        let _ = crate::config::write_private(&dir.join(COOKIE_FILE), json.as_bytes());
     }
 }
 

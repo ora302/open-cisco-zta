@@ -248,8 +248,8 @@ connection is never reused for another.
 
 | Field | Meaning |
 | :--- | :--- |
-| `global_settings.doh_url` | RFC 8484 endpoint used for **non-corporate** names. Corporate names are still answered locally with fake IPs and never forwarded. |
-| `global_settings.max_pause_duration_s` | Upper bound for a user-initiated `pause`. |
+| `global_settings.doh_url` | RFC 8484 endpoint used for **non-corporate** `A`/`AAAA` queries. Corporate names are still answered locally with fake IPs and never forwarded; other record types go to the plain UDP resolver. |
+| `global_settings.max_pause_duration_s` | Upper bound for a user-initiated `pause`; bounds every `proxy_configs[].max_pause_duration_s`. |
 | `global_settings.captive_probe_url` | Comma-separated captive-portal probes. Defaults to the official `connecttest.txt` pair. |
 | `proxy_configs[].pausable` | `false` makes `open-cisco-zta pause` refuse (the official `pausable` flag). |
 | `proxy_configs[].priority` | Tie-breaker added to the rule specificity score. |

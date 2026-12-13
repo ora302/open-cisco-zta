@@ -44,8 +44,24 @@ fi
 # Update Cargo.lock
 cargo check
 
+STAMPED="$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+if [[ "${STAMPED}" != "${NEW_VERSION}" ]]; then
+    echo "Error: Cargo.toml still says '${STAMPED}'; version bump failed."
+    exit 1
+fi
+
 echo "Creating release commit and tag..."
-git commit -am "chore(release): bump version to v${NEW_VERSION}" || true
+# Stage only the files bumped above: a user's other uncommitted changes must
+# not ride along in the release commit, and a no-op bump must not tag.
+git add Cargo.toml Cargo.lock
+if [[ -f packaging/arch/PKGBUILD ]]; then
+    git add packaging/arch/PKGBUILD
+fi
+if git diff --cached --quiet; then
+    echo "Error: no version change staged; refusing to tag."
+    exit 1
+fi
+git commit -m "chore(release): bump version to v${NEW_VERSION}"
 git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}"
 
 echo "================================================================================"

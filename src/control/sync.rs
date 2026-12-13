@@ -214,8 +214,12 @@ impl ConfigSync {
                 // Save updated config
                 self.config_mgr.save_ztna_config(&wrapper.ztna_config)?;
 
-                // Update enrollment state
-                let mut updated_enrollment = enrollment;
+                // Re-read before saving: certificate renewal may have rewritten
+                // the file while this request was in flight, and saving the
+                // copy loaded at the top would revert its metadata.
+                let mut updated_enrollment = self.config_mgr
+                    .load_enrollment()
+                    .context("Failed to re-read enrollment before saving sync state")?;
                 updated_enrollment.config_etag = Some(etag_val.clone());
                 if let Some(int) = parsed.interval {
                     updated_enrollment.config_sync_interval = Some(int.to_string());

@@ -170,17 +170,18 @@ impl HeadendSelector {
         let mut config_meta = HashMap::new();
         let mut rules = Vec::new();
 
+        // A tenant-wide cap bounds every per-config cap; zero is not a cap.
+        let global_max = cfg
+            .global_settings
+            .as_ref()
+            .and_then(|g| g.max_pause_duration_s)
+            .filter(|v| *v > 0);
+
         let proxy_configs: &[ProxyConfig] = cfg.proxy_configs.as_deref().unwrap_or(&[]);
         for pc in proxy_configs {
-            config_meta.insert(
-                pc.id.clone(),
-                (
-                    pc.pausable.unwrap_or(true),
-                    pc.max_pause_duration_s
-                        .unwrap_or(DEFAULT_MAX_PAUSE_SECS)
-                        .max(1),
-                ),
-            );
+            let config_max = pc.max_pause_duration_s.unwrap_or(DEFAULT_MAX_PAUSE_SECS).max(1);
+            let effective_max = global_max.map_or(config_max, |g| config_max.min(g));
+            config_meta.insert(pc.id.clone(), (pc.pausable.unwrap_or(true), effective_max));
 
             let server_id = pc.proxy_server.as_deref().unwrap_or("");
             let Some(server) = servers.get(server_id) else {
@@ -450,6 +451,28 @@ impl PauseBook {
 
     pub async fn unpause(&self, config_id: &str) -> Result<bool> {
         let mut state = self.state.write().await;
+        let removed = state.entries.remove(config_id).is_some();
+        if removed {
+            self.persist(&state).await?;
+        }
+        Ok(removed)
+    }
+
+    /// Lift a pause only when `source` owns it. A user unpause must not clear a
+    /// pause set by the captive portal, MDM or policy — those lift it
+    /// themselves when the condition goes away.
+    pub async fn unpause_as(&self, config_id: &str, source: &str) -> Result<bool> {
+        let mut state = self.state.write().await;
+        if let Some(existing) = state.entries.get(config_id) {
+            if existing.source != source {
+                bail!(
+                    "proxy config '{}' is paused by {} ('{}'); only that source can resume it",
+                    config_id,
+                    existing.source,
+                    existing.reason
+                );
+            }
+        }
         let removed = state.entries.remove(config_id).is_some();
         if removed {
             self.persist(&state).await?;
@@ -934,14 +957,29 @@ mod tests {
         assert!(book.pause("pc-a", "higher", "mdm", 60).await.is_ok());
         assert!(book.pause("pc-a", "user retry", "user", 60).await.is_err());
 
+        // A user unpause cannot clear the MDM pause; the MDM source can.
+        assert!(book.unpause_as("pc-a", "user").await.is_err());
+        assert!(book.unpause_as("pc-a", "mdm").await.unwrap());
+        assert!(book.paused_reason("pc-a").await.is_none());
+
         // Simulate expiry by rewriting the persisted file.
+        book.pause("pc-a", "portal", "captive-portal", 60).await.unwrap();
         let mut raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join(PAUSE_STATE_FILE)).unwrap()).unwrap();
         raw["entries"]["pc-a"]["expires_at_unix"] = serde_json::json!(1);
         std::fs::write(dir.join(PAUSE_STATE_FILE), serde_json::to_vec(&raw).unwrap()).unwrap();
-        let reloaded = PauseBook::load(&dir);
-        assert!(reloaded.paused_reason("pc-a").await.is_none());
+        assert!(PauseBook::load(&dir).paused_reason("pc-a").await.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_pause_cap_bounds_every_config() {
+        let mut c = cfg();
+        c.global_settings.as_mut().unwrap().max_pause_duration_s = Some(600);
+        let s = HeadendSelector::from_config(&c, "fallback.sse.cisco.com".into(), 443);
+        // pc-a asks for 3600s, pc-b leaves the 8h default; the tenant cap wins.
+        assert_eq!(s.config_meta("pc-a"), (true, 600));
+        assert_eq!(s.config_meta("pc-b"), (false, 600));
     }
 }

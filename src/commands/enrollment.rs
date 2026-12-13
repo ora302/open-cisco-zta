@@ -97,7 +97,7 @@ pub(crate) async fn cmd_devreg(mgr: &ConfigManager, reuse_id: bool) -> Result<()
     // Save the fresh DR JWT for follow-up experiments (do not clobber dr_jwt.txt
     // unless it was empty before).
     let out = dir.join("dr_jwt_replay.txt");
-    fs::write(&out, &dr_jwt)?;
+    open_cisco_zta::config::write_private(&out, dr_jwt.as_bytes())?;
     println!("  Saved DR JWT to {}", out.display());
     Ok(())
 }
@@ -140,7 +140,10 @@ pub(crate) async fn cmd_enroll(
         }
         _ => {
             let s = DpopSigner::new_random();
-            fs::write(key_dir.join("dpop_key.pem"), s.private_key_pem()?)?;
+            open_cisco_zta::config::write_private(
+                &key_dir.join("dpop_key.pem"),
+                s.private_key_pem()?.as_bytes(),
+            )?;
             println!("  [i] Generated new device key jkt={}", s.jkt());
             s
         }
@@ -266,11 +269,14 @@ pub(crate) async fn cmd_enroll(
 
     // Persist credentials so dhaEnrollInit can be re-run offline (txid experiments).
     let dir = mgr.base_dir();
-    fs::write(dir.join("sso_jwt.txt"), &raw_token)?;
-    fs::write(dir.join("dr_jwt.txt"), &dr_jwt)?;
+    open_cisco_zta::config::write_private(&dir.join("sso_jwt.txt"), raw_token.as_bytes())?;
+    open_cisco_zta::config::write_private(&dir.join("dr_jwt.txt"), dr_jwt.as_bytes())?;
     let acme_enrollment_id_pre = super::acme::acme_enrollment_id_from_dr_jwt(&dr_jwt).unwrap_or_default();
     let acme_auth_dr = dr_jwt.clone();
-    fs::write(dir.join("dpop_key.pem"), dpop.private_key_pem()?)?;
+    open_cisco_zta::config::write_private(
+        &dir.join("dpop_key.pem"),
+        dpop.private_key_pem()?.as_bytes(),
+    )?;
     println!("  Saved SSO/DR/DPoP credentials to {:?}", dir);
 
     let (auth_jwt, device_id, user_id, duo_device_id, dha_base_url, san_map, auth_dpop) =
@@ -305,11 +311,14 @@ pub(crate) async fn cmd_enroll(
 
             // Persist the DHA init JWT for offline experiments (injection txid etc.)
             let init_jwt_path = mgr.base_dir().join("init_jwt.txt");
-            fs::write(&init_jwt_path, &dha_jwt)?;
+            open_cisco_zta::config::write_private(&init_jwt_path, dha_jwt.as_bytes())?;
             // Persist only when the key is new, so a re-run against an existing
             // identity cannot rewrite the key the device is bound to.
             if needs_persist {
-                fs::write(&dha_key_path, dha_dpop.private_key_pem()?)?;
+                open_cisco_zta::config::write_private(
+                    &dha_key_path,
+                    dha_dpop.private_key_pem()?.as_bytes(),
+                )?;
             }
 
             // Duo-side device registration — required before dhaEnrollDone,
@@ -394,7 +403,10 @@ pub(crate) async fn cmd_enroll(
                     }
                 }
             };
-            fs::write(mgr.base_dir().join("done_jwt.txt"), &done_jwt)?;
+            open_cisco_zta::config::write_private(
+                &mgr.base_dir().join("done_jwt.txt"),
+                done_jwt.as_bytes(),
+            )?;
             println!("  DHA Enrollment Done : OK (done-jwt saved, exp 1h)");
 
             let done_claims: serde_json::Value = {
@@ -648,7 +660,7 @@ pub(crate) async fn cmd_dha_init(
     // server bound the attempt to, or every retry registers another device.
     if needs_persist {
         let key = reuse_key.get_or_insert_with(DpopSigner::new_random);
-        fs::write(&dha_key_path, key.private_key_pem()?)?;
+        open_cisco_zta::config::write_private(&dha_key_path, key.private_key_pem()?.as_bytes())?;
         println!("  Wrote DHA keypair to {}", dha_key_path.display());
     }
 
@@ -668,7 +680,7 @@ pub(crate) async fn cmd_dha_init(
         .context("dhaEnrollInit failed")?;
 
     let init_jwt_path = dir.join("init_jwt.txt");
-    fs::write(&init_jwt_path, &dha_jwt)?;
+    open_cisco_zta::config::write_private(&init_jwt_path, dha_jwt.as_bytes())?;
     println!(
         "  dhaEnrollInit OK (ZTNA Device ID: {})",
         dha_claims.ztna_device_id.as_deref().unwrap_or("?")
@@ -971,7 +983,7 @@ pub(crate) async fn cmd_dha_done(
     }
     let text = resp.text().await?;
     println!("  body         : {}...", &text.chars().take(600).collect::<String>());
-    let _ = fs::write(dir.join("dha_done_response.txt"), &text);
+    let _ = open_cisco_zta::config::write_private(&dir.join("dha_done_response.txt"), text.as_bytes());
     if status.is_success() {
         // `done_jwt.txt` is what `acme` reads, so a staged run must refresh it.
         // Leaving it stale silently points ACME at the previous device's done
@@ -979,7 +991,7 @@ pub(crate) async fn cmd_dha_done(
         // like a key/identifier bug rather than a missing write.
         let trimmed = text.trim().trim_matches('"');
         if trimmed.split('.').count() == 3 {
-            fs::write(dir.join("done_jwt.txt"), trimmed)?;
+            open_cisco_zta::config::write_private(&dir.join("done_jwt.txt"), trimmed.as_bytes())?;
             println!("  done JWT saved to {:?}", dir.join("done_jwt.txt"));
         } else {
             println!("  [warn] response is not a 3-segment JWT; done_jwt.txt left untouched");

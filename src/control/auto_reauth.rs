@@ -125,11 +125,11 @@ impl ReauthGate {
 
     /// Arm only the proactive timer, leaving demand/backoff untouched.
     pub(crate) fn schedule_proactive(&mut self, now: Instant, interval: Duration) {
-        self.next_proactive = if interval.is_zero() {
-            None
-        } else {
-            Some(now + interval)
-        };
+        // Zero means the token is already inside the refresh margin: refresh
+        // now. Disarming here would leave the client waiting for a 407 even
+        // though it knows the token is about to expire. `scheduled_delay`
+        // returning `None` is the separate disarm path.
+        self.next_proactive = Some(now + interval);
     }
 
     /// The attempt failed: keep demand and schedule the next try.
@@ -681,12 +681,11 @@ mod tests {
     }
 
     #[test]
-    fn zero_interval_disables_proactive_refresh() {
+    fn zero_interval_refreshes_immediately() {
         let now = Instant::now();
         let mut gate = ReauthGate::default();
         gate.schedule_proactive(now, Duration::ZERO);
-        assert_eq!(gate.wait(now), IDLE_POLL);
-        assert!(!gate.ready(now + EXPIRY_MARGIN_DEFAULT * 4));
+        assert!(gate.ready(now));
     }
 
     #[test]

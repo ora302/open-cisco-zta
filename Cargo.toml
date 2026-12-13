@@ -60,7 +60,6 @@ ring = "0.17"
 
 h2 = "0.4"
 http = "1.1"
-http-body-util = "0.1"
 ipnet = { version = "2.9", features = ["serde"] }
 
 # rustls is the TLS stack for identity backends that cannot produce a PEM key:
@@ -72,7 +71,6 @@ webpki-roots = "1"
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-serde_urlencoded = "0.7"
 uuid = { version = "1.10", features = ["v4"] }
 rand = "0.8"
 url = "2.5"

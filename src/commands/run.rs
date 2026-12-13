@@ -217,11 +217,17 @@ pub(crate) async fn cmd_run(
                     sync_router.update_from_resource_configs(&new_config.resource_configs);
                     if !effective_proxy_only {
                         let route_mgr = SystemRouteManager::new(&sync_tun_name);
-                        let _ = route_mgr.apply_routes(&sync_router.effective_included_cidrs());
-                        let _ = route_mgr.configure_split_dns(
+                        if let Err(e) =
+                            route_mgr.apply_routes(&sync_router.effective_included_cidrs())
+                        {
+                            tracing::warn!("Failed to re-apply routes after policy sync: {:#}", e);
+                        }
+                        if let Err(e) = route_mgr.configure_split_dns(
                             &sync_split_dns_ip,
                             &sync_router.pruned_search_domains(),
-                        );
+                        ) {
+                            tracing::warn!("Failed to re-apply split DNS after policy sync: {:#}", e);
+                        }
                     }
                     if let Some(new_mins) = new_interval {
                         let clamped_mins = (new_mins as u64).max(1);
@@ -481,7 +487,9 @@ pub(crate) async fn cmd_run(
         tracing::info!("IPv6 takeover disabled (--no-ipv6): AAAA for corporate names stays NODATA");
     }
 
-    let _ = route_mgr.apply_routes(&included_cidrs);
+    if let Err(e) = route_mgr.apply_routes(&included_cidrs) {
+        tracing::error!("Failed to install TUN routes: {:#}", e);
+    }
     let v6_cidrs = included_cidrs.iter().filter(|c| matches!(c, ipnet::IpNet::V6(_))).count();
     if v6_enabled {
         tracing::info!(
@@ -502,7 +510,9 @@ pub(crate) async fn cmd_run(
     // Point systemd-resolved to 127.0.0.1 for instant, reliable resolution over loopback.
     // Windows NRPT rules need a routable resolver address, so use the TUN IP there.
     let split_dns_ip = split_dns_target(tun_ip);
-    let _ = route_mgr.configure_split_dns(&split_dns_ip, &search_domains);
+    if let Err(e) = route_mgr.configure_split_dns(&split_dns_ip, &search_domains) {
+        tracing::error!("Failed to configure split DNS: {:#}", e);
+    }
 
     // Step 4: Recover from network changes and system resume.
     //
@@ -536,8 +546,12 @@ pub(crate) async fn cmd_run(
             tracing::warn!("{}: rebuilding routes, Split-DNS and proxy connection", reason);
 
             let route_mgr = SystemRouteManager::new(&tun);
-            let _ = route_mgr.apply_routes(&router.effective_included_cidrs());
-            let _ = route_mgr.configure_split_dns(&dns_ip, &router.pruned_search_domains());
+            if let Err(e) = route_mgr.apply_routes(&router.effective_included_cidrs()) {
+                tracing::warn!("Failed to rebuild routes after {}: {:#}", reason, e);
+            }
+            if let Err(e) = route_mgr.configure_split_dns(&dns_ip, &router.pruned_search_domains()) {
+                tracing::warn!("Failed to rebuild split DNS after {}: {:#}", reason, e);
+            }
 
             mux.reset_connections(reason).await;
             open_cisco_zta::dataplane::keepalive::trigger();

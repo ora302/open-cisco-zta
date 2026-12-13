@@ -34,6 +34,19 @@ const MAX_UDP_WIRE_LEN: usize = u16::MAX as usize;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 static EGRESS_IPV4_IDENT: AtomicU16 = AtomicU16::new(1);
 
+/// A TUN write failure is per-packet unless the device itself is gone.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn tun_write_is_fatal(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::NotFound
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+    )
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 type ReassemblyKey = (Ipv4Addr, Ipv4Addr, u16);
 
@@ -338,27 +351,78 @@ pub(crate) fn build_udp_ip_packets(
         (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
             let smol_src = src_v6;
             let smol_dst = dst_v6;
-            let total_len = 40 + udp_len;
-            let mut ip_buf = vec![0u8; total_len];
-            {
-                let mut ip = Ipv6Packet::new_unchecked(&mut ip_buf);
-                ip.set_version(6);
-                ip.set_traffic_class(0);
-                ip.set_flow_label(0);
-                ip.set_payload_len(udp_len as u16);
-                ip.set_next_header(IpProtocol::Udp);
-                ip.set_hop_limit(64);
-                ip.set_src_addr(smol_src);
-                ip.set_dst_addr(smol_dst);
 
-                let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+            let mut udp_buf = vec![0u8; udp_len];
+            {
+                let mut udp = UdpPacket::new_unchecked(&mut udp_buf);
                 udp.set_src_port(src.port());
                 udp.set_dst_port(dst.port());
                 udp.set_len(udp_len as u16);
                 udp.payload_mut()[..payload.len()].copy_from_slice(payload);
                 udp.fill_checksum(&IpAddress::Ipv6(smol_src), &IpAddress::Ipv6(smol_dst));
             }
-            vec![ip_buf]
+
+            const IPV6_HDR: usize = 40;
+            const FRAG_HDR: usize = 8;
+            let max_ip_payload = mtu.saturating_sub(IPV6_HDR);
+            if udp_len <= max_ip_payload || mtu.saturating_sub(IPV6_HDR + FRAG_HDR) < 8 {
+                let total_len = IPV6_HDR + udp_len;
+                let mut ip_buf = vec![0u8; total_len];
+                {
+                    let mut ip = Ipv6Packet::new_unchecked(&mut ip_buf[..IPV6_HDR]);
+                    ip.set_version(6);
+                    ip.set_traffic_class(0);
+                    ip.set_flow_label(0);
+                    ip.set_payload_len(udp_len as u16);
+                    ip.set_next_header(IpProtocol::Udp);
+                    ip.set_hop_limit(64);
+                    ip.set_src_addr(smol_src);
+                    ip.set_dst_addr(smol_dst);
+                }
+                ip_buf[IPV6_HDR..].copy_from_slice(&udp_buf);
+                vec![ip_buf]
+            } else {
+                // IPv6 has no in-header fragmentation, so a datagram bigger
+                // than the MTU needs a fragment header (RFC 8200 §4.5) or the
+                // write fails with EMSGSIZE. The UDP checksum above already
+                // covers the whole datagram, as the receiver requires.
+                let frag_chunk_len = (mtu - IPV6_HDR - FRAG_HDR) & !7;
+                let ident = EGRESS_IPV4_IDENT.fetch_add(1, Ordering::Relaxed) as u32;
+                let mut packets = Vec::new();
+                let mut offset = 0usize;
+                while offset < udp_len {
+                    let remaining = udp_len - offset;
+                    let is_last = remaining <= mtu - IPV6_HDR - FRAG_HDR;
+                    let chunk_len = if is_last {
+                        remaining
+                    } else {
+                        frag_chunk_len
+                    };
+                    let mut ip_buf = vec![0u8; IPV6_HDR + FRAG_HDR + chunk_len];
+                    {
+                        let mut ip = Ipv6Packet::new_unchecked(&mut ip_buf[..IPV6_HDR]);
+                        ip.set_version(6);
+                        ip.set_traffic_class(0);
+                        ip.set_flow_label(0);
+                        ip.set_payload_len((FRAG_HDR + chunk_len) as u16);
+                        ip.set_next_header(IpProtocol::Ipv6Frag);
+                        ip.set_hop_limit(64);
+                        ip.set_src_addr(smol_src);
+                        ip.set_dst_addr(smol_dst);
+                    }
+                    let frag = &mut ip_buf[IPV6_HDR..IPV6_HDR + FRAG_HDR];
+                    frag[0] = u8::from(IpProtocol::Udp); // next header after fragments
+                    frag[1] = 0;
+                    let offset_and_more = ((offset / 8) as u16) << 3 | u16::from(!is_last);
+                    frag[2..4].copy_from_slice(&offset_and_more.to_be_bytes());
+                    frag[4..8].copy_from_slice(&ident.to_be_bytes());
+                    ip_buf[IPV6_HDR + FRAG_HDR..]
+                        .copy_from_slice(&udp_buf[offset..offset + chunk_len]);
+                    packets.push(ip_buf);
+                    offset += chunk_len;
+                }
+                packets
+            }
         }
         _ => Vec::new(),
     }
@@ -415,7 +479,10 @@ async fn resolve_tun_authority(
                 );
                 return None;
             }
-            Some(format!("{}:{}", dst_ip, dst_port))
+            Some(match dst_ip {
+                IpAddr::V6(v6) => format!("[{}]:{}", v6, dst_port),
+                IpAddr::V4(v4) => format!("{}:{}", v4, dst_port),
+            })
         }
     }
 }
@@ -547,22 +614,21 @@ impl TunDevice {
         tokio::spawn(async move {
             let mut stack_open = true;
             let mut udp_open = true;
-            while stack_open || udp_open {
+            'egress: while stack_open || udp_open {
                 tokio::select! {
                     packet_opt = stack_stream.next(), if stack_open => {
                         match packet_opt {
                             Some(Ok(packet)) => {
                                 if let Err(e) = tun_writer.write_all(&packet).await {
-                                    if e.kind() == std::io::ErrorKind::InvalidInput {
-                                        tracing::warn!(
-                                            "Dropping egress TCP/ICMP packet rejected by TUN ({} bytes): {:?}",
-                                            packet.len(),
-                                            e
-                                        );
-                                        continue;
+                                    if tun_write_is_fatal(&e) {
+                                        tracing::error!("TUN write error: {:?}", e);
+                                        break 'egress;
                                     }
-                                    tracing::error!("TUN write error: {:?}", e);
-                                    break;
+                                    tracing::warn!(
+                                        "Dropping egress TCP/ICMP packet rejected by TUN ({} bytes): {:?}",
+                                        packet.len(),
+                                        e
+                                    );
                                 }
                             }
                             Some(Err(e)) => {
@@ -579,16 +645,15 @@ impl TunDevice {
                                 // Send response back: remote becomes src, local becomes dst
                                 for packet in build_udp_ip_packets(&data, remote, local, egress_mtu) {
                                     if let Err(e) = tun_writer.write_all(&packet).await {
-                                        if e.kind() == std::io::ErrorKind::InvalidInput {
-                                            tracing::warn!(
-                                                "Dropping egress UDP packet rejected by TUN ({} bytes): {:?}",
-                                                packet.len(),
-                                                e
-                                            );
-                                            continue;
+                                        if tun_write_is_fatal(&e) {
+                                            tracing::error!("TUN write error on UDP egress: {:?}", e);
+                                            break 'egress;
                                         }
-                                        tracing::error!("TUN write error on UDP egress: {:?}", e);
-                                        return;
+                                        tracing::warn!(
+                                            "Dropping egress UDP packet rejected by TUN ({} bytes): {:?}",
+                                            packet.len(),
+                                            e
+                                        );
                                     }
                                 }
                             }
@@ -914,5 +979,38 @@ mod tests {
         assert_eq!(reassembled_payload, payload);
         assert_eq!(parsed_src, src);
         assert_eq!(parsed_dst, dst);
+    }
+
+    #[test]
+    fn test_fragmented_ipv6_udp_splits_to_mtu() {
+        let src: SocketAddr = "[fd00:64::1]:50000".parse().unwrap();
+        let dst: SocketAddr = "[fd00:64::2]:9000".parse().unwrap();
+        let payload: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+
+        let fragments = build_udp_ip_packets(&payload, src, dst, 1400);
+        assert!(fragments.len() > 1, "3000-byte datagram must fragment");
+
+        let mut udp = Vec::new();
+        for (i, frag) in fragments.iter().enumerate() {
+            assert!(frag.len() <= 1400, "fragment exceeds MTU");
+            let ip = Ipv6Packet::new_checked(&frag[..]).expect("valid IPv6 header");
+            assert_eq!(ip.version(), 6);
+            assert_eq!(ip.next_header(), IpProtocol::Ipv6Frag);
+            let frag_hdr = &frag[40..48];
+            assert_eq!(frag_hdr[0], u8::from(IpProtocol::Udp));
+            let offset_and_more = u16::from_be_bytes([frag_hdr[2], frag_hdr[3]]);
+            assert_eq!(offset_and_more >> 3, (udp.len() / 8) as u16);
+            assert_eq!(offset_and_more & 1 == 1, i + 1 != fragments.len());
+            udp.extend_from_slice(&frag[48..]);
+        }
+
+        let udp_pkt = UdpPacket::new_checked(&udp[..]).expect("valid UDP datagram");
+        assert_eq!(udp_pkt.src_port(), src.port());
+        assert_eq!(udp_pkt.dst_port(), dst.port());
+        assert_eq!(udp_pkt.payload(), &payload[..]);
+        let (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) = (src.ip(), dst.ip()) else {
+            unreachable!()
+        };
+        assert!(udp_pkt.verify_checksum(&IpAddress::Ipv6(src_v6), &IpAddress::Ipv6(dst_v6)));
     }
 }

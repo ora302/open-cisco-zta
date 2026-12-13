@@ -47,6 +47,40 @@ function Assert-Admin {
     }
 }
 
+function Assert-SafePath([string]$Path, [string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { Fail "$Name is empty." }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full -notmatch '^[A-Za-z]:\\') { Fail "$Name must be an absolute local path: $Path" }
+    if ($full -match '^[A-Za-z]:$') { Fail "$Name must not be a drive root: $full" }
+    if ($full -match '\\\.\.?(\\|$)') { Fail "$Name must not contain a relative segment: $full" }
+    $parts = @($full -split '\\' | Where-Object { $_ -ne '' })
+    if ($parts.Count -lt 3) { Fail "$Name must be at least two levels below the drive root: $full" }
+
+    $blocked = @(
+        $env:SystemRoot,
+        (Join-Path $env:SystemRoot 'System32'),
+        ('C:' + [char]92 + 'tmp'),
+        ('C:' + [char]92 + 'Temp'),
+        ('C:' + [char]92 + 'Users')
+    )
+    foreach ($b in $blocked) {
+        if ([string]::IsNullOrWhiteSpace($b)) { continue }
+        $b = $b.TrimEnd('\')
+        if ($full -eq $b -or $full.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            Fail "$Name resolves to a blocked location: $full"
+        }
+    }
+    return $full
+}
+
+function Test-PathOverlap([string]$A, [string]$B) {
+    $a = $A.TrimEnd('\')
+    $b = $B.TrimEnd('\')
+    return ($a -eq $b) -or
+        $a.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase) -or
+        $b.StartsWith($a + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Set-StrictAclTree([string]$Path) {
     # Same policy as install.ps1: SYSTEM + Administrators only. Do NOT use /T:
     # on this Windows build it can leave freshly copied files with an empty
@@ -80,6 +114,12 @@ if (-not $ExePath) {
 if (-not (Test-Path -LiteralPath $ExePath)) {
     Fail "Client binary not found: $ExePath (run from the build stage directory or pass -ExePath)"
 }
+
+# -Force removes ConfigDir recursively; refuse roots, system dirs and paths
+# that are only one level below a drive root.
+$ConfigDir = Assert-SafePath $ConfigDir 'ConfigDir'
+$KeysDir = Assert-SafePath $KeysDir 'KeysDir'
+if (Test-PathOverlap $ConfigDir $KeysDir) { Fail 'ConfigDir and KeysDir must not overlap.' }
 
 $enrollFile = Join-Path $ConfigDir 'enrollment.json'
 $certFile = Join-Path $ConfigDir 'client_cert.pem'

@@ -65,16 +65,14 @@ pub(crate) async fn cmd_pause(
     config: Option<String>,
     duration_secs: Option<u64>,
     reason: Option<String>,
-    source: String,
 ) -> Result<()> {
     let selector = selector_for(mgr)?;
     let config_id = resolve_config_id(&selector, config.as_deref())?;
     let (pausable, config_max) = selector.config_meta(&config_id);
 
-    if !pausable && source == "user" {
+    if !pausable {
         bail!(
-            "proxy config '{}' is not pausable (policy sets pausable=false); \
-             a privileged source must be used",
+            "proxy config '{}' is not pausable (policy sets pausable=false)",
             config_id
         );
     }
@@ -95,7 +93,7 @@ pub(crate) async fn cmd_pause(
         .pause(
             &config_id,
             reason.as_deref().unwrap_or("paused by user"),
-            &source,
+            "user",
             effective,
         )
         .await?;
@@ -113,7 +111,9 @@ pub(crate) async fn cmd_unpause(mgr: &ConfigManager, config: Option<String>) -> 
     let selector = selector_for(mgr)?;
     let config_id = resolve_config_id(&selector, config.as_deref())?;
     let book = PauseBook::load(mgr.base_dir());
-    if book.unpause(&config_id).await? {
+    // A user cannot clear a pause another mechanism owns (captive portal, MDM,
+    // policy): only that source may lift it, or it would lift itself anyway.
+    if book.unpause_as(&config_id, "user").await? {
         println!("Resumed proxy config '{}'", config_id);
     } else {
         println!("Proxy config '{}' was not paused", config_id);
@@ -209,16 +209,4 @@ pub(crate) async fn cmd_reenroll(
     }
 
     super::enrollment::cmd_enroll(mgr, token, None, os_profile, allow_root).await
-}
-
-#[cfg(test)]
-mod tests {
-    /// `--source` defaults to "user"; `PauseBook` compares that exact string to
-    /// decide precedence against mdm/policy pauses, so keep them in sync.
-    const USER_SOURCE: &str = "user";
-
-    #[test]
-    fn cli_default_source_is_user() {
-        assert_eq!(USER_SOURCE, "user");
-    }
 }

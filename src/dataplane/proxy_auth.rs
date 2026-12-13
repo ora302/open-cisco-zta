@@ -586,14 +586,10 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
             Some(pos) => pos,
             None => break,
         };
+        // Chunk sizes are hexadecimal (RFC 9112 §7.1); base 10 misreads any
+        // chunk of 10+ bytes and silently truncates the body.
         let size = match std::str::from_utf8(&input[..line_end]) {
-            Ok(s) => s
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .parse::<usize>()
-                .unwrap_or(0),
+            Ok(s) => usize::from_str_radix(s.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0),
             Err(_) => 0,
         };
         input = &input[line_end + 2..];
@@ -706,6 +702,15 @@ mod tests {
         let plus = grant_body("authorization_code", Some("a+b"), Some("https://h/cb"));
         assert!(plus.contains("code=a%2Bb"), "plus must encode as %2B: {plus}");
         assert_ne!(spaced, plus, "'a b' and 'a+b' must not normalize to the same body");
+    }
+
+    #[test]
+    fn chunk_sizes_are_hex() {
+        // 0x1a = 26 bytes: base 10 would fail the parse and drop the body.
+        let body = decode_chunked(b"1a\r\n01234567890123456789012345\r\n0\r\n\r\n");
+        assert_eq!(body, b"01234567890123456789012345");
+        let body = decode_chunked(b"A;ext=1\r\nabcdefghij\r\n0\r\n\r\n");
+        assert_eq!(body, b"abcdefghij");
     }
 
     #[test]

@@ -1,0 +1,1670 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 48cff97..7853f02 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -47,10 +47,10 @@ Several components interact with Cisco Secure Access cloud endpoints (`*.ztna.ss
+   - **EDNS0 Mirroring:** Always mirror the request's EDNS0 extensions (`set_dnssec_ok(false)`) in DNS responses so `systemd-resolved` does not downgrade or reject packets.
+ - **Linux & Windows TUN & Split-DNS Routing (`src/commands/run.rs`, `src/net/tun_device.rs`, `src/net/sys_route.rs`):**
+   - In full-system mode (Linux kernel TUN or Windows Wintun), the TUN device (`ztna0` by default) must be brought up before binding the TUN-address DNS listener.
+-  - **Direct UDP Demux & IPv4 Fragment Reassembly (`src/net/tun_device.rs`):** Do **not** enable `netstack-smoltcp`'s built-in UDP socket (`enable_udp(false)`), because `netstack_smoltcp::udp::ReadHalf::poll_next` returns `Poll::Ready(None)` (terminating the UDP stream and breaking `tun_reader` via `BrokenPipe`) whenever it encounters a fragmented IPv4 UDP packet (`payload.len() < udp.len()`). Instead, `tun_device.rs` intercepts `IpProtocol::Udp` packets directly, reassembles fragmented IPv4 UDP packets via `Ipv4UdpReassembler`, and keeps `tun_reader`/`tun_writer` resilient against malformed or oversized packets.
++  - **Direct UDP Demux & IPv4 Fragment Reassembly (`src/net/tun_device.rs`):** Do **not** enable `netstack-smoltcp`'s built-in UDP socket (`enable_udp(false)`), because `netstack_smoltcp::udp::ReadHalf::poll_next` returns `Poll::Ready(None)` (terminating the UDP stream and breaking `tun_reader` via `BrokenPipe`) whenever it encounters a fragmented IPv4 UDP packet (`payload.len() < udp.len()`). Instead, `tun_device.rs` intercepts `IpProtocol::Udp` packets directly, reassembles fragmented IPv4 UDP packets via `Ipv4UdpReassembler`, and keeps `tun_reader`/`tun_writer` resilient against malformed or oversized packets. On egress, UDP datagrams larger than the MTU are fragmented before writing (IPv4 in-header, IPv6 with a fragment header), and a per-packet TUN write error is logged and skipped — only a vanished device (`BrokenPipe`/`NotFound`/`NotConnected`/`UnexpectedEof`) stops the egress task.
+   - Because Windows Wintun assigns the interface IPv4 address asynchronously, binding the DNS listener on `<tun_ip>:53` in `src/commands/run.rs` retries up to 20 times (500 ms intervals) before configuring routes and Split-DNS.
+   - **Upstream Resolver: DoH and Cache (`src/net/doh.rs`):**
+-    - When `global_settings.doh_url` is set, **non-corporate** names are resolved over RFC 8484 (`POST`, `Content-Type: application/dns-message`) and the result is re-emitted as a normal DNS response with the client's original ID. Corporate names never reach DoH — they are answered locally with fake IPs.
++    - When `global_settings.doh_url` is set, **non-corporate** `A`/`AAAA` names are resolved over RFC 8484 (`POST`, `Content-Type: application/dns-message`) and the result is re-emitted as a normal DNS response with the client's original ID. Corporate names never reach DoH — they are answered locally with fake IPs. Other query types (TXT, MX, HTTPS/65, …) skip DoH and use the plain UDP resolver, which can carry their records.
+     - The cache keys on `(lowercased name, qtype)`, honours the answer TTL capped at 300 s, and caches negative answers for 15 s (`DnsCache::ClearExpired` semantics). SERVFAIL/REFUSED are *not* cached; falling back to the plain UDP resolver on a DoH miss is intentional so a DoH outage degrades rather than breaks resolution.
+     - A DN attribute value can contain a comma (`O=Cisco Systems, Inc.`). Parse subject DNs with the escaping-aware helpers in `src/crypto/server_policy.rs`, never with `split(',')`.
+   - **Server-certificate policy (`src/crypto/server_policy.rs`):** `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI) are enforced by **wrapping** the rustls `WebPkiServerVerifier`, never replacing it — full chain + hostname validation runs first, so a matching DN or a pin can only reject, never admit. `PolicyVerifier::new(inner, policy)` is installed through `cfg.dangerous().set_certificate_verifier(...)` only when the policy is non-empty.
+diff --git a/Cargo.lock b/Cargo.lock
+index 5412528..a181b0f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1114,7 +1114,6 @@ dependencies = [
+  "h2",
+  "hickory-proto",
+  "http",
+- "http-body-util",
+  "ipnet",
+  "libc",
+  "netstack-smoltcp",
+@@ -1130,7 +1129,6 @@ dependencies = [
+  "semver",
+  "serde",
+  "serde_json",
+- "serde_urlencoded",
+  "sha2",
+  "tokio",
+  "tokio-openssl",
+diff --git a/Cargo.toml b/Cargo.toml
+index 6b7ae87..083c11a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -60,7 +60,6 @@ ring = "0.17"
+ 
+ h2 = "0.4"
+ http = "1.1"
+-http-body-util = "0.1"
+ ipnet = { version = "2.9", features = ["serde"] }
+ 
+ # rustls is the TLS stack for identity backends that cannot produce a PEM key:
+@@ -72,7 +71,6 @@ webpki-roots = "1"
+ 
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = { version = "1.0", features = ["preserve_order"] }
+-serde_urlencoded = "0.7"
+ uuid = { version = "1.10", features = ["v4"] }
+ rand = "0.8"
+ url = "2.5"
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 87fd12b..1f071b6 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -210,7 +210,7 @@ The Fake-IP engine allows transparent interception of corporate domain traffic w
+   - **Corporate `A` record queries:** Instantly assigned a synthetic IPv4 from the Fake-IP pool with a short TTL (`5s`).
+   - **Corporate `AAAA` record queries:** A synthetic IPv6 inside `fd00:64::/96`, mirroring the IPv4 allocation. Answering NODATA here was only a mitigation: an application with a cached AAAA, a browser resolving over DoH, or an IPv6 literal would reach the resource **outside** the tunnel, which is a policy hole rather than a performance question. `--no-ipv6` restores the old NODATA behaviour.
+   - **Corporate Non-A/AAAA queries (`HTTPS` Type 65, `TXT`, `MX`):** Returned immediately with an empty `NOERROR` (NODATA) response. This is critical: forwarding corporate queries upstream causes timeouts and leaks corporate hostnames, while returning `NXDOMAIN` can break applications attempting subsequent `A` queries.
+-  - **Public domains:** Recursively forwarded to the upstream resolver. When `global_settings.doh_url` is set, resolution goes over RFC 8484 DoH (`POST application/dns-message`) with a TTL-aware cache (300 s cap, 15 s negative cache) first, falling back to the plain UDP resolver on a miss — so DoH keeps split-horizon answers consistent on networks that hijack port 53, without making resolution depend on it.
++  - **Public domains:** Recursively forwarded to the upstream resolver. When `global_settings.doh_url` is set, non-corporate `A`/`AAAA` resolution goes over RFC 8484 DoH (`POST application/dns-message`) with a TTL-aware cache (300 s cap, 15 s negative cache) first, falling back to the plain UDP resolver on a miss — so DoH keeps split-horizon answers consistent on networks that hijack port 53, without making resolution depend on it. Other record types (TXT, MX, HTTPS/65, …) skip DoH and use the UDP resolver, which can carry those records.
+ - **Block alerts:** A `403` from the proxy carries a structured alert (`alert_category`, `alert_code`, `short_message`, ...). These are parsed from the response headers (plain or base64 JSON), de-duplicated by `(category, code)`, and surfaced by `status`; a bare `403` with no parseable alert degrades to the status code alone.
+ - **EDNS0 Mirroring:** Request EDNS0 extensions are mirrored in DNS responses (`set_dnssec_ok(false)`) to ensure strict compatibility with `systemd-resolved`.
+ - **Dual Transport:** Embedded DNS listens simultaneously on UDP and TCP.
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 7d1986b..9ca4405 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -359,10 +359,10 @@ open-cisco-zta -c "C:\ProgramData\open-cisco-zta\config" token-grant --grant cli
+ Per-`proxy_config` pause, matching the official agent's semantics: a pause is
+ time-boxed and expires on its own, a config with `pausable = false` refuses
+ user pauses, and a pause from a higher-priority source (`mdm`, `policy`,
+-`captive-portal`) cannot be overridden by a user pause.
++`captive-portal`) cannot be overridden or cleared by the CLI.
+ 
+ ```bash
+-open-cisco-zta pause [--config <ID>] [--duration <SECS>] [--reason <TEXT>] [--source user|mdm|policy]
++open-cisco-zta pause [--config <ID>] [--duration <SECS>] [--reason <TEXT>]
+ open-cisco-zta unpause [--config <ID>]
+ open-cisco-zta pause-status
+ ```
+@@ -370,9 +370,12 @@ open-cisco-zta pause-status
+ | Flag / Option | Type | Default | Description |
+ | :--- | :--- | :--- | :--- |
+ | `--config <ID>` | String | the only config, if there is exactly one | Proxy config to act on. Refuses to guess when the policy has several. |
+-| `--duration <SECS>` | u64 | policy `max_pause_duration_s` | Pause length, clamped to the per-config cap. |
++| `--duration <SECS>` | u64 | policy `max_pause_duration_s` | Pause length, clamped to the per-config cap and the `global_settings.max_pause_duration_s` ceiling. |
+ | `--reason <TEXT>` | String | `manual pause` | Reason shown in `pause-status` and logs. |
+-| `--source <SRC>` | String | `user` | Who asked. A `user` pause never overrides an `mdm`/`policy`/`captive-portal` one. |
++
++The CLI always records a `user` pause, and `unpause` only clears `user` pauses;
++a pause owned by the captive portal, MDM or policy lifts itself when its
++condition clears.
+ 
+ Pause state lives in `pause_state.json` in the config directory, so it survives
+ a restart rather than silently unpausing.
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 959221e..5b72548 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -248,8 +248,8 @@ connection is never reused for another.
+ 
+ | Field | Meaning |
+ | :--- | :--- |
+-| `global_settings.doh_url` | RFC 8484 endpoint used for **non-corporate** names. Corporate names are still answered locally with fake IPs and never forwarded. |
+-| `global_settings.max_pause_duration_s` | Upper bound for a user-initiated `pause`. |
++| `global_settings.doh_url` | RFC 8484 endpoint used for **non-corporate** `A`/`AAAA` queries. Corporate names are still answered locally with fake IPs and never forwarded; other record types go to the plain UDP resolver. |
++| `global_settings.max_pause_duration_s` | Upper bound for a user-initiated `pause`; bounds every `proxy_configs[].max_pause_duration_s`. |
+ | `global_settings.captive_probe_url` | Comma-separated captive-portal probes. Defaults to the official `connecttest.txt` pair. |
+ | `proxy_configs[].pausable` | `false` makes `open-cisco-zta pause` refuse (the official `pausable` flag). |
+ | `proxy_configs[].priority` | Tie-breaker added to the rule specificity score. |
+diff --git a/docs/features.md b/docs/features.md
+index 4cae508..274f008 100644
+--- a/docs/features.md
++++ b/docs/features.md
+@@ -136,7 +136,7 @@ Traditional DNS queries for internal enterprise domains often fail or leak when
+ 
+ ### 11. DoH Resolution and Server-Certificate Policy
+ 
+-- **DoH for public names (`net/doh.rs`):** With `global_settings.doh_url` set, non-corporate names resolve over RFC 8484 (`POST application/dns-message`) behind a TTL-aware cache (300 s cap, 15 s negative) and fall back to the plain UDP resolver on a miss. Corporate names never leave the device either way.
++- **DoH for public names (`net/doh.rs`):** With `global_settings.doh_url` set, non-corporate `A`/`AAAA` names resolve over RFC 8484 (`POST application/dns-message`) behind a TTL-aware cache (300 s cap, 15 s negative) and fall back to the plain UDP resolver on a miss; other record types use the UDP resolver directly. Corporate names never leave the device either way.
+ - **`certMatchPolicy` and pinning:** DN rules and base64 SHA-256 SPKI pins wrap the WebPKI verifier rather than replacing it, so they can only reject. This is what stops a valid certificate for a *different* Cisco tenant from being accepted when DNS or the network is redirected.
+ - **Posture freshness:** `status` reports whether posture self-reporting is stale (two consecutive failures), whether the last error is user-actionable (only HTTP 403/409/410/422 are), and the bounded retry back-off.
+ 
+diff --git a/packaging/windows/provision.ps1 b/packaging/windows/provision.ps1
+index 7b208f0..794996b 100644
+--- a/packaging/windows/provision.ps1
++++ b/packaging/windows/provision.ps1
+@@ -47,6 +47,40 @@ function Assert-Admin {
+     }
+ }
+ 
++function Assert-SafePath([string]$Path, [string]$Name) {
++    if ([string]::IsNullOrWhiteSpace($Path)) { Fail "$Name is empty." }
++    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
++    if ($full -notmatch '^[A-Za-z]:\\') { Fail "$Name must be an absolute local path: $Path" }
++    if ($full -match '^[A-Za-z]:$') { Fail "$Name must not be a drive root: $full" }
++    if ($full -match '\\\.\.?(\\|$)') { Fail "$Name must not contain a relative segment: $full" }
++    $parts = @($full -split '\\' | Where-Object { $_ -ne '' })
++    if ($parts.Count -lt 3) { Fail "$Name must be at least two levels below the drive root: $full" }
++
++    $blocked = @(
++        $env:SystemRoot,
++        (Join-Path $env:SystemRoot 'System32'),
++        ('C:' + [char]92 + 'tmp'),
++        ('C:' + [char]92 + 'Temp'),
++        ('C:' + [char]92 + 'Users')
++    )
++    foreach ($b in $blocked) {
++        if ([string]::IsNullOrWhiteSpace($b)) { continue }
++        $b = $b.TrimEnd('\')
++        if ($full -eq $b -or $full.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase)) {
++            Fail "$Name resolves to a blocked location: $full"
++        }
++    }
++    return $full
++}
++
++function Test-PathOverlap([string]$A, [string]$B) {
++    $a = $A.TrimEnd('\')
++    $b = $B.TrimEnd('\')
++    return ($a -eq $b) -or
++        $a.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase) -or
++        $b.StartsWith($a + '\', [StringComparison]::OrdinalIgnoreCase)
++}
++
+ function Set-StrictAclTree([string]$Path) {
+     # Same policy as install.ps1: SYSTEM + Administrators only. Do NOT use /T:
+     # on this Windows build it can leave freshly copied files with an empty
+@@ -81,6 +115,12 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
+     Fail "Client binary not found: $ExePath (run from the build stage directory or pass -ExePath)"
+ }
+ 
++# -Force removes ConfigDir recursively; refuse roots, system dirs and paths
++# that are only one level below a drive root.
++$ConfigDir = Assert-SafePath $ConfigDir 'ConfigDir'
++$KeysDir = Assert-SafePath $KeysDir 'KeysDir'
++if (Test-PathOverlap $ConfigDir $KeysDir) { Fail 'ConfigDir and KeysDir must not overlap.' }
++
+ $enrollFile = Join-Path $ConfigDir 'enrollment.json'
+ $certFile = Join-Path $ConfigDir 'client_cert.pem'
+ $keyFile = Join-Path $ConfigDir 'client_key.pem'
+diff --git a/scripts/release.sh b/scripts/release.sh
+index ce88eba..b27f138 100755
+--- a/scripts/release.sh
++++ b/scripts/release.sh
+@@ -44,8 +44,24 @@ fi
+ # Update Cargo.lock
+ cargo check
+ 
++STAMPED="$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
++if [[ "${STAMPED}" != "${NEW_VERSION}" ]]; then
++    echo "Error: Cargo.toml still says '${STAMPED}'; version bump failed."
++    exit 1
++fi
++
+ echo "Creating release commit and tag..."
+-git commit -am "chore(release): bump version to v${NEW_VERSION}" || true
++# Stage only the files bumped above: a user's other uncommitted changes must
++# not ride along in the release commit, and a no-op bump must not tag.
++git add Cargo.toml Cargo.lock
++if [[ -f packaging/arch/PKGBUILD ]]; then
++    git add packaging/arch/PKGBUILD
++fi
++if git diff --cached --quiet; then
++    echo "Error: no version change staged; refusing to tag."
++    exit 1
++fi
++git commit -m "chore(release): bump version to v${NEW_VERSION}"
+ git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}"
+ 
+ echo "================================================================================"
+diff --git a/src/cli.rs b/src/cli.rs
+index b741dea..9653cc7 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -361,11 +361,6 @@ pub(crate) enum Commands {
+         /// Reason surfaced in logs / status
+         #[arg(long)]
+         reason: Option<String>,
+-
+-        /// Who asked for the pause: user (default) | mdm | policy. A user pause
+-        /// can never override a higher-priority one.
+-        #[arg(long, default_value = "user")]
+-        source: String,
+     },
+ 
+     #[command(about = "Resume a paused proxy config")]
+diff --git a/src/commands/auth.rs b/src/commands/auth.rs
+index ae37f20..4b4a95a 100644
+--- a/src/commands/auth.rs
++++ b/src/commands/auth.rs
+@@ -57,7 +57,7 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
+         );
+     }
+     let path = dir.join(proxy_auth::TOKEN_FILE);
+-    std::fs::write(&path, format!("{}\n", effective))?;
++    open_cisco_zta::config::write_private(&path, format!("{}\n", effective).as_bytes())?;
+     // Immediately make the running client pick it up.
+     proxy_auth::reload_from_disk();
+     Ok(effective)
+@@ -103,6 +103,15 @@ pub(crate) fn spawn_auth_watch(mgr: &ConfigManager) {
+                         .unwrap_or(0);
+                     let archived = dir.join(format!("proxy_auth_token_inbox.txt.done-{stamp}"));
+                     let _ = std::fs::rename(&inbox, &archived);
++                    // The archived file still holds the raw SSO cookie.
++                    #[cfg(unix)]
++                    {
++                        use std::os::unix::fs::PermissionsExt;
++                        let _ = std::fs::set_permissions(
++                            &archived,
++                            std::fs::Permissions::from_mode(0o600),
++                        );
++                    }
+                     *last_sig.lock().unwrap() = String::new();
+                 }
+                 Err(e) => {
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index f182834..128848b 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -97,7 +97,7 @@ pub(crate) async fn cmd_devreg(mgr: &ConfigManager, reuse_id: bool) -> Result<()
+     // Save the fresh DR JWT for follow-up experiments (do not clobber dr_jwt.txt
+     // unless it was empty before).
+     let out = dir.join("dr_jwt_replay.txt");
+-    fs::write(&out, &dr_jwt)?;
++    open_cisco_zta::config::write_private(&out, dr_jwt.as_bytes())?;
+     println!("  Saved DR JWT to {}", out.display());
+     Ok(())
+ }
+@@ -140,7 +140,10 @@ pub(crate) async fn cmd_enroll(
+         }
+         _ => {
+             let s = DpopSigner::new_random();
+-            fs::write(key_dir.join("dpop_key.pem"), s.private_key_pem()?)?;
++            open_cisco_zta::config::write_private(
++                &key_dir.join("dpop_key.pem"),
++                s.private_key_pem()?.as_bytes(),
++            )?;
+             println!("  [i] Generated new device key jkt={}", s.jkt());
+             s
+         }
+@@ -266,11 +269,14 @@ pub(crate) async fn cmd_enroll(
+ 
+     // Persist credentials so dhaEnrollInit can be re-run offline (txid experiments).
+     let dir = mgr.base_dir();
+-    fs::write(dir.join("sso_jwt.txt"), &raw_token)?;
+-    fs::write(dir.join("dr_jwt.txt"), &dr_jwt)?;
++    open_cisco_zta::config::write_private(&dir.join("sso_jwt.txt"), raw_token.as_bytes())?;
++    open_cisco_zta::config::write_private(&dir.join("dr_jwt.txt"), dr_jwt.as_bytes())?;
+     let acme_enrollment_id_pre = super::acme::acme_enrollment_id_from_dr_jwt(&dr_jwt).unwrap_or_default();
+     let acme_auth_dr = dr_jwt.clone();
+-    fs::write(dir.join("dpop_key.pem"), dpop.private_key_pem()?)?;
++    open_cisco_zta::config::write_private(
++        &dir.join("dpop_key.pem"),
++        dpop.private_key_pem()?.as_bytes(),
++    )?;
+     println!("  Saved SSO/DR/DPoP credentials to {:?}", dir);
+ 
+     let (auth_jwt, device_id, user_id, duo_device_id, dha_base_url, san_map, auth_dpop) =
+@@ -305,11 +311,14 @@ pub(crate) async fn cmd_enroll(
+ 
+             // Persist the DHA init JWT for offline experiments (injection txid etc.)
+             let init_jwt_path = mgr.base_dir().join("init_jwt.txt");
+-            fs::write(&init_jwt_path, &dha_jwt)?;
++            open_cisco_zta::config::write_private(&init_jwt_path, dha_jwt.as_bytes())?;
+             // Persist only when the key is new, so a re-run against an existing
+             // identity cannot rewrite the key the device is bound to.
+             if needs_persist {
+-                fs::write(&dha_key_path, dha_dpop.private_key_pem()?)?;
++                open_cisco_zta::config::write_private(
++                    &dha_key_path,
++                    dha_dpop.private_key_pem()?.as_bytes(),
++                )?;
+             }
+ 
+             // Duo-side device registration — required before dhaEnrollDone,
+@@ -394,7 +403,10 @@ pub(crate) async fn cmd_enroll(
+                     }
+                 }
+             };
+-            fs::write(mgr.base_dir().join("done_jwt.txt"), &done_jwt)?;
++            open_cisco_zta::config::write_private(
++                &mgr.base_dir().join("done_jwt.txt"),
++                done_jwt.as_bytes(),
++            )?;
+             println!("  DHA Enrollment Done : OK (done-jwt saved, exp 1h)");
+ 
+             let done_claims: serde_json::Value = {
+@@ -648,7 +660,7 @@ pub(crate) async fn cmd_dha_init(
+     // server bound the attempt to, or every retry registers another device.
+     if needs_persist {
+         let key = reuse_key.get_or_insert_with(DpopSigner::new_random);
+-        fs::write(&dha_key_path, key.private_key_pem()?)?;
++        open_cisco_zta::config::write_private(&dha_key_path, key.private_key_pem()?.as_bytes())?;
+         println!("  Wrote DHA keypair to {}", dha_key_path.display());
+     }
+ 
+@@ -668,7 +680,7 @@ pub(crate) async fn cmd_dha_init(
+         .context("dhaEnrollInit failed")?;
+ 
+     let init_jwt_path = dir.join("init_jwt.txt");
+-    fs::write(&init_jwt_path, &dha_jwt)?;
++    open_cisco_zta::config::write_private(&init_jwt_path, dha_jwt.as_bytes())?;
+     println!(
+         "  dhaEnrollInit OK (ZTNA Device ID: {})",
+         dha_claims.ztna_device_id.as_deref().unwrap_or("?")
+@@ -971,7 +983,7 @@ pub(crate) async fn cmd_dha_done(
+     }
+     let text = resp.text().await?;
+     println!("  body         : {}...", &text.chars().take(600).collect::<String>());
+-    let _ = fs::write(dir.join("dha_done_response.txt"), &text);
++    let _ = open_cisco_zta::config::write_private(&dir.join("dha_done_response.txt"), text.as_bytes());
+     if status.is_success() {
+         // `done_jwt.txt` is what `acme` reads, so a staged run must refresh it.
+         // Leaving it stale silently points ACME at the previous device's done
+@@ -979,7 +991,7 @@ pub(crate) async fn cmd_dha_done(
+         // like a key/identifier bug rather than a missing write.
+         let trimmed = text.trim().trim_matches('"');
+         if trimmed.split('.').count() == 3 {
+-            fs::write(dir.join("done_jwt.txt"), trimmed)?;
++            open_cisco_zta::config::write_private(&dir.join("done_jwt.txt"), trimmed.as_bytes())?;
+             println!("  done JWT saved to {:?}", dir.join("done_jwt.txt"));
+         } else {
+             println!("  [warn] response is not a 3-segment JWT; done_jwt.txt left untouched");
+diff --git a/src/commands/policy.rs b/src/commands/policy.rs
+index 2c54e24..216883e 100644
+--- a/src/commands/policy.rs
++++ b/src/commands/policy.rs
+@@ -65,16 +65,14 @@ pub(crate) async fn cmd_pause(
+     config: Option<String>,
+     duration_secs: Option<u64>,
+     reason: Option<String>,
+-    source: String,
+ ) -> Result<()> {
+     let selector = selector_for(mgr)?;
+     let config_id = resolve_config_id(&selector, config.as_deref())?;
+     let (pausable, config_max) = selector.config_meta(&config_id);
+ 
+-    if !pausable && source == "user" {
++    if !pausable {
+         bail!(
+-            "proxy config '{}' is not pausable (policy sets pausable=false); \
+-             a privileged source must be used",
++            "proxy config '{}' is not pausable (policy sets pausable=false)",
+             config_id
+         );
+     }
+@@ -95,7 +93,7 @@ pub(crate) async fn cmd_pause(
+         .pause(
+             &config_id,
+             reason.as_deref().unwrap_or("paused by user"),
+-            &source,
++            "user",
+             effective,
+         )
+         .await?;
+@@ -113,7 +111,9 @@ pub(crate) async fn cmd_unpause(mgr: &ConfigManager, config: Option<String>) ->
+     let selector = selector_for(mgr)?;
+     let config_id = resolve_config_id(&selector, config.as_deref())?;
+     let book = PauseBook::load(mgr.base_dir());
+-    if book.unpause(&config_id).await? {
++    // A user cannot clear a pause another mechanism owns (captive portal, MDM,
++    // policy): only that source may lift it, or it would lift itself anyway.
++    if book.unpause_as(&config_id, "user").await? {
+         println!("Resumed proxy config '{}'", config_id);
+     } else {
+         println!("Proxy config '{}' was not paused", config_id);
+@@ -210,15 +210,3 @@ pub(crate) async fn cmd_reenroll(
+ 
+     super::enrollment::cmd_enroll(mgr, token, None, os_profile, allow_root).await
+ }
+-
+-#[cfg(test)]
+-mod tests {
+-    /// `--source` defaults to "user"; `PauseBook` compares that exact string to
+-    /// decide precedence against mdm/policy pauses, so keep them in sync.
+-    const USER_SOURCE: &str = "user";
+-
+-    #[test]
+-    fn cli_default_source_is_user() {
+-        assert_eq!(USER_SOURCE, "user");
+-    }
+-}
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index ed0bdbc..ce669eb 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -217,11 +217,17 @@ pub(crate) async fn cmd_run(
+                     sync_router.update_from_resource_configs(&new_config.resource_configs);
+                     if !effective_proxy_only {
+                         let route_mgr = SystemRouteManager::new(&sync_tun_name);
+-                        let _ = route_mgr.apply_routes(&sync_router.effective_included_cidrs());
+-                        let _ = route_mgr.configure_split_dns(
++                        if let Err(e) =
++                            route_mgr.apply_routes(&sync_router.effective_included_cidrs())
++                        {
++                            tracing::warn!("Failed to re-apply routes after policy sync: {:#}", e);
++                        }
++                        if let Err(e) = route_mgr.configure_split_dns(
+                             &sync_split_dns_ip,
+                             &sync_router.pruned_search_domains(),
+-                        );
++                        ) {
++                            tracing::warn!("Failed to re-apply split DNS after policy sync: {:#}", e);
++                        }
+                     }
+                     if let Some(new_mins) = new_interval {
+                         let clamped_mins = (new_mins as u64).max(1);
+@@ -481,7 +487,9 @@ pub(crate) async fn cmd_run(
+         tracing::info!("IPv6 takeover disabled (--no-ipv6): AAAA for corporate names stays NODATA");
+     }
+ 
+-    let _ = route_mgr.apply_routes(&included_cidrs);
++    if let Err(e) = route_mgr.apply_routes(&included_cidrs) {
++        tracing::error!("Failed to install TUN routes: {:#}", e);
++    }
+     let v6_cidrs = included_cidrs.iter().filter(|c| matches!(c, ipnet::IpNet::V6(_))).count();
+     if v6_enabled {
+         tracing::info!(
+@@ -502,7 +510,9 @@ pub(crate) async fn cmd_run(
+     // Point systemd-resolved to 127.0.0.1 for instant, reliable resolution over loopback.
+     // Windows NRPT rules need a routable resolver address, so use the TUN IP there.
+     let split_dns_ip = split_dns_target(tun_ip);
+-    let _ = route_mgr.configure_split_dns(&split_dns_ip, &search_domains);
++    if let Err(e) = route_mgr.configure_split_dns(&split_dns_ip, &search_domains) {
++        tracing::error!("Failed to configure split DNS: {:#}", e);
++    }
+ 
+     // Step 4: Recover from network changes and system resume.
+     //
+@@ -536,8 +546,12 @@ pub(crate) async fn cmd_run(
+             tracing::warn!("{}: rebuilding routes, Split-DNS and proxy connection", reason);
+ 
+             let route_mgr = SystemRouteManager::new(&tun);
+-            let _ = route_mgr.apply_routes(&router.effective_included_cidrs());
+-            let _ = route_mgr.configure_split_dns(&dns_ip, &router.pruned_search_domains());
++            if let Err(e) = route_mgr.apply_routes(&router.effective_included_cidrs()) {
++                tracing::warn!("Failed to rebuild routes after {}: {:#}", reason, e);
++            }
++            if let Err(e) = route_mgr.configure_split_dns(&dns_ip, &router.pruned_search_domains()) {
++                tracing::warn!("Failed to rebuild split DNS after {}: {:#}", reason, e);
++            }
+ 
+             mux.reset_connections(reason).await;
+             open_cisco_zta::dataplane::keepalive::trigger();
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 849c574..a7dcbc1 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -8,7 +8,7 @@ pub use schema::{EnrollmentState, ZtnaConfig, ZtnaConfigWrapper};
+ 
+ static CUSTOM_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "macos"))]
+ fn lookup_user_home_dir(username: &str) -> Option<PathBuf> {
+     use std::ffi::{CStr, CString};
+ 
+@@ -35,6 +35,55 @@ fn lookup_user_home_dir(username: &str) -> Option<PathBuf> {
+     None
+ }
+ 
++/// Writes a file that carries a token, cookie or private key.
++///
++/// On Unix the parent directory is created 0700 and the file is replaced
++/// atomically with mode 0600. `OpenOptions::mode` only applies to a newly
++/// created file, so the mode is also set explicitly: an older 0644 file (or a
++/// leftover temp file) must not survive the rewrite.
++#[cfg(unix)]
++pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
++    use std::io::Write;
++    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
++
++    let parent = path.parent().unwrap_or_else(|| Path::new("."));
++    fs::DirBuilder::new()
++        .recursive(true)
++        .mode(0o700)
++        .create(parent)
++        .with_context(|| format!("Failed to create config dir {:?}", parent))?;
++
++    let tmp = path.with_file_name(format!(
++        "{}.tmp",
++        path.file_name().and_then(|n| n.to_str()).unwrap_or("state")
++    ));
++    let mut f = fs::OpenOptions::new()
++        .write(true)
++        .create(true)
++        .truncate(true)
++        .mode(0o600)
++        .open(&tmp)
++        .with_context(|| format!("Failed to open {:?}", tmp))?;
++    f.write_all(bytes)
++        .with_context(|| format!("Failed to write {:?}", tmp))?;
++    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
++    drop(f);
++    fs::rename(&tmp, path).with_context(|| format!("Failed to replace {:?}", path))?;
++    Ok(())
++}
++
++/// Windows keeps the file private through `%APPDATA%` ACLs. `fs::rename`
++/// cannot replace an existing file there, so write in place.
++#[cfg(not(unix))]
++pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
++    if let Some(parent) = path.parent() {
++        fs::create_dir_all(parent)
++            .with_context(|| format!("Failed to create config dir {:?}", parent))?;
++    }
++    fs::write(path, bytes).with_context(|| format!("Failed to write {:?}", path))?;
++    Ok(())
++}
++
+ pub struct ConfigManager {
+     base_dir: PathBuf,
+ }
+@@ -57,7 +106,7 @@ impl ConfigManager {
+             PathBuf::from(userprofile).join(".config").join("open-cisco-zta")
+         } else if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+             if sudo_user != "root" {
+-                #[cfg(target_os = "linux")]
++                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                 if let Some(home) = lookup_user_home_dir(&sudo_user) {
+                     return home.join(".config").join("open-cisco-zta");
+                 }
+@@ -119,39 +168,33 @@ impl ConfigManager {
+     }
+ 
+     fn find_official_enrollment_file() -> Option<PathBuf> {
+-        let mut candidates = vec![PathBuf::from("/opt/cisco/secureclient/zta/enrollments")];
+-        if let Ok(pd) = std::env::var("ProgramData") {
+-            candidates.push(PathBuf::from(pd).join("Cisco").join("Cisco Secure Client").join("ZTA").join("enrollments"));
+-        }
+-        for dir in candidates {
+-            if let Ok(entries) = fs::read_dir(dir) {
+-                for entry in entries.flatten() {
+-                    let path = entry.path();
+-                    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
+-                        return Some(path);
+-                    }
+-                }
+-            }
+-        }
+-        None
++        Self::find_newest_official(&["/opt/cisco/secureclient/zta/enrollments"], "enrollments")
+     }
+ 
+     fn find_official_config_file() -> Option<PathBuf> {
+-        let mut candidates = vec![PathBuf::from("/opt/cisco/secureclient/zta/enrollments/cached_configs")];
++        Self::find_newest_official(
++            &["/opt/cisco/secureclient/zta/enrollments/cached_configs"],
++            "enrollments/cached_configs",
++        )
++    }
++
++    /// Newest `*.json` in the official client's directory. `read_dir` order is
++    /// arbitrary, so picking the first entry could load another tenant's
++    /// enrollment when the machine has more than one.
++    fn find_newest_official(unix_dirs: &[&str], windows_suffix: &str) -> Option<PathBuf> {
++        let mut candidates: Vec<PathBuf> = unix_dirs.iter().map(PathBuf::from).collect();
+         if let Ok(pd) = std::env::var("ProgramData") {
+-            candidates.push(PathBuf::from(pd).join("Cisco").join("Cisco Secure Client").join("ZTA").join("enrollments").join("cached_configs"));
+-        }
+-        for dir in candidates {
+-            if let Ok(entries) = fs::read_dir(dir) {
+-                for entry in entries.flatten() {
+-                    let path = entry.path();
+-                    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
+-                        return Some(path);
+-                    }
+-                }
+-            }
++            candidates.push(
++                PathBuf::from(pd)
++                    .join("Cisco")
++                    .join("Cisco Secure Client")
++                    .join("ZTA")
++                    .join(windows_suffix),
++            );
+         }
+-        None
++        candidates
++            .into_iter()
++            .find_map(|dir| crate::control::import_official::newest_json(&dir, None).ok())
+     }
+ 
+     pub fn load_enrollment(&self) -> Result<EnrollmentState> {
+@@ -173,12 +216,9 @@ impl ConfigManager {
+     }
+ 
+     pub fn save_enrollment(&self, state: &EnrollmentState) -> Result<()> {
+-        fs::create_dir_all(&self.base_dir)
+-            .with_context(|| format!("Failed to create config dir {:?}", self.base_dir))?;
+         let path = self.base_dir.join("enrollment.json");
+         let content = serde_json::to_string_pretty(state)?;
+-        fs::write(&path, content)?;
+-        Ok(())
++        write_private(&path, content.as_bytes())
+     }
+ 
+     /// Mirrors the official agent's `UpdateEnrollmentAfterCertRenewal`:
+@@ -215,14 +255,41 @@ impl ConfigManager {
+     }
+ 
+     pub fn save_ztna_config(&self, config: &ZtnaConfig) -> Result<()> {
+-        fs::create_dir_all(&self.base_dir)
+-            .with_context(|| format!("Failed to create config dir {:?}", self.base_dir))?;
+         let path = self.base_dir.join("ztna_config.json");
+         let wrapper = ZtnaConfigWrapper {
+             ztna_config: config.clone(),
+         };
+         let content = serde_json::to_string_pretty(&wrapper)?;
+-        fs::write(&path, content)?;
+-        Ok(())
++        write_private(&path, content.as_bytes())
++    }
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use std::os::unix::fs::PermissionsExt;
++
++    #[test]
++    fn write_private_is_owner_only_and_leaves_no_temp_file() {
++        let dir = std::env::temp_dir().join(format!("ocz-wp-{}", uuid::Uuid::new_v4()));
++        let path = dir.join("state.json");
++
++        write_private(&path, b"one").expect("first write");
++        assert_eq!(
++            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
++            0o600
++        );
++        assert_eq!(
++            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o077,
++            0,
++            "config dir must not be group/world accessible"
++        );
++
++        write_private(&path, b"two").expect("replacement write");
++        assert_eq!(std::fs::read(&path).unwrap(), b"two");
++        let entries = std::fs::read_dir(&dir).unwrap().count();
++        assert_eq!(entries, 1, "temp file was left behind");
++
++        let _ = std::fs::remove_dir_all(&dir);
+     }
+ }
+diff --git a/src/control/auto_reauth.rs b/src/control/auto_reauth.rs
+index 6c2ce8d..c9afec9 100644
+--- a/src/control/auto_reauth.rs
++++ b/src/control/auto_reauth.rs
+@@ -125,11 +125,11 @@ impl ReauthGate {
+ 
+     /// Arm only the proactive timer, leaving demand/backoff untouched.
+     pub(crate) fn schedule_proactive(&mut self, now: Instant, interval: Duration) {
+-        self.next_proactive = if interval.is_zero() {
+-            None
+-        } else {
+-            Some(now + interval)
+-        };
++        // Zero means the token is already inside the refresh margin: refresh
++        // now. Disarming here would leave the client waiting for a 407 even
++        // though it knows the token is about to expire. `scheduled_delay`
++        // returning `None` is the separate disarm path.
++        self.next_proactive = Some(now + interval);
+     }
+ 
+     /// The attempt failed: keep demand and schedule the next try.
+@@ -681,12 +681,11 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn zero_interval_disables_proactive_refresh() {
++    fn zero_interval_refreshes_immediately() {
+         let now = Instant::now();
+         let mut gate = ReauthGate::default();
+         gate.schedule_proactive(now, Duration::ZERO);
+-        assert_eq!(gate.wait(now), IDLE_POLL);
+-        assert!(!gate.ready(now + EXPIRY_MARGIN_DEFAULT * 4));
++        assert!(gate.ready(now));
+     }
+ 
+     #[test]
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index 1fa6b59..eb54aaa 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -416,7 +416,10 @@ impl EnrollmentService {
+             let debug_dir = crate::config::ConfigManager::default_dir().join("debug");
+             if fs::create_dir_all(&debug_dir).is_ok() {
+                 let dump = format_dha_dump(status, &dump_headers, &text);
+-                let _ = fs::write(debug_dir.join("dha_reg_response_dump.txt"), dump.as_bytes());
++                let _ = crate::config::write_private(
++                    &debug_dir.join("dha_reg_response_dump.txt"),
++                    dump.as_bytes(),
++                );
+             }
+         }
+ 
+@@ -929,14 +932,24 @@ impl EnrollmentService {
+         let reg_sig_val: serde_json::Value = serde_json::from_str(&reg_sig_b64)?;
+ 
+         if std::env::var("ZTA_DUMP").is_ok() {
+-            let _ = fs::write(base_dir.join("dbg_payload.json"), inner_json.as_bytes());
+-            let _ = fs::write(base_dir.join("dbg_signed.bin"), payload_bytes);
+-            let _ = fs::write(base_dir.join("dbg_device_sig.b64"), device_sig_b64.as_bytes());
+-            let _ = fs::write(
+-                base_dir.join("dbg_reg_sig.b64"),
++            // The payload embeds a live DHA JWT, so keep the whole dump private.
++            let _ = crate::config::write_private(
++                &base_dir.join("dbg_payload.json"),
++                inner_json.as_bytes(),
++            );
++            let _ = crate::config::write_private(&base_dir.join("dbg_signed.bin"), payload_bytes);
++            let _ = crate::config::write_private(
++                &base_dir.join("dbg_device_sig.b64"),
++                device_sig_b64.as_bytes(),
++            );
++            let _ = crate::config::write_private(
++                &base_dir.join("dbg_reg_sig.b64"),
+                 reg_sig_val.as_str().unwrap_or("").as_bytes(),
+             );
+-            let _ = fs::write(base_dir.join("dbg_device_pub.pem"), device_pub_pem.as_bytes());
++            let _ = crate::config::write_private(
++                &base_dir.join("dbg_device_pub.pem"),
++                device_pub_pem.as_bytes(),
++            );
+             println!("  dumped payload/signatures into {}", base_dir.display());
+         }
+ 
+@@ -1365,8 +1378,7 @@ impl EnrollmentService {
+ 
+         fs::create_dir_all(output_dir)
+             .with_context(|| format!("Failed to create output directory {:?}", output_dir))?;
+-        fs::write(&key_file, priv_key_pem.as_bytes())
+-            .with_context(|| format!("Failed to write private key to {:?}", key_file))?;
++        crate::config::write_private(&key_file, priv_key_pem.as_bytes())?;
+         fs::write(&cert_file, cert_chain_pem.as_bytes())
+             .with_context(|| format!("Failed to write certificate chain to {:?}", cert_file))?;
+ 
+@@ -1559,7 +1571,7 @@ fn resolve_computer_key(base_dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+         Ok(pem) => pem,
+         Err(_) => {
+             let pem = DpopSigner::new_random().private_key_pem()?;
+-            fs::write(&path, &pem).with_context(|| format!("write {}", path.display()))?;
++            crate::config::write_private(&path, pem.as_bytes())?;
+             println!("  computer key        : software P-256 at {}", path.display());
+             pem
+         }
+diff --git a/src/control/import_official.rs b/src/control/import_official.rs
+index e80a59f..b839138 100644
+--- a/src/control/import_official.rs
++++ b/src/control/import_official.rs
+@@ -74,7 +74,7 @@ fn official_enrollment_dirs() -> Vec<PathBuf> {
+ 
+ /// Pick the most recently modified `*.json` in a directory (excluding
+ /// subdirectories). When `prefer_stem` is set, a file with that stem wins.
+-fn newest_json(dir: &Path, prefer_stem: Option<&str>) -> Result<PathBuf> {
++pub(crate) fn newest_json(dir: &Path, prefer_stem: Option<&str>) -> Result<PathBuf> {
+     let entries = fs::read_dir(dir)
+         .with_context(|| format!("Failed to read official directory {:?}", dir))?;
+     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+diff --git a/src/control/sync.rs b/src/control/sync.rs
+index da34959..77c82fa 100644
+--- a/src/control/sync.rs
++++ b/src/control/sync.rs
+@@ -214,8 +214,12 @@ impl ConfigSync {
+                 // Save updated config
+                 self.config_mgr.save_ztna_config(&wrapper.ztna_config)?;
+ 
+-                // Update enrollment state
+-                let mut updated_enrollment = enrollment;
++                // Re-read before saving: certificate renewal may have rewritten
++                // the file while this request was in flight, and saving the
++                // copy loaded at the top would revert its metadata.
++                let mut updated_enrollment = self.config_mgr
++                    .load_enrollment()
++                    .context("Failed to re-read enrollment before saving sync state")?;
+                 updated_enrollment.config_etag = Some(etag_val.clone());
+                 if let Some(int) = parsed.interval {
+                     updated_enrollment.config_sync_interval = Some(int.to_string());
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 6f7e64e..ed6d386 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -8,7 +8,7 @@ use std::io;
+ use std::net::{IpAddr, SocketAddr};
+ use std::path::PathBuf;
+ use std::pin::Pin;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Arc;
+ use std::time::{Duration, SystemTime};
+ use tokio::io::{AsyncRead, AsyncWrite};
+@@ -383,16 +383,17 @@ pub(crate) fn configure_proxy_tcp_socket(tcp: &TcpStream) {
+ #[cfg(not(target_os = "linux"))]
+ pub(crate) fn configure_proxy_tcp_socket(_tcp: &TcpStream) {}
+ 
+-/// Set when a renewed certificate has been installed into the certificate
+-/// store. Checked once per connection lookup so every live transport drops a
+-/// connection that was negotiated with the previous identity.
+-static IDENTITY_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
++/// Bumped when a renewed certificate has been installed into the certificate
++/// store. Each transport remembers the generation it last saw, so *every*
++/// headend drops its connection negotiated with the previous identity (a
++/// single bool would be consumed by whichever mux asked first).
++static IDENTITY_GENERATION: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Ask live mux transports to drop their cached connection because the stored
+ /// identity changed. The next flow re-negotiates TLS and picks up the new
+ /// certificate through `find_ztna_cert`.
+ pub fn notify_identity_reload() {
+-    IDENTITY_RELOAD_REQUESTED.store(true, Ordering::SeqCst);
++    IDENTITY_GENERATION.fetch_add(1, Ordering::SeqCst);
+ }
+ 
+ /// Canonical persistence key for proxy cookies: one bucket per headend.
+@@ -418,6 +419,7 @@ pub struct Http2MuxTransport {
+     cached_client: Arc<RwLock<Option<CachedH2Client>>>,
+     connecting_lock: Arc<Mutex<()>>,
+     next_conn_id: AtomicU64,
++    seen_identity_generation: AtomicU64,
+     connect_timeout: Duration,
+     /// `certMatchPolicy` DN rules + `trusted_cert_pins`. Additive to WebPKI
+     /// validation, never a replacement for it.
+@@ -446,6 +448,7 @@ impl Http2MuxTransport {
+             cached_client: Arc::new(RwLock::new(None)),
+             connecting_lock: Arc::new(Mutex::new(())),
+             next_conn_id: AtomicU64::new(1),
++            seen_identity_generation: AtomicU64::new(IDENTITY_GENERATION.load(Ordering::SeqCst)),
+             connect_timeout: H2_CONNECT_TIMEOUT,
+             server_policy: ServerCertPolicy::none(),
+         }
+@@ -509,8 +512,14 @@ impl Http2MuxTransport {
+     }
+ 
+     async fn get_or_create_client(&self) -> Result<(u64, h2::client::SendRequest<Bytes>)> {
+-        if IDENTITY_RELOAD_REQUESTED.swap(false, Ordering::SeqCst) {
+-            self.reset_connections("certificate identity was renewed").await;
++        let generation = IDENTITY_GENERATION.load(Ordering::SeqCst);
++        if self
++            .seen_identity_generation
++            .swap(generation, Ordering::SeqCst)
++            != generation
++        {
++            self.reset_connections("certificate identity was renewed")
++                .await;
+         }
+         if let Some(pair) = self.try_get_viable_client().await {
+             return Ok(pair);
+@@ -847,20 +856,24 @@ impl Http2MuxTransport {
+             let response = match tokio::time::timeout(attempt_timeout, response_future).await {
+                 Ok(Ok(resp)) => resp,
+                 Ok(Err(e)) => {
+-                    if e.is_io() || e.is_go_away() || e.is_library() || e.is_remote() {
++                    // A `RST_STREAM` fails one stream; I/O errors and GOAWAY
++                    // mean the multiplexed connection itself is unusable.
++                    // Invalidating on a stream reset would abort every other
++                    // tunnel that shares the connection.
++                    if !e.is_reset() {
+                         self.invalidate_client(conn_id).await;
+-                        if has_more_attempts {
+-                            tracing::warn!(
+-                                "H2 connection #{} error awaiting {} response for {} ({:?}); reconnecting and retrying ({}/{})",
+-                                conn_id,
+-                                proto_label,
+-                                authority,
+-                                e,
+-                                attempt + 1,
+-                                H2_MAX_CONNECT_ATTEMPTS
+-                            );
+-                            continue;
+-                        }
++                    }
++                    if (e.is_io() || e.is_go_away() || e.is_reset()) && has_more_attempts {
++                        tracing::warn!(
++                            "H2 connection #{} error awaiting {} response for {} ({:?}); retrying ({}/{})",
++                            conn_id,
++                            proto_label,
++                            authority,
++                            e,
++                            attempt + 1,
++                            H2_MAX_CONNECT_ATTEMPTS
++                        );
++                        continue;
+                     }
+                     bail!("{} response error: {:?}", proto_label, e);
+                 }
+@@ -878,10 +891,9 @@ impl Http2MuxTransport {
+                         );
+                         continue;
+                     }
+-                    self.invalidate_client(conn_id).await;
+                     if has_more_attempts {
+                         tracing::warn!(
+-                            "Timed out ({:?}) awaiting HTTP/2 {} response for {} on connection #{}; reconnecting and retrying ({}/{})",
++                            "Timed out ({:?}) awaiting HTTP/2 {} response for {} on connection #{}; keeping the shared connection and retrying ({}/{})",
+                             attempt_timeout,
+                             proto_label,
+                             authority,
+@@ -1087,9 +1099,15 @@ impl Http2MuxTransport {
+                 // after `407` carries the freshly refreshed token.
+                 let (host_str, port_num, headers) =
+                     self.build_flow_headers(authority, 53, src_addr);
++                // RFC 3986 IP-literals are bracketed; the flow headers use the
++                // bare address, but the URI path must not.
++                let uri_host = match host_str.parse::<std::net::IpAddr>() {
++                    Ok(std::net::IpAddr::V6(v6)) => format!("[{}]", v6),
++                    _ => host_str.clone(),
++                };
+                 let masque_uri = format!(
+                     "https://{}/.well-known/masque/udp/{}/{}/",
+-                    self.proxy_host, host_str, port_num
++                    self.proxy_host, uri_host, port_num
+                 );
+                 let mut req = Request::builder()
+                     .method(Method::CONNECT)
+@@ -1114,6 +1132,15 @@ impl Http2MuxTransport {
+ mod tests {
+     use super::*;
+ 
++    /// Every transport must observe the renewal, not just the first one that
++    /// polls the flag: the generation only moves forward.
++    #[test]
++    fn identity_generation_bumps_on_notify() {
++        let before = IDENTITY_GENERATION.load(Ordering::SeqCst);
++        notify_identity_reload();
++        assert!(IDENTITY_GENERATION.load(Ordering::SeqCst) > before);
++    }
++
+     /// The 407 hint must not carry a real account name into the log.
+     #[test]
+     fn redact_user_in_text_masks_the_upn_but_keeps_the_tenant() {
+diff --git a/src/dataplane/proxy_auth.rs b/src/dataplane/proxy_auth.rs
+index 4692649..6947de7 100644
+--- a/src/dataplane/proxy_auth.rs
++++ b/src/dataplane/proxy_auth.rs
+@@ -586,14 +586,10 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
+             Some(pos) => pos,
+             None => break,
+         };
++        // Chunk sizes are hexadecimal (RFC 9112 §7.1); base 10 misreads any
++        // chunk of 10+ bytes and silently truncates the body.
+         let size = match std::str::from_utf8(&input[..line_end]) {
+-            Ok(s) => s
+-                .split(';')
+-                .next()
+-                .unwrap_or("")
+-                .trim()
+-                .parse::<usize>()
+-                .unwrap_or(0),
++            Ok(s) => usize::from_str_radix(s.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0),
+             Err(_) => 0,
+         };
+         input = &input[line_end + 2..];
+@@ -708,6 +704,15 @@ mod tests {
+         assert_ne!(spaced, plus, "'a b' and 'a+b' must not normalize to the same body");
+     }
+ 
++    #[test]
++    fn chunk_sizes_are_hex() {
++        // 0x1a = 26 bytes: base 10 would fail the parse and drop the body.
++        let body = decode_chunked(b"1a\r\n01234567890123456789012345\r\n0\r\n\r\n");
++        assert_eq!(body, b"01234567890123456789012345");
++        let body = decode_chunked(b"A;ext=1\r\nabcdefghij\r\n0\r\n\r\n");
++        assert_eq!(body, b"abcdefghij");
++    }
++
+     #[test]
+     fn parse_http1_extracts_status_and_content_type() {
+         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+diff --git a/src/dataplane/proxy_cookies.rs b/src/dataplane/proxy_cookies.rs
+index 77b633d..9889371 100644
+--- a/src/dataplane/proxy_cookies.rs
++++ b/src/dataplane/proxy_cookies.rs
+@@ -78,11 +78,7 @@ pub fn init(base_dir: &Path) {
+ fn persist_locked(map: &Store) {
+     let Some(dir) = BASE_DIR.get() else { return };
+     if let Ok(json) = serde_json::to_string(map) {
+-        let final_path = dir.join(COOKIE_FILE);
+-        let tmp_path = dir.join(format!("{COOKIE_FILE}.tmp"));
+-        if fs::write(&tmp_path, json).is_ok() {
+-            let _ = fs::rename(&tmp_path, &final_path);
+-        }
++        let _ = crate::config::write_private(&dir.join(COOKIE_FILE), json.as_bytes());
+     }
+ }
+ 
+diff --git a/src/dataplane/relay.rs b/src/dataplane/relay.rs
+index 2e74fee..f568f5a 100644
+--- a/src/dataplane/relay.rs
++++ b/src/dataplane/relay.rs
+@@ -152,6 +152,12 @@ where
+                         Poll::Ready(Ok(n)) => {
+                             pos_ab += n;
+                             total_ab += n as u64;
++                            // The half-close bound is for an *idle* peer: a
++                            // download that is still moving must not be cut.
++                            if half_close_sleep.is_some() {
++                                half_close_sleep =
++                                    Some(Box::pin(tokio::time::sleep(half_close_timeout)));
++                            }
+                             continue;
+                         }
+                         Poll::Ready(Err(e)) => {
+@@ -206,6 +212,10 @@ where
+                                 }
+                             }
+                             cap_ab = n;
++                            if half_close_sleep.is_some() {
++                                half_close_sleep =
++                                    Some(Box::pin(tokio::time::sleep(half_close_timeout)));
++                            }
+                         }
+                     }
+                     Poll::Ready(Err(e)) => return Poll::Ready(RelayStep::Done(Err(e))),
+@@ -229,6 +239,10 @@ where
+                         Poll::Ready(Ok(n)) => {
+                             pos_ba += n;
+                             total_ba += n as u64;
++                            if half_close_sleep.is_some() {
++                                half_close_sleep =
++                                    Some(Box::pin(tokio::time::sleep(half_close_timeout)));
++                            }
+                             continue;
+                         }
+                         Poll::Ready(Err(e)) => return Poll::Ready(RelayStep::Done(Err(e))),
+@@ -267,6 +281,10 @@ where
+                             initial_client_buf.clear();
+                             first_byte_sleep = None;
+                             cap_ba = n;
++                            if half_close_sleep.is_some() {
++                                half_close_sleep =
++                                    Some(Box::pin(tokio::time::sleep(half_close_timeout)));
++                            }
+                         }
+                     }
+                     Poll::Ready(Err(e)) => {
+@@ -479,4 +497,49 @@ mod tests {
+         assert_eq!(ab, b"CLIENT_HANDSHAKE_REQ".len() as u64);
+         assert_eq!(ba, b"SERVER_HANDSHAKE_ACK".len() as u64);
+     }
++
++    #[tokio::test]
++    async fn half_close_timer_resets_while_the_download_moves() {
++        // The client half-closes after its request, but the download continues
++        // for much longer than the half-close timeout. Each byte must extend
++        // the bound; a fixed timer would cut the response short.
++        let (mut local_client, mut app) = tokio::io::duplex(4096);
++        let (mut tunnel_client, mut tunnel_server) = tokio::io::duplex(4096);
++
++        let app_task = tokio::spawn(async move {
++            app.shutdown().await.unwrap();
++            let mut got = Vec::new();
++            let mut buf = [0u8; 256];
++            while let Ok(n) = app.read(&mut buf).await {
++                if n == 0 {
++                    break;
++                }
++                got.extend_from_slice(&buf[..n]);
++            }
++            got
++        });
++
++        let tunnel_task = tokio::spawn(async move {
++            for i in 0..10u8 {
++                tokio::time::sleep(Duration::from_millis(15)).await;
++                if tunnel_server.write_all(&[i]).await.is_err() {
++                    break;
++                }
++            }
++            drop(tunnel_server);
++        });
++
++        let (ab, ba) = relay_bidirectional_with_timeout(
++            &mut local_client,
++            &mut tunnel_client,
++            Duration::from_millis(100),
++        )
++        .await
++        .unwrap();
++
++        assert_eq!(ab, 0);
++        assert_eq!(ba, 10);
++        assert_eq!(app_task.await.unwrap().len(), 10);
++        tunnel_task.await.unwrap();
++    }
+ }
+diff --git a/src/dataplane/socks5.rs b/src/dataplane/socks5.rs
+index 676de32..c09cac0 100644
+--- a/src/dataplane/socks5.rs
++++ b/src/dataplane/socks5.rs
+@@ -136,7 +136,12 @@ impl Socks5Server {
+                 }
+             };
+ 
+-            let authority = format!("{}:{}", target_host, target_port);
++            // A bare IPv6 literal (`fd00::1:443`) is not a valid HTTP
++            // authority; `Request::uri` rejects it, so bracket it.
++            let authority = match target_ip {
++                Some(std::net::IpAddr::V6(v6)) => format!("[{}]:{}", v6, target_port),
++                _ => format!("{}:{}", target_host, target_port),
++            };
+             let is_corporate = router.should_route(&target_host, target_ip);
+ 
+             tracing::info!(
+diff --git a/src/dataplane/steering.rs b/src/dataplane/steering.rs
+index 8cca317..0789ed8 100644
+--- a/src/dataplane/steering.rs
++++ b/src/dataplane/steering.rs
+@@ -170,17 +170,18 @@ impl HeadendSelector {
+         let mut config_meta = HashMap::new();
+         let mut rules = Vec::new();
+ 
++        // A tenant-wide cap bounds every per-config cap; zero is not a cap.
++        let global_max = cfg
++            .global_settings
++            .as_ref()
++            .and_then(|g| g.max_pause_duration_s)
++            .filter(|v| *v > 0);
++
+         let proxy_configs: &[ProxyConfig] = cfg.proxy_configs.as_deref().unwrap_or(&[]);
+         for pc in proxy_configs {
+-            config_meta.insert(
+-                pc.id.clone(),
+-                (
+-                    pc.pausable.unwrap_or(true),
+-                    pc.max_pause_duration_s
+-                        .unwrap_or(DEFAULT_MAX_PAUSE_SECS)
+-                        .max(1),
+-                ),
+-            );
++            let config_max = pc.max_pause_duration_s.unwrap_or(DEFAULT_MAX_PAUSE_SECS).max(1);
++            let effective_max = global_max.map_or(config_max, |g| config_max.min(g));
++            config_meta.insert(pc.id.clone(), (pc.pausable.unwrap_or(true), effective_max));
+ 
+             let server_id = pc.proxy_server.as_deref().unwrap_or("");
+             let Some(server) = servers.get(server_id) else {
+@@ -457,6 +458,28 @@ impl PauseBook {
+         Ok(removed)
+     }
+ 
++    /// Lift a pause only when `source` owns it. A user unpause must not clear a
++    /// pause set by the captive portal, MDM or policy — those lift it
++    /// themselves when the condition goes away.
++    pub async fn unpause_as(&self, config_id: &str, source: &str) -> Result<bool> {
++        let mut state = self.state.write().await;
++        if let Some(existing) = state.entries.get(config_id) {
++            if existing.source != source {
++                bail!(
++                    "proxy config '{}' is paused by {} ('{}'); only that source can resume it",
++                    config_id,
++                    existing.source,
++                    existing.reason
++                );
++            }
++        }
++        let removed = state.entries.remove(config_id).is_some();
++        if removed {
++            self.persist(&state).await?;
++        }
++        Ok(removed)
++    }
++
+     pub async fn list(&self) -> Vec<PauseEntry> {
+         let state = self.state.read().await;
+         let mut v: Vec<_> = state.entries.values().cloned().collect();
+@@ -934,14 +957,29 @@ mod tests {
+         assert!(book.pause("pc-a", "higher", "mdm", 60).await.is_ok());
+         assert!(book.pause("pc-a", "user retry", "user", 60).await.is_err());
+ 
++        // A user unpause cannot clear the MDM pause; the MDM source can.
++        assert!(book.unpause_as("pc-a", "user").await.is_err());
++        assert!(book.unpause_as("pc-a", "mdm").await.unwrap());
++        assert!(book.paused_reason("pc-a").await.is_none());
++
+         // Simulate expiry by rewriting the persisted file.
++        book.pause("pc-a", "portal", "captive-portal", 60).await.unwrap();
+         let mut raw: serde_json::Value =
+             serde_json::from_slice(&std::fs::read(dir.join(PAUSE_STATE_FILE)).unwrap()).unwrap();
+         raw["entries"]["pc-a"]["expires_at_unix"] = serde_json::json!(1);
+         std::fs::write(dir.join(PAUSE_STATE_FILE), serde_json::to_vec(&raw).unwrap()).unwrap();
+-        let reloaded = PauseBook::load(&dir);
+-        assert!(reloaded.paused_reason("pc-a").await.is_none());
++        assert!(PauseBook::load(&dir).paused_reason("pc-a").await.is_none());
+ 
+         let _ = std::fs::remove_dir_all(&dir);
+     }
++
++    #[test]
++    fn global_pause_cap_bounds_every_config() {
++        let mut c = cfg();
++        c.global_settings.as_mut().unwrap().max_pause_duration_s = Some(600);
++        let s = HeadendSelector::from_config(&c, "fallback.sse.cisco.com".into(), 443);
++        // pc-a asks for 3600s, pc-b leaves the 8h default; the tenant cap wins.
++        assert_eq!(s.config_meta("pc-a"), (true, 600));
++        assert_eq!(s.config_meta("pc-b"), (false, 600));
++    }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index 5eeaca7..c15737e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -165,8 +165,7 @@ async fn main() -> Result<()> {
+             config,
+             duration,
+             reason,
+-            source,
+-        } => commands::policy::cmd_pause(&config_mgr, config, duration, reason, source).await,
++        } => commands::policy::cmd_pause(&config_mgr, config, duration, reason).await,
+         Commands::Unpause { config } => commands::policy::cmd_unpause(&config_mgr, config).await,
+         Commands::PauseStatus => commands::policy::cmd_pause_list(&config_mgr).await,
+         Commands::Reenroll {
+diff --git a/src/net/doh.rs b/src/net/doh.rs
+index 2b85cb2..99dc264 100644
+--- a/src/net/doh.rs
++++ b/src/net/doh.rs
+@@ -18,7 +18,7 @@
+ 
+ use std::collections::HashMap;
+ use std::net::{IpAddr, SocketAddr};
+-use std::sync::Mutex;
++use std::sync::{Mutex, OnceLock};
+ use std::time::{Duration, Instant};
+ 
+ /// Official DoH media type.
+@@ -69,9 +69,16 @@ impl DnsCache {
+ 
+     fn get(&self, name: &str, qtype: u16) -> Option<Answer> {
+         let key = (name.to_ascii_lowercase(), qtype);
++        let now = Instant::now();
+         let mut map = self.entries.lock().ok()?;
+         match map.get(&key) {
+-            Some(e) if e.expires > Instant::now() => Some(e.answer.clone()),
++            Some(e) if e.expires > now => {
++                // Hand back the time left, not the TTL stored at insert time,
++                // or a cached hit would extend the record's life on every use.
++                let mut answer = e.answer.clone();
++                answer.ttl = e.expires.duration_since(now).as_secs().max(1) as u32;
++                Some(answer)
++            }
+             Some(_) => {
+                 map.remove(&key);
+                 None
+@@ -183,16 +190,28 @@ pub fn parse_response(bytes: &[u8], qtype: u16) -> Option<Answer> {
+     })
+ }
+ 
++/// One pooled client for every lookup: building a `reqwest::Client` per
++/// query throws away connection reuse and re-initialises TLS each time.
++fn client() -> Option<&'static reqwest::Client> {
++    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
++    if let Some(c) = CLIENT.get() {
++        return Some(c);
++    }
++    let built = reqwest::Client::builder()
++        .timeout(Duration::from_secs(5))
++        .build()
++        .ok()?;
++    let _ = CLIENT.set(built);
++    CLIENT.get()
++}
++
+ /// Resolves `name`/`qtype` over DoH, consulting the cache first.
+ pub async fn resolve(url: &str, name: &str, qtype: u16) -> Option<Answer> {
+     if let Some(hit) = cache().get(name, qtype) {
+         return Some(hit);
+     }
+     let body = build_query(name, qtype)?;
+-    let client = reqwest::Client::builder()
+-        .timeout(Duration::from_secs(5))
+-        .build()
+-        .ok()?;
++    let client = client()?;
+     let resp = client
+         .post(url)
+         .header(reqwest::header::CONTENT_TYPE, DOH_CONTENT_TYPE)
+@@ -256,6 +275,14 @@ mod tests {
+         assert!(ans.addrs.is_empty());
+     }
+ 
++    #[test]
++    fn cache_hit_reports_remaining_ttl() {
++        let c = DnsCache::new();
++        c.put("a.example", 1, Answer { addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], ttl: 60, nxdomain: false });
++        let hit = c.get("a.example", 1).expect("hit");
++        assert!(hit.ttl <= 60 && hit.ttl >= 59, "ttl was {}", hit.ttl);
++    }
++
+     #[test]
+     fn cache_expires_and_bounds() {
+         let c = DnsCache::new();
+diff --git a/src/net/fakeip.rs b/src/net/fakeip.rs
+index 6ccc70a..15ffbb9 100644
+--- a/src/net/fakeip.rs
++++ b/src/net/fakeip.rs
+@@ -381,6 +381,16 @@ impl DnsServer {
+             response.set_edns(resp_edns);
+         }
+ 
++        // A request must carry exactly one question; multiple questions make
++        // the answer ambiguous, and zero leaves nothing to resolve.
++        if request.queries().len() != 1 {
++            response.set_response_code(ResponseCode::FormErr);
++            let mut out_bytes = Vec::with_capacity(512);
++            let mut encoder = BinEncoder::new(&mut out_bytes);
++            response.emit(&mut encoder)?;
++            return Ok(out_bytes);
++        }
++
+         if let Some(query) = request.queries().first() {
+             let name_str = query.name().to_utf8();
+             let clean_domain = name_str.trim_end_matches('.');
+@@ -451,14 +461,11 @@ impl DnsServer {
+                 let name = query.name().to_utf8();
+                 let clean = name.trim_end_matches('.');
+                 let qtype = query.query_type();
++                // `doh::resolve` returns addresses, so only address questions
++                // can be answered from it; other types go to the UDP resolver.
+                 let code: u16 = match qtype {
+                     RecordType::A => 1,
+                     RecordType::AAAA => 28,
+-                    RecordType::ANAME => 39,
+-                    RecordType::CNAME => 5,
+-                    RecordType::MX => 15,
+-                    RecordType::TXT => 16,
+-                    RecordType::HTTPS => 65,
+                     _ => 0,
+                 };
+                 if code != 0 {
+@@ -509,8 +516,12 @@ impl DnsServer {
+             }
+         }
+ 
+-        // Forward non-corporate query to upstream resolver
+-        let up_sock = match UdpSocket::bind("0.0.0.0:0").await {
++        // Forward non-corporate query to upstream resolver. Connect the
++        // socket so the kernel only delivers datagrams from the upstream
++        // address, and match the DNS ID so a late reply to another query is
++        // never handed to this client.
++        let bind_addr = if upstream.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
++        let up_sock = match UdpSocket::bind(bind_addr).await {
+             Ok(s) => s,
+             Err(e) => {
+                 tracing::warn!("Failed to bind UDP socket for upstream DNS: {:?}", e);
+@@ -522,7 +533,16 @@ impl DnsServer {
+             }
+         };
+ 
+-        if let Err(e) = up_sock.send_to(req_bytes, upstream).await {
++        if let Err(e) = up_sock.connect(upstream).await {
++            tracing::warn!("Failed to connect UDP socket to upstream DNS {}: {:?}", upstream, e);
++            response.set_response_code(ResponseCode::ServFail);
++            let mut out_bytes = Vec::with_capacity(512);
++            let mut encoder = BinEncoder::new(&mut out_bytes);
++            response.emit(&mut encoder)?;
++            return Ok(out_bytes);
++        }
++
++        if let Err(e) = up_sock.send(req_bytes).await {
+             tracing::warn!("Failed to send to upstream DNS {}: {:?}", upstream, e);
+             response.set_response_code(ResponseCode::ServFail);
+             let mut out_bytes = Vec::with_capacity(512);
+@@ -538,7 +558,9 @@ impl DnsServer {
+         )
+         .await
+         {
+-            Ok(Ok(n)) => Ok(up_buf[..n].to_vec()),
++            Ok(Ok(n)) if n >= 2 && u16::from_be_bytes([up_buf[0], up_buf[1]]) == request.id() => {
++                Ok(up_buf[..n].to_vec())
++            }
+             _ => {
+                 response.set_response_code(ResponseCode::ServFail);
+                 let mut out_bytes = Vec::with_capacity(512);
+diff --git a/src/net/sys_route.rs b/src/net/sys_route.rs
+index 51c08d7..d7f94ad 100644
+--- a/src/net/sys_route.rs
++++ b/src/net/sys_route.rs
+@@ -358,6 +358,8 @@ impl SystemRouteManager {
+ 
+         if !output.status.success() {
+             let stderr = String::from_utf8_lossy(&output.stderr);
++            // Best-effort callers discard the error with `let _ =`, so keep a
++            // warning here; critical `?` callers also get the context.
+             tracing::warn!(
+                 "Command {} {:?} returned exit code {:?}: {}",
+                 program,
+@@ -365,6 +367,13 @@ impl SystemRouteManager {
+                 output.status.code(),
+                 stderr.trim()
+             );
++            anyhow::bail!(
++                "Command {} {:?} failed with exit code {:?}: {}",
++                program,
++                args,
++                output.status.code(),
++                stderr.trim()
++            );
+         }
+         Ok(())
+     }
+diff --git a/src/net/tun_device.rs b/src/net/tun_device.rs
+index 8302d0f..748df82 100644
+--- a/src/net/tun_device.rs
++++ b/src/net/tun_device.rs
+@@ -34,6 +34,19 @@ const MAX_UDP_WIRE_LEN: usize = u16::MAX as usize;
+ #[cfg(any(target_os = "linux", target_os = "windows"))]
+ static EGRESS_IPV4_IDENT: AtomicU16 = AtomicU16::new(1);
+ 
++/// A TUN write failure is per-packet unless the device itself is gone.
++#[cfg(any(target_os = "linux", target_os = "windows"))]
++fn tun_write_is_fatal(e: &std::io::Error) -> bool {
++    use std::io::ErrorKind;
++    matches!(
++        e.kind(),
++        ErrorKind::BrokenPipe
++            | ErrorKind::NotFound
++            | ErrorKind::NotConnected
++            | ErrorKind::UnexpectedEof
++    )
++}
++
+ #[cfg(any(target_os = "linux", target_os = "windows"))]
+ type ReassemblyKey = (Ipv4Addr, Ipv4Addr, u16);
+ 
+@@ -338,27 +351,78 @@ pub(crate) fn build_udp_ip_packets(
+         (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
+             let smol_src = src_v6;
+             let smol_dst = dst_v6;
+-            let total_len = 40 + udp_len;
+-            let mut ip_buf = vec![0u8; total_len];
++
++            let mut udp_buf = vec![0u8; udp_len];
+             {
+-                let mut ip = Ipv6Packet::new_unchecked(&mut ip_buf);
+-                ip.set_version(6);
+-                ip.set_traffic_class(0);
+-                ip.set_flow_label(0);
+-                ip.set_payload_len(udp_len as u16);
+-                ip.set_next_header(IpProtocol::Udp);
+-                ip.set_hop_limit(64);
+-                ip.set_src_addr(smol_src);
+-                ip.set_dst_addr(smol_dst);
+-
+-                let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
++                let mut udp = UdpPacket::new_unchecked(&mut udp_buf);
+                 udp.set_src_port(src.port());
+                 udp.set_dst_port(dst.port());
+                 udp.set_len(udp_len as u16);
+                 udp.payload_mut()[..payload.len()].copy_from_slice(payload);
+                 udp.fill_checksum(&IpAddress::Ipv6(smol_src), &IpAddress::Ipv6(smol_dst));
+             }
+-            vec![ip_buf]
++
++            const IPV6_HDR: usize = 40;
++            const FRAG_HDR: usize = 8;
++            let max_ip_payload = mtu.saturating_sub(IPV6_HDR);
++            if udp_len <= max_ip_payload || mtu.saturating_sub(IPV6_HDR + FRAG_HDR) < 8 {
++                let total_len = IPV6_HDR + udp_len;
++                let mut ip_buf = vec![0u8; total_len];
++                {
++                    let mut ip = Ipv6Packet::new_unchecked(&mut ip_buf[..IPV6_HDR]);
++                    ip.set_version(6);
++                    ip.set_traffic_class(0);
++                    ip.set_flow_label(0);
++                    ip.set_payload_len(udp_len as u16);
++                    ip.set_next_header(IpProtocol::Udp);
++                    ip.set_hop_limit(64);
++                    ip.set_src_addr(smol_src);
++                    ip.set_dst_addr(smol_dst);
++                }
++                ip_buf[IPV6_HDR..].copy_from_slice(&udp_buf);
++                vec![ip_buf]
++            } else {
++                // IPv6 has no in-header fragmentation, so a datagram bigger
++                // than the MTU needs a fragment header (RFC 8200 §4.5) or the
++                // write fails with EMSGSIZE. The UDP checksum above already
++                // covers the whole datagram, as the receiver requires.
++                let frag_chunk_len = (mtu - IPV6_HDR - FRAG_HDR) & !7;
++                let ident = EGRESS_IPV4_IDENT.fetch_add(1, Ordering::Relaxed) as u32;
++                let mut packets = Vec::new();
++                let mut offset = 0usize;
++                while offset < udp_len {
++                    let remaining = udp_len - offset;
++                    let is_last = remaining <= mtu - IPV6_HDR - FRAG_HDR;
++                    let chunk_len = if is_last {
++                        remaining
++                    } else {
++                        frag_chunk_len
++                    };
++                    let mut ip_buf = vec![0u8; IPV6_HDR + FRAG_HDR + chunk_len];
++                    {
++                        let mut ip = Ipv6Packet::new_unchecked(&mut ip_buf[..IPV6_HDR]);
++                        ip.set_version(6);
++                        ip.set_traffic_class(0);
++                        ip.set_flow_label(0);
++                        ip.set_payload_len((FRAG_HDR + chunk_len) as u16);
++                        ip.set_next_header(IpProtocol::Ipv6Frag);
++                        ip.set_hop_limit(64);
++                        ip.set_src_addr(smol_src);
++                        ip.set_dst_addr(smol_dst);
++                    }
++                    let frag = &mut ip_buf[IPV6_HDR..IPV6_HDR + FRAG_HDR];
++                    frag[0] = u8::from(IpProtocol::Udp); // next header after fragments
++                    frag[1] = 0;
++                    let offset_and_more = ((offset / 8) as u16) << 3 | u16::from(!is_last);
++                    frag[2..4].copy_from_slice(&offset_and_more.to_be_bytes());
++                    frag[4..8].copy_from_slice(&ident.to_be_bytes());
++                    ip_buf[IPV6_HDR + FRAG_HDR..]
++                        .copy_from_slice(&udp_buf[offset..offset + chunk_len]);
++                    packets.push(ip_buf);
++                    offset += chunk_len;
++                }
++                packets
++            }
+         }
+         _ => Vec::new(),
+     }
+@@ -415,7 +479,10 @@ async fn resolve_tun_authority(
+                 );
+                 return None;
+             }
+-            Some(format!("{}:{}", dst_ip, dst_port))
++            Some(match dst_ip {
++                IpAddr::V6(v6) => format!("[{}]:{}", v6, dst_port),
++                IpAddr::V4(v4) => format!("{}:{}", v4, dst_port),
++            })
+         }
+     }
+ }
+@@ -547,22 +614,21 @@ impl TunDevice {
+         tokio::spawn(async move {
+             let mut stack_open = true;
+             let mut udp_open = true;
+-            while stack_open || udp_open {
++            'egress: while stack_open || udp_open {
+                 tokio::select! {
+                     packet_opt = stack_stream.next(), if stack_open => {
+                         match packet_opt {
+                             Some(Ok(packet)) => {
+                                 if let Err(e) = tun_writer.write_all(&packet).await {
+-                                    if e.kind() == std::io::ErrorKind::InvalidInput {
+-                                        tracing::warn!(
+-                                            "Dropping egress TCP/ICMP packet rejected by TUN ({} bytes): {:?}",
+-                                            packet.len(),
+-                                            e
+-                                        );
+-                                        continue;
++                                    if tun_write_is_fatal(&e) {
++                                        tracing::error!("TUN write error: {:?}", e);
++                                        break 'egress;
+                                     }
+-                                    tracing::error!("TUN write error: {:?}", e);
+-                                    break;
++                                    tracing::warn!(
++                                        "Dropping egress TCP/ICMP packet rejected by TUN ({} bytes): {:?}",
++                                        packet.len(),
++                                        e
++                                    );
+                                 }
+                             }
+                             Some(Err(e)) => {
+@@ -579,16 +645,15 @@ impl TunDevice {
+                                 // Send response back: remote becomes src, local becomes dst
+                                 for packet in build_udp_ip_packets(&data, remote, local, egress_mtu) {
+                                     if let Err(e) = tun_writer.write_all(&packet).await {
+-                                        if e.kind() == std::io::ErrorKind::InvalidInput {
+-                                            tracing::warn!(
+-                                                "Dropping egress UDP packet rejected by TUN ({} bytes): {:?}",
+-                                                packet.len(),
+-                                                e
+-                                            );
+-                                            continue;
++                                        if tun_write_is_fatal(&e) {
++                                            tracing::error!("TUN write error on UDP egress: {:?}", e);
++                                            break 'egress;
+                                         }
+-                                        tracing::error!("TUN write error on UDP egress: {:?}", e);
+-                                        return;
++                                        tracing::warn!(
++                                            "Dropping egress UDP packet rejected by TUN ({} bytes): {:?}",
++                                            packet.len(),
++                                            e
++                                        );
+                                     }
+                                 }
+                             }
+@@ -915,4 +980,37 @@ mod tests {
+         assert_eq!(parsed_src, src);
+         assert_eq!(parsed_dst, dst);
+     }
++
++    #[test]
++    fn test_fragmented_ipv6_udp_splits_to_mtu() {
++        let src: SocketAddr = "[fd00:64::1]:50000".parse().unwrap();
++        let dst: SocketAddr = "[fd00:64::2]:9000".parse().unwrap();
++        let payload: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
++
++        let fragments = build_udp_ip_packets(&payload, src, dst, 1400);
++        assert!(fragments.len() > 1, "3000-byte datagram must fragment");
++
++        let mut udp = Vec::new();
++        for (i, frag) in fragments.iter().enumerate() {
++            assert!(frag.len() <= 1400, "fragment exceeds MTU");
++            let ip = Ipv6Packet::new_checked(&frag[..]).expect("valid IPv6 header");
++            assert_eq!(ip.version(), 6);
++            assert_eq!(ip.next_header(), IpProtocol::Ipv6Frag);
++            let frag_hdr = &frag[40..48];
++            assert_eq!(frag_hdr[0], u8::from(IpProtocol::Udp));
++            let offset_and_more = u16::from_be_bytes([frag_hdr[2], frag_hdr[3]]);
++            assert_eq!(offset_and_more >> 3, (udp.len() / 8) as u16);
++            assert_eq!(offset_and_more & 1 == 1, i + 1 != fragments.len());
++            udp.extend_from_slice(&frag[48..]);
++        }
++
++        let udp_pkt = UdpPacket::new_checked(&udp[..]).expect("valid UDP datagram");
++        assert_eq!(udp_pkt.src_port(), src.port());
++        assert_eq!(udp_pkt.dst_port(), dst.port());
++        assert_eq!(udp_pkt.payload(), &payload[..]);
++        let (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) = (src.ip(), dst.ip()) else {
++            unreachable!()
++        };
++        assert!(udp_pkt.verify_checksum(&IpAddress::Ipv6(src_v6), &IpAddress::Ipv6(dst_v6)));
++    }
+ }

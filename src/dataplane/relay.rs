@@ -152,6 +152,12 @@ where
                         Poll::Ready(Ok(n)) => {
                             pos_ab += n;
                             total_ab += n as u64;
+                            // The half-close bound is for an *idle* peer: a
+                            // download that is still moving must not be cut.
+                            if half_close_sleep.is_some() {
+                                half_close_sleep =
+                                    Some(Box::pin(tokio::time::sleep(half_close_timeout)));
+                            }
                             continue;
                         }
                         Poll::Ready(Err(e)) => {
@@ -206,6 +212,10 @@ where
                                 }
                             }
                             cap_ab = n;
+                            if half_close_sleep.is_some() {
+                                half_close_sleep =
+                                    Some(Box::pin(tokio::time::sleep(half_close_timeout)));
+                            }
                         }
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(RelayStep::Done(Err(e))),
@@ -229,6 +239,10 @@ where
                         Poll::Ready(Ok(n)) => {
                             pos_ba += n;
                             total_ba += n as u64;
+                            if half_close_sleep.is_some() {
+                                half_close_sleep =
+                                    Some(Box::pin(tokio::time::sleep(half_close_timeout)));
+                            }
                             continue;
                         }
                         Poll::Ready(Err(e)) => return Poll::Ready(RelayStep::Done(Err(e))),
@@ -267,6 +281,10 @@ where
                             initial_client_buf.clear();
                             first_byte_sleep = None;
                             cap_ba = n;
+                            if half_close_sleep.is_some() {
+                                half_close_sleep =
+                                    Some(Box::pin(tokio::time::sleep(half_close_timeout)));
+                            }
                         }
                     }
                     Poll::Ready(Err(e)) => {
@@ -478,5 +496,50 @@ mod tests {
         assert_eq!(&received[..], b"SERVER_HANDSHAKE_ACK");
         assert_eq!(ab, b"CLIENT_HANDSHAKE_REQ".len() as u64);
         assert_eq!(ba, b"SERVER_HANDSHAKE_ACK".len() as u64);
+    }
+
+    #[tokio::test]
+    async fn half_close_timer_resets_while_the_download_moves() {
+        // The client half-closes after its request, but the download continues
+        // for much longer than the half-close timeout. Each byte must extend
+        // the bound; a fixed timer would cut the response short.
+        let (mut local_client, mut app) = tokio::io::duplex(4096);
+        let (mut tunnel_client, mut tunnel_server) = tokio::io::duplex(4096);
+
+        let app_task = tokio::spawn(async move {
+            app.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = app.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            got
+        });
+
+        let tunnel_task = tokio::spawn(async move {
+            for i in 0..10u8 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                if tunnel_server.write_all(&[i]).await.is_err() {
+                    break;
+                }
+            }
+            drop(tunnel_server);
+        });
+
+        let (ab, ba) = relay_bidirectional_with_timeout(
+            &mut local_client,
+            &mut tunnel_client,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ab, 0);
+        assert_eq!(ba, 10);
+        assert_eq!(app_task.await.unwrap().len(), 10);
+        tunnel_task.await.unwrap();
     }
 }

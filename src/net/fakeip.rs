@@ -381,6 +381,16 @@ impl DnsServer {
             response.set_edns(resp_edns);
         }
 
+        // A request must carry exactly one question; multiple questions make
+        // the answer ambiguous, and zero leaves nothing to resolve.
+        if request.queries().len() != 1 {
+            response.set_response_code(ResponseCode::FormErr);
+            let mut out_bytes = Vec::with_capacity(512);
+            let mut encoder = BinEncoder::new(&mut out_bytes);
+            response.emit(&mut encoder)?;
+            return Ok(out_bytes);
+        }
+
         if let Some(query) = request.queries().first() {
             let name_str = query.name().to_utf8();
             let clean_domain = name_str.trim_end_matches('.');
@@ -451,14 +461,11 @@ impl DnsServer {
                 let name = query.name().to_utf8();
                 let clean = name.trim_end_matches('.');
                 let qtype = query.query_type();
+                // `doh::resolve` returns addresses, so only address questions
+                // can be answered from it; other types go to the UDP resolver.
                 let code: u16 = match qtype {
                     RecordType::A => 1,
                     RecordType::AAAA => 28,
-                    RecordType::ANAME => 39,
-                    RecordType::CNAME => 5,
-                    RecordType::MX => 15,
-                    RecordType::TXT => 16,
-                    RecordType::HTTPS => 65,
                     _ => 0,
                 };
                 if code != 0 {
@@ -509,8 +516,12 @@ impl DnsServer {
             }
         }
 
-        // Forward non-corporate query to upstream resolver
-        let up_sock = match UdpSocket::bind("0.0.0.0:0").await {
+        // Forward non-corporate query to upstream resolver. Connect the
+        // socket so the kernel only delivers datagrams from the upstream
+        // address, and match the DNS ID so a late reply to another query is
+        // never handed to this client.
+        let bind_addr = if upstream.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let up_sock = match UdpSocket::bind(bind_addr).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("Failed to bind UDP socket for upstream DNS: {:?}", e);
@@ -522,7 +533,16 @@ impl DnsServer {
             }
         };
 
-        if let Err(e) = up_sock.send_to(req_bytes, upstream).await {
+        if let Err(e) = up_sock.connect(upstream).await {
+            tracing::warn!("Failed to connect UDP socket to upstream DNS {}: {:?}", upstream, e);
+            response.set_response_code(ResponseCode::ServFail);
+            let mut out_bytes = Vec::with_capacity(512);
+            let mut encoder = BinEncoder::new(&mut out_bytes);
+            response.emit(&mut encoder)?;
+            return Ok(out_bytes);
+        }
+
+        if let Err(e) = up_sock.send(req_bytes).await {
             tracing::warn!("Failed to send to upstream DNS {}: {:?}", upstream, e);
             response.set_response_code(ResponseCode::ServFail);
             let mut out_bytes = Vec::with_capacity(512);
@@ -538,7 +558,9 @@ impl DnsServer {
         )
         .await
         {
-            Ok(Ok(n)) => Ok(up_buf[..n].to_vec()),
+            Ok(Ok(n)) if n >= 2 && u16::from_be_bytes([up_buf[0], up_buf[1]]) == request.id() => {
+                Ok(up_buf[..n].to_vec())
+            }
             _ => {
                 response.set_response_code(ResponseCode::ServFail);
                 let mut out_bytes = Vec::with_capacity(512);

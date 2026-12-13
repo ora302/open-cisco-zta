@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Official DoH media type.
@@ -69,9 +69,16 @@ impl DnsCache {
 
     fn get(&self, name: &str, qtype: u16) -> Option<Answer> {
         let key = (name.to_ascii_lowercase(), qtype);
+        let now = Instant::now();
         let mut map = self.entries.lock().ok()?;
         match map.get(&key) {
-            Some(e) if e.expires > Instant::now() => Some(e.answer.clone()),
+            Some(e) if e.expires > now => {
+                // Hand back the time left, not the TTL stored at insert time,
+                // or a cached hit would extend the record's life on every use.
+                let mut answer = e.answer.clone();
+                answer.ttl = e.expires.duration_since(now).as_secs().max(1) as u32;
+                Some(answer)
+            }
             Some(_) => {
                 map.remove(&key);
                 None
@@ -183,16 +190,28 @@ pub fn parse_response(bytes: &[u8], qtype: u16) -> Option<Answer> {
     })
 }
 
+/// One pooled client for every lookup: building a `reqwest::Client` per
+/// query throws away connection reuse and re-initialises TLS each time.
+fn client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Some(c);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let _ = CLIENT.set(built);
+    CLIENT.get()
+}
+
 /// Resolves `name`/`qtype` over DoH, consulting the cache first.
 pub async fn resolve(url: &str, name: &str, qtype: u16) -> Option<Answer> {
     if let Some(hit) = cache().get(name, qtype) {
         return Some(hit);
     }
     let body = build_query(name, qtype)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .ok()?;
+    let client = client()?;
     let resp = client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, DOH_CONTENT_TYPE)
@@ -254,6 +273,14 @@ mod tests {
         let ans = parse_response(&bytes, 1).expect("answer");
         assert!(ans.nxdomain);
         assert!(ans.addrs.is_empty());
+    }
+
+    #[test]
+    fn cache_hit_reports_remaining_ttl() {
+        let c = DnsCache::new();
+        c.put("a.example", 1, Answer { addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], ttl: 60, nxdomain: false });
+        let hit = c.get("a.example", 1).expect("hit");
+        assert!(hit.ttl <= 60 && hit.ttl >= 59, "ttl was {}", hit.ttl);
     }
 
     #[test]
