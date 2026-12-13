@@ -42,6 +42,13 @@ impl ConfigSync {
         let enrollment = self.config_mgr.load_enrollment()
             .context("Failed to load enrollment state for ConfigSync")?;
 
+        // `cert_source = "remote"`: ConfigSync uses the same delegated
+        // CertificateVerify signature as the data plane. `run` usually
+        // initializes this already; `sync` as a standalone command does not.
+        if let Err(e) = crate::crypto::remote_sign::init(&enrollment, self.config_mgr.base_dir()) {
+            tracing::warn!("Remote signing identity initialization failed: {e:#}");
+        }
+
         let sync_url = Url::parse(&enrollment.config_sync_url)
             .with_context(|| format!("Invalid config_sync_url: {}", enrollment.config_sync_url))?;
 
@@ -70,7 +77,10 @@ impl ConfigSync {
         let use_store_identity = false;
 
         let tls_cfg = TlsConfig::for_http1(cert_opt, key_opt);
-        let connector = if use_store_identity {
+        // `cert_source = "remote"` has no local private key, so skip the
+        // OpenSSL connector and let the rustls remote signer handle TLS.
+        let remote_identity = crate::crypto::remote_sign::get().is_some();
+        let connector = if use_store_identity || remote_identity {
             None
         } else {
             Some(create_ssl_connector(&tls_cfg)?)
@@ -123,7 +133,20 @@ impl ConfigSync {
             let _ = tcp.set_nodelay(true);
             configure_proxy_tcp_socket(&tcp);
 
-            let mut tls_stream: Pin<Box<dyn AsyncIo>> = if let Some(connector) = connector {
+            let mut tls_stream: Pin<Box<dyn AsyncIo>> =
+                if let Some(remote_cfg) = crate::crypto::remote_sign::get() {
+                    tracing::info!(
+                        "Using remote (SSH-delegated) TPM identity for ConfigSync mTLS"
+                    );
+                    let s = crate::crypto::remote_sign::connect(
+                        &sync_host,
+                        tcp,
+                        b"http/1.1",
+                        remote_cfg,
+                    )
+                    .await?;
+                    Box::pin(s)
+                } else if let Some(connector) = connector {
                 let ssl = connector
                     .configure()?
                     .into_ssl(&sync_host)

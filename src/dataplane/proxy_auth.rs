@@ -29,6 +29,21 @@ pub fn init(base_dir: &Path) {
     }
 }
 
+/// Lazily resolve the remote-identity config for the 407 exchange. `run`
+/// initializes it at startup; `auth`/`reauth` may not have run.
+#[cfg(not(target_os = "windows"))]
+fn remote_signer_cfg() -> Option<&'static crate::crypto::remote_sign::RemoteSignerCfg> {
+    if let Some(cfg) = crate::crypto::remote_sign::get() {
+        return Some(cfg);
+    }
+    let dir = BASE_DIR.get()?;
+    let enrollment = crate::config::ConfigManager::with_dir(dir.clone())
+        .load_enrollment()
+        .ok()?;
+    let _ = crate::crypto::remote_sign::init(&enrollment, dir);
+    crate::crypto::remote_sign::get()
+}
+
 pub fn current() -> Option<String> {
     TOKEN.read().ok().and_then(|g| g.clone())
 }
@@ -326,10 +341,40 @@ pub async fn exchange_auth_code(
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (&mode, &ua, &content_type, &body_str, &path, &request_id, &enrollment);
-            Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
-                "SSO token exchange requires the Windows CNG identity path"
-            ))
+            if let Some(cfg) = remote_signer_cfg() {
+                let mut header_block = format!(
+                    "POST {} HTTP/1.1\r\n\
+                     Host: {}\r\n\
+                     Content-Type: {}\r\n\
+                     Content-Length: {}\r\n\
+                     Accept: application/json\r\n\
+                     x-request-id: {}\r\n\
+                     x-zta-enrollment-id: {}\r\n",
+                    path,
+                    host,
+                    content_type,
+                    body_str.len(),
+                    request_id,
+                    enrollment
+                );
+                if let Some(u) = &ua {
+                    header_block.push_str(&format!("User-Agent: {}\r\n", u));
+                }
+                header_block.push_str("Connection: close\r\n\r\n");
+                let mut tls =
+                    crate::crypto::remote_sign::connect(&host, tcp, b"http/1.1", cfg).await?;
+                tls.write_all(header_block.as_bytes()).await?;
+                tls.write_all(body_str.as_bytes()).await?;
+                tls.flush().await?;
+                let mut buf = Vec::new();
+                tls.read_to_end(&mut buf).await?;
+                Ok::<Vec<u8>, anyhow::Error>(buf)
+            } else {
+                let _ = (&mode, &ua, &content_type, &body_str, &path, &request_id, &enrollment);
+                Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
+                    "SSO token exchange requires the Windows CNG identity path or cert_source=remote"
+                ))
+            }
         }
     })
     .await
@@ -444,10 +489,36 @@ pub async fn probe_grant(
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (&path_owned, &host_owned, &body_str, &request_id, &enrollment);
-            Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
-                "token grant probe requires the Windows CNG identity path"
-            ))
+            if let Some(cfg) = remote_signer_cfg() {
+                let header_block = format!(
+                    "POST {} HTTP/1.1\r\n\
+                     Host: {}\r\n\
+                     Content-Type: application/x-www-form-urlencoded\r\n\
+                     Content-Length: {}\r\n\
+                     Accept: application/json\r\n\
+                     x-request-id: {}\r\n\
+                     x-zta-enrollment-id: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    path_owned,
+                    host_owned,
+                    body_str.len(),
+                    request_id,
+                    enrollment
+                );
+                let mut tls =
+                    crate::crypto::remote_sign::connect(&host_owned, tcp, b"http/1.1", cfg).await?;
+                tls.write_all(header_block.as_bytes()).await?;
+                tls.write_all(body_str.as_bytes()).await?;
+                tls.flush().await?;
+                let mut buf = Vec::new();
+                tls.read_to_end(&mut buf).await?;
+                Ok::<Vec<u8>, anyhow::Error>(buf)
+            } else {
+                let _ = (&path_owned, &host_owned, &body_str, &request_id, &enrollment);
+                Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
+                    "token grant probe requires the Windows CNG identity path or cert_source=remote"
+                ))
+            }
         }
     })
     .await

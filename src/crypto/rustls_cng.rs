@@ -387,12 +387,12 @@ pub fn client_config_with_policy(
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("Failed to select rustls protocol versions")?
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_client_cert_resolver(Arc::new(certified));
     if !policy.is_empty() {
         // `WebPkiServerVerifier` keeps hostname verification intact; wrapping it
         // rather than replacing it is the whole point.
-        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store()?))
+        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
             .build()
             .context("build WebPKI server verifier")?;
         cfg.dangerous()

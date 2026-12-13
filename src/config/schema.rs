@@ -52,6 +52,19 @@ pub struct EnrollmentState {
     /// `UpdateEnrollmentAfterCertRenewal`-equivalent bookkeeping.
     #[serde(default)]
     pub cert_thumbprint: Option<String>,
+    /// `cert_source = "remote"`: delegate TLS `CertificateVerify` signatures
+    /// to a helper on another host over SSH, so a TPM-bound key can be reused
+    /// without exporting it. Format: `user@host:port`.
+    #[serde(default)]
+    pub remote_signer: Option<String>,
+    /// Remote signer script path (default
+    /// `C:\ProgramData\open-cisco-zta\signer-serve.ps1`).
+    #[serde(default)]
+    pub remote_signer_script: Option<String>,
+    /// SHA-1 thumbprint the remote helper must select; falls back to
+    /// `cert_thumbprint`.
+    #[serde(default)]
+    pub remote_signer_thumbprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

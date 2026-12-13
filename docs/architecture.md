@@ -188,6 +188,15 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
 - Inspects client certificates to verify expiration dates, issuer CAs, and Subject Alternative Names (`SAN URIs`).
 - **Server-certificate policy (`server_policy.rs`).** `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI) are enforced by wrapping the rustls `WebPkiServerVerifier`, never replacing it: full chain + hostname validation runs first, so a matching DN or a pin can only reject, never admit. On the Windows-store identity path the same policy is applied through `connect_with_policy`, so both TLS backends agree. Subject DNs are parsed with escaping-aware helpers — `O=Cisco Systems, Inc.` contains a comma and must not be split on it.
 
+### 2.4 Remote mTLS Identity (`remote_sign.rs`)
+
+When the private key cannot leave another host (Windows TPM/CNG, `cert_source = "remote"`), rustls still terminates TLS locally but delegates `CertificateVerify` to that host:
+
+- The client holds only the public chain (`client_cert.pem`); `SigningKey::sign` sends the transcript message over a framed `ssh` child to `signer-serve.ps1`, which returns a 64-byte P1363 P-256 signature.
+- Every returned signature is verified locally against the leaf public key and converted to DER before rustls sees it. A dead pipe or a mismatched key makes the handshake fail instead of producing an invalid proof.
+- The same channel backs the data plane (`h2`), ConfigSync (`http/1.1`) and the 407 token exchange. `run` initializes it once so all three share one ssh child.
+- Posture is *not* reported locally in this mode: the device record belongs to the key's host, which keeps it fresh. See [macos-remote-identity.md](macos-remote-identity.md).
+
 ---
 
 ## 3. Networking Subsystem (`src/net/`)

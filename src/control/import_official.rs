@@ -207,6 +207,9 @@ pub fn import(mgr: &ConfigManager, enrollment: Option<PathBuf>, config: Option<P
         client_cert_alias: flexible_string(&v, "client_cert_alias"),
         os_profile: Some("windows".to_string()),
         cert_source: Some("windows-store".to_string()),
+        remote_signer: None,
+        remote_signer_script: None,
+        remote_signer_thumbprint: None,
     };
 
     // --- 3. Verify the certificate-store identity exists for this device ---

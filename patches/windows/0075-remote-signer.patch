@@ -1,0 +1,1452 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 687e9ca..6b7ae87 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -63,6 +63,13 @@ http = "1.1"
+ http-body-util = "0.1"
+ ipnet = { version = "2.9", features = ["serde"] }
+ 
++# rustls is the TLS stack for identity backends that cannot produce a PEM key:
++# the Windows CNG signer and the macOS remote signer (`cert_source = "remote"`).
++rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
++tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
++rustls-pki-types = "1"
++webpki-roots = "1"
++
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = { version = "1.0", features = ["preserve_order"] }
+ serde_urlencoded = "0.7"
+@@ -78,13 +85,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
+ [target.'cfg(target_os = "windows")'.dependencies]
+ schannel = "0.1"
+ tokio-schannel = "0.2"
+-# rustls + CNG signer: a TLS stack that bypasses the Windows Schannel TLS 1.3
+-# post-handshake failure against the Cisco ZPC proxy, while still using the
+-# official (TPM-protected, non-exportable) client certificate in place.
+-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+-rustls-pki-types = "1"
+-webpki-roots = "1"
+ # RemoteDesktop/Environment/Threading back the zero-touch re-auth hand-off:
+ # the LocalSystem service has no desktop, so `reauth` must be launched into the
+ # logged-on user's session with `WTSQueryUserToken` + `CreateProcessAsUserW`.
+diff --git a/docs/README.md b/docs/README.md
+index ef09387..0a7868c 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -21,6 +21,7 @@ This documentation provides an in-depth reference for architects, developers, se
+ | **[Packaging: PowerShell Traps](packaging-powershell-traps.md)** | Why `$ErrorActionPreference = 'Stop'` plus `2>&1` made the installer abort at `nssm stop` with an error that blamed nssm, and the three rules that fix it (relax per call, judge by exit code, keep the output for diagnostics). Also records the `sc.exe` blacklist workaround used to finish the service registration on this host. |
+ | **[Posture 400: identity generation, not signatures](posture-400-identity-generation.md)** | A measured trace of `400 INVALID_BASE64_PAYLOAD` after a service-form install: what was ruled out (clock, replay window, self-test key, device id), and what remains — `done_jwt.txt` belongs to an earlier enrollment generation while the cert, key pair and payload all belong to the current one. Includes the observable consequence: `compliance_issue` on the gated resource while everything else returns 200. |
+ | **[macOS: how the client reports its device identity](macos-device-id-report.md)** | Static analysis of the official macOS package (dmg → HFS+ → xar → cpio → Mach-O). The registration id is `AnyConnectDeviceID::GetDeviceUniqueIDHash` — SHA-1 over `IOPlatformUUID` from IOKit — sent as `client_generated_id`, so a new implementation always produces a new device id. The posture body is a separate boost::json document carrying `hardware_serial`, `udid`, `global_udid` and `te_machine_id` in plaintext. Also records why `DHA unsupported OS` cannot be fixed client-side: the macOS agent has no local posture checkers at all. |
++| **[macOS: reusing a TPM identity remotely](macos-remote-identity.md)** | `cert_source = "remote"`: the Mac keeps the certificate chain but delegates TLS `CertificateVerify` signatures to the Windows TPM/CNG key over SSH. Covers the frame protocol, the verified prerequisites (key ACL, thumbprint selection), why posture stays on the key host, and the failure modes. This is the only client-side path when macOS is rejected at DHA/ACME. |
+ | **[Data-Plane Troubleshooting (407 / 403)](proxy-troubleshooting.md)** | Why "site won't open" has to be split into four layers before anyone touches code: reachability, system proxy, control-plane token, and policy. Includes the trap that an expired SSO token surfaces to `curl` as a **timeout** rather than a `407`, why `auto_reauth` reports "no interactive user session" on a host that clearly has one, and the two real defects found along the way. |
+ | **[mTLS: the missing intermediate CA (`UnknownCA`)](tls-intermediate-ca-missing.md)** | Every mTLS connection fails with `received fatal alert: UnknownCA` while the certificate itself is valid and unexpired — `client_cert_chain()` sends the leaf alone because its issuer is gone from `LocalMachine\CA`. Records how the alert direction tells this apart from "we reject their certificate", how the leaf's own AIA extension yields the intermediate (verify AKI == SKI before importing), the `sync` → `reauth` order that proves the fix without a restart, and why `403 compliance_issue` is a separate problem that appears only after the chain is repaired. |
+ 
+diff --git a/docs/architecture.md b/docs/architecture.md
+index e34f264..87fd12b 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -188,6 +188,15 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
+ - Inspects client certificates to verify expiration dates, issuer CAs, and Subject Alternative Names (`SAN URIs`).
+ - **Server-certificate policy (`server_policy.rs`).** `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI) are enforced by wrapping the rustls `WebPkiServerVerifier`, never replacing it: full chain + hostname validation runs first, so a matching DN or a pin can only reject, never admit. On the Windows-store identity path the same policy is applied through `connect_with_policy`, so both TLS backends agree. Subject DNs are parsed with escaping-aware helpers — `O=Cisco Systems, Inc.` contains a comma and must not be split on it.
+ 
++### 2.4 Remote mTLS Identity (`remote_sign.rs`)
++
++When the private key cannot leave another host (Windows TPM/CNG, `cert_source = "remote"`), rustls still terminates TLS locally but delegates `CertificateVerify` to that host:
++
++- The client holds only the public chain (`client_cert.pem`); `SigningKey::sign` sends the transcript message over a framed `ssh` child to `signer-serve.ps1`, which returns a 64-byte P1363 P-256 signature.
++- Every returned signature is verified locally against the leaf public key and converted to DER before rustls sees it. A dead pipe or a mismatched key makes the handshake fail instead of producing an invalid proof.
++- The same channel backs the data plane (`h2`), ConfigSync (`http/1.1`) and the 407 token exchange. `run` initializes it once so all three share one ssh child.
++- Posture is *not* reported locally in this mode: the device record belongs to the key's host, which keeps it fresh. See [macos-remote-identity.md](macos-remote-identity.md).
++
+ ---
+ 
+ ## 3. Networking Subsystem (`src/net/`)
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 5b916be..959221e 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -159,7 +159,12 @@ Stores tenant identifiers, endpoint metadata, URLs, and certificate metadata:
+   "client_key_file": "client_key.pem",
+   "acme_dir_url": "https://prod.acme.sse.cisco.com/directory",
+   "client_cert_alias": "cisco-zta-client-cert",
+-  "os_profile": "linux"
++  "os_profile": "linux",
++  "cert_source": "pem",
++  "cert_thumbprint": null,
++  "remote_signer": null,
++  "remote_signer_script": null,
++  "remote_signer_thumbprint": null
+ }
+ ```
+ 
+@@ -169,6 +174,11 @@ Key fields:
+ - `config_sync_url`: Cloud URL used for dynamic policy sync via HTTP/1.1 mTLS.
+ - `config_etag`: ETag string received during the last successful policy sync.
+ - `os_profile`: OS posture profile selected during enrollment (`auto`, `linux`, `windows`, `macos`).
++- `cert_source`: `pem` (default, `client_cert.pem` + `client_key.pem`), `windows-store` (Windows CNG/TPM key used in place), or `remote` (delegate TLS signatures to another host over SSH; see [macos-remote-identity.md](macos-remote-identity.md)).
++- `cert_thumbprint`: SHA-1 thumbprint of the identity the data plane uses; also the default key selector for `cert_source = "remote"`.
++- `remote_signer`: `user@host:port` running `signer-serve.ps1`; required when `cert_source = "remote"`.
++- `remote_signer_script`: helper path on the remote host (default `C:\ProgramData\open-cisco-zta\signer-serve.ps1`).
++- `remote_signer_thumbprint`: SHA-1 thumbprint the helper must select; falls back to `cert_thumbprint`.
+ 
+ ---
+ 
+diff --git a/docs/features.md b/docs/features.md
+index e8b1391..4cae508 100644
+--- a/docs/features.md
++++ b/docs/features.md
+@@ -147,3 +147,10 @@ Traditional DNS queries for internal enterprise domains often fail or leak when
+ - Inspects GitHub redirect endpoints to bypass API rate limits.
+ - Never blocks or delays execution of CLI commands.
+ - Can be disabled at any time with `ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
++
++### 13. Remote TPM Identity Reuse (`cert_source = "remote"`)
++
++- **What it is:** the client presents a certificate whose private key stays in another host's TPM/CNG store. TLS `CertificateVerify` signatures are delegated over SSH; the local side verifies every signature against the leaf public key before rustls accepts it.
++- **Why:** some tenants issue ZTNA certificates only to Windows devices, and a standalone macOS client is rejected at both `dhaEnrollInit` (`400 unsupported OS`) and ACME (`rejectedIdentifier`). Exporting the key is impossible (`NTE_BAD_KEY_STATE`), so remote signing is the only client-side reuse path.
++- **Scope:** requires explicit administrator approval to use one device identity from a second host. The key never leaves the TPM; nothing is forged. Data plane, ConfigSync and 407 exchange share one signing channel.
++- **Posture:** owned by the key's host; the remote client skips local posture reports to avoid contradicting the device record. Full setup and failure modes: [macos-remote-identity.md](macos-remote-identity.md).
+diff --git a/docs/macos-remote-identity.md b/docs/macos-remote-identity.md
+new file mode 100644
+index 0000000..517429b
+--- /dev/null
++++ b/docs/macos-remote-identity.md
+@@ -0,0 +1,148 @@
++# macOS 远程复用 TPM 身份（`cert_source = "remote"`）
++
++有些租户只给 Windows 设备签发了 ZTNA 证书，而私钥在 TPM/CNG 里不可导出；同时
++macOS 的独立客户端会在 `dhaEnrollInit` 被 `400 unsupported OS` 拒绝，在 ACME 又被
++`rejectedIdentifier` 拒绝。此时客户端侧唯一能闭环的做法不是伪造证书，而是**把 TLS
++签名委托给持有私钥的那台机器**：私钥始终留在 TPM，Mac 只拿到签名结果。
++
++管理员必须明确批准“同一设备身份从第二台主机使用”。该模式不是默认行为，只有
++`cert_source = "remote"` 才启用。
++
++## 1. 结构
++
++```
++macOS open-cisco-zta                          Windows（私钥所在主机）
++  rustls ClientConfig
++   ├─ client chain: CN=urn:cisco:sse:ztna:deviceid:<id>
++   └─ RemoteSigningKey
++        │  frame: u32 LE len | CertificateVerify message
++        └── ssh -p <port> <user>@<host> ──► powershell signer-serve.ps1
++                                              └─ ECDsaCng.SignHash(SHA-256(msg))
++        ◄── frame: u32 LE len | 64-byte P1363 signature
++  验证签名后才能交给 rustls
++```
++
++- 数据面（HTTP/2）和 ConfigSync（HTTP/1.1）走同一条签名通道。
++- 407 换 token 也走同一条：`exchange_auth_code` / `probe_grant` 在
++  `cert_source=remote` 时使用远程身份。
++- Mac 侧对每个签名都用 leaf 公钥 `verify_prehash` 校验；通道损坏或 helper 被替换
++  会让握手失败，而不是产生一个无效的 `CertificateVerify`。
++
++## 2. 前置条件
++
++1. 私钥所在主机（Windows）上的 ZTNA 证书仍在有效期内，且 `enrollment.json` 里的
++   `cert_thumbprint` 指向它。`find_ztna_cert` 会在续期后优先选最新证书，因此
++   helper 必须按 thumbprint 精确选钥。
++2. 运行 `signer-serve.ps1` 的账户能访问该证书的私钥：
++   - `LocalMachine\My` 里的 CNG 私钥通常允许 `SYSTEM` 和 `Administrators`；
++   - 通过 SSH 以管理员身份登录（High integrity）即可，实测
++     `ECDsaCertificateExtensions::GetECDsaPrivateKey` 返回 `ECDsaCng`；
++   - 若私钥 ACL 不允许该账户，改为用 SYSTEM 计划任务运行 helper，并通过
++     `ssh -L` 转发本地端口。
++3. `ssh` 免交互登录（BatchMode）可用。
++
++## 3. 部署 helper
++
++```powershell
++# 在私钥主机上
++scp signer-serve.ps1 <user>@<host>:'C:/ProgramData/open-cisco-zta/signer-serve.ps1'
++```
++
++脚本只接受 `-Thumbprint`，从 `LocalMachine\My` 精确选择证书，读取
++`u32 LE` 长度帧，返回 64 字节 P1363 签名（P-256）。它不导出、不持久化密钥。
++
++## 4. 准备 Mac 的证书链
++
++leaf 必须与 helper 使用的 thumbprint 一致。不要直接使用
++`official_leaf.pem`——它可能是旧证书；从证书库导出当前 thumbprint 对应的那张：
++
++```powershell
++$c = Get-Item Cert:\LocalMachine\My\<THUMBPRINT>
++$b64 = [Convert]::ToBase64String($c.RawData, 'InsertLineBreaks')
++"-----BEGIN CERTIFICATE-----`n$b64`n-----END CERTIFICATE-----" |
++  Set-Content -Encoding ascii C:\ProgramData\open-cisco-zta\remote_leaf.pem
++```
++
++在 Mac 上把 leaf 与同一 Sub CA 拼接（Mac 现有 `client_cert.pem` 的第 2 张证书就是
++`PROD Internal ZTNA Sub CA 1 pca`）：
++
++```bash
++cp ~/.config/open-cisco-zta/client_cert.pem \
++   ~/.config/open-cisco-zta/client_cert.pem.bak-$(date +%s)
++scp -P 8022 <user>@<host>:'C:/ProgramData/open-cisco-zta/remote_leaf.pem' /tmp/remote_leaf.pem
++awk '/BEGIN CERTIFICATE/{n++} n==2' ~/.config/open-cisco-zta/client_cert.pem.bak-* > /tmp/subca.pem
++cat /tmp/remote_leaf.pem /tmp/subca.pem > ~/.config/open-cisco-zta/client_cert.pem
++```
++
++## 5. `enrollment.json`
++
++```json
++{
++  "org_id": "<org_id>",
++  "duo_device_id": "<duo_device_id>",
++  "ztna_device_id": "<device_id>",
++  "user_id": "<user_id>",
++  "config_sync_url": "https://proxy-<org_id>.zpc.sse.cisco.com/.well-known/zta-config/cisco/v2",
++  "cert_source": "remote",
++  "cert_thumbprint": "<sha1_thumbprint>",
++  "os_profile": "windows",
++  "remote_signer": "user@host:8022",
++  "remote_signer_script": "C:\\ProgramData\\open-cisco-zta\\signer-serve.ps1",
++  "remote_signer_thumbprint": "<sha1_thumbprint>"
++}
++```
++
++- `os_profile` 必须与设备记录一致（通常是 `windows`）：ConfigSync 和
++  `x-acidex-*` 头描述的是那台持有身份的机器。
++- `client_cert_file` / `client_key_file` 不需要修改；`client_key.pem` 可以不存在。
++- `remote_signer_thumbprint` 省略时回退到 `cert_thumbprint`。
++
++## 6. 运行
++
++```bash
++open-cisco-zta run --proxy-only --socks-addr 127.0.0.1:1080 --no-ipv6
++```
++
++启动时会在后台预热签名通道（一次 `prewarm`，不阻塞启动）。日志应出现：
++
++```
++Using remote mTLS identity: cert .../client_cert.pem via user@host
++Using remote (SSH-delegated) TPM identity for mTLS
++```
++
++407 的浏览器捕获在 macOS 上不自动打开；用 `auth` 粘贴
++`AUTHCODE_SSO_JWT`，或 `reauth --no-browser` 走手动路径。
++
++## 7. posture 归谁
++
++`cert_source = "remote"` 时客户端**不启动**本地 `posture_report`：设备记录属于私钥
++主机，由那台机器上的官方客户端（或本项目的 Windows 服务）维持 posture。让 Mac
++用本机事实给 Windows 设备 ID 报 posture 会自相矛盾，服务端也会按不同的 OS 判决。
++
++代价：私钥主机的 posture keepalive 必须保持运行。只要设备记录还在有效窗口内，
++Mac 的数据面不依赖 Windows 客户端建立连接，只依赖它在握手时能签名。
++
++## 8. 失败模式与排查
++
++| 现象 | 原因 | 处理 |
++|---|---|---|
++| `remote signer prewarm failed` + `ssh` 错误 | SSH 不可达 / 密钥不可用 | 先跑 `ssh -p <port> <user>@<host> "powershell -File ...signer-serve.ps1 -Thumbprint <hex>"` 手工验证 |
++| `certificate ... has no accessible ECDsa private key` | helper 账户没有私钥 ACL | 用 SYSTEM 计划任务运行，或调整 ACL；不要导出私钥 |
++| `remote signature rejected` | leaf 与 helper 选的 thumbprint 不一致 | 重新导出 leaf；检查 `remote_signer_thumbprint` |
++| 握手 403/401，日志显示身份正确 | 租户按源 IP/会话绑定设备 | 停掉私钥主机的数据面（保留 posture），或回退 SSH 隧道 |
++| 续期后握手失败 | Mac 的 leaf 过期，helper 已选新证书 | 重新导出 leaf，更新 `cert_thumbprint` |
++
++## 9. 验证
++
++```bash
++# 构建与单测
++cargo test --release
++
++# 签名通道（在 Mac 上构造一帧，用 leaf 公钥校验）
++# 参考 packaging/windows/signer-serve.ps1 的帧格式；返回 64 字节 P1363
++
++# 端到端
++curl -s -o /dev/null -w '%{http_code}\n' -x socks5h://127.0.0.1:1080 \
++  http://<portal-host>:443/portal-web/
++open-cisco-zta status   # ConfigSync 200/304、cert source、flow 计数
++```
+diff --git a/packaging/windows/signer-serve.ps1 b/packaging/windows/signer-serve.ps1
+new file mode 100644
+index 0000000..926fe23
+--- /dev/null
++++ b/packaging/windows/signer-serve.ps1
+@@ -0,0 +1,91 @@
++# Remote signing helper for `cert_source = "remote"`.
++#
++# The macOS client keeps the certificate chain locally but the private key
++# stays in this machine's TPM/CNG store. The client sends a framed TLS
++# CertificateVerify message over its `ssh` child; this script signs
++# SHA-256(message) with the certificate key and writes the raw 64-byte P1363
++# signature back. It never exports the key.
++#
++# Frame:   uint32 LE length | message          (request)
++#          uint32 LE length | raw signature    (response, 64 bytes for P-256)
++#
++# Usage:
++#   powershell -NoProfile -ExecutionPolicy Bypass -File signer-serve.ps1 `
++#       -Thumbprint A2491960E93263816259C3C46EADF4EA54ECCE20
++
++param(
++    [Parameter(Mandatory = $true)]
++    [string]$Thumbprint
++)
++
++$ErrorActionPreference = 'Stop'
++
++function Read-Exact {
++    param(
++        [System.IO.Stream]$Stream,
++        [int]$Count
++    )
++    $buffer = New-Object byte[] $Count
++    $offset = 0
++    while ($offset -lt $Count) {
++        $read = $Stream.Read($buffer, $offset, $Count - $offset)
++        if ($read -le 0) {
++            return $null
++        }
++        $offset += $read
++    }
++    return ,$buffer
++}
++
++try {
++    $thumb = ($Thumbprint -replace '[\s:]', '').ToUpperInvariant()
++    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('My', 'LocalMachine')
++    $store.Open('ReadOnly')
++    $cert = $store.Certificates |
++        Where-Object { $_.Thumbprint -eq $thumb } |
++        Select-Object -First 1
++    if (-not $cert) {
++        throw "certificate $thumb not found in LocalMachine\My"
++    }
++    $key = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($cert)
++    if (-not $key) {
++        throw "certificate $thumb has no accessible ECDsa private key (run as an administrator/SYSTEM)"
++    }
++    if ($key.KeySize -ne 256) {
++        throw "certificate $thumb uses a $($key.KeySize)-bit key; only P-256 is supported"
++    }
++
++    $sha = [System.Security.Cryptography.SHA256]::Create()
++    $stdin = [Console]::OpenStandardInput()
++    $stdout = [Console]::OpenStandardOutput()
++
++    while ($true) {
++        $lengthBytes = [byte[]](Read-Exact -Stream $stdin -Count 4)
++        if ($lengthBytes.Length -ne 4) {
++            break
++        }
++        $length = [BitConverter]::ToUInt32($lengthBytes, 0)
++        # TLS 1.2 signs the full handshake transcript, which exceeds 1 KiB.
++        if ($length -lt 1 -or $length -gt 65536) {
++            throw "invalid frame length $length"
++        }
++        $message = [byte[]](Read-Exact -Stream $stdin -Count ([int]$length))
++        if ($message.Length -ne $length) {
++            break
++        }
++
++        $hash = $sha.ComputeHash($message)
++        $signature = $key.SignHash($hash)   # ECDsaCng returns IEEE P1363 r||s
++        if ($signature.Length -ne 64) {
++            throw "unexpected signature length $($signature.Length)"
++        }
++        $outLength = [BitConverter]::GetBytes([uint32]$signature.Length)
++        $stdout.Write($outLength, 0, 4)
++        $stdout.Write($signature, 0, $signature.Length)
++        $stdout.Flush()
++    }
++}
++catch {
++    [Console]::Error.WriteLine("signer-serve: $($_.Exception.Message)")
++    exit 1
++}
+diff --git a/src/commands/auth.rs b/src/commands/auth.rs
+index c205f6f..ae37f20 100644
+--- a/src/commands/auth.rs
++++ b/src/commands/auth.rs
+@@ -20,6 +20,9 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
+             tracing::info!(
+                 "Detected authorization_code cookie; exchanging at https://{host}{path} (mTLS device identity)..."
+             );
++            if let Ok(enrollment) = mgr.load_enrollment() {
++                let _ = open_cisco_zta::crypto::remote_sign::init(&enrollment, mgr.base_dir());
++            }
+             let enrollment_id = mgr
+                 .load_enrollment()
+                 .map(|e| e.ztna_device_id)
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index 0b7de76..f182834 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -498,6 +498,9 @@ pub(crate) async fn cmd_enroll(
+         os_profile: Some(os_profile.to_string()),
+         cert_source: Some("pem".to_string()),
+         cert_thumbprint: None,
++        remote_signer: None,
++        remote_signer_script: None,
++        remote_signer_thumbprint: None,
+     };
+     mgr.save_enrollment(&enrollment)?;
+     println!("  Saved enrollment info to {:?}", mgr.enrollment_path());
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index ad20d67..ed0bdbc 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -62,17 +62,34 @@ pub(crate) async fn cmd_run(
+     let enrollment = mgr.load_enrollment()
+         .context("Could not load enrollment. Please check ~/.config/open-cisco-zta/enrollment.json")?;
+ 
++    // `cert_source = "remote"` delegates TLS CertificateVerify signatures to
++    // the host that owns the TPM-bound key. Initialization is best-effort:
++    // a failure surfaces on the first handshake with a clear error.
++    if let Err(e) = open_cisco_zta::crypto::remote_sign::init(&enrollment, mgr.base_dir()) {
++        tracing::warn!("Remote signing identity initialization failed: {e:#}");
++    }
++    let remote_identity = enrollment.cert_source.as_deref() == Some("remote");
++
+     // When reusing the official client's Windows certificate-store (TPM)
+     // identity, the official Cisco agent must remain running: it owns the
+-    // certificate and the Duo posture that keeps it valid. In that mode we
+-    // relax the concurrent-agent safety check automatically.
+-    let store_identity = enrollment.cert_source.as_deref() == Some("windows-store");
++    // certificate and the Duo posture that keeps it valid. The same applies
++    // when the key is used remotely over SSH (`cert_source = "remote"`).
++    let store_identity = matches!(
++        enrollment.cert_source.as_deref(),
++        Some("windows-store") | Some("remote")
++    );
+     open_cisco_zta::control::check_conflicting_cisco_agents(force || store_identity)?;
+     if store_identity {
+-        tracing::info!(
+-            "Using official client's Windows certificate-store identity; \
+-             official Cisco agent is expected to stay active"
+-        );
++        if remote_identity {
++            tracing::info!(
++                "Using the remote host's TPM identity over SSH; the key owner is expected to stay active"
++            );
++        } else {
++            tracing::info!(
++                "Using official client's Windows certificate-store identity; \
++                 official Cisco agent is expected to stay active"
++            );
++        }
+     }
+ 
+     let profile = os_profile.unwrap_or_else(|| {
+@@ -322,10 +339,20 @@ pub(crate) async fn cmd_run(
+     // replay window), signed by the device key the enrollment registered.
+     // Keeps device posture alive with neither Duo Desktop nor the official
+     // Cisco agent running. See docs/posture-keepalive.md.
+-    open_cisco_zta::dataplane::posture_report::spawn(
+-        mgr.base_dir().to_path_buf(),
+-        posture_attestation(&enrollment),
+-    );
++    //
++    // With `cert_source = "remote"`, the device record belongs to the host
++    // that owns the key; that host keeps posture fresh. Reporting local facts
++    // for its device id would contradict the remote record.
++    if remote_identity {
++        tracing::info!(
++            "Remote signing identity: posture is owned by the key's host; skipping local posture reports"
++        );
++    } else {
++        open_cisco_zta::dataplane::posture_report::spawn(
++            mgr.base_dir().to_path_buf(),
++            posture_attestation(&enrollment),
++        );
++    }
+ 
+     // Captive-portal watchdog. On a hotel/airport network the portal intercepts
+     // everything, so keeping the TUN takeover active makes the login page
+diff --git a/src/config/schema.rs b/src/config/schema.rs
+index 77bf3af..580d7e5 100644
+--- a/src/config/schema.rs
++++ b/src/config/schema.rs
+@@ -52,6 +52,19 @@ pub struct EnrollmentState {
+     /// `UpdateEnrollmentAfterCertRenewal`-equivalent bookkeeping.
+     #[serde(default)]
+     pub cert_thumbprint: Option<String>,
++    /// `cert_source = "remote"`: delegate TLS `CertificateVerify` signatures
++    /// to a helper on another host over SSH, so a TPM-bound key can be reused
++    /// without exporting it. Format: `user@host:port`.
++    #[serde(default)]
++    pub remote_signer: Option<String>,
++    /// Remote signer script path (default
++    /// `C:\ProgramData\open-cisco-zta\signer-serve.ps1`).
++    #[serde(default)]
++    pub remote_signer_script: Option<String>,
++    /// SHA-1 thumbprint the remote helper must select; falls back to
++    /// `cert_thumbprint`.
++    #[serde(default)]
++    pub remote_signer_thumbprint: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/src/control/import_official.rs b/src/control/import_official.rs
+index b5d8630..e80a59f 100644
+--- a/src/control/import_official.rs
++++ b/src/control/import_official.rs
+@@ -207,6 +207,9 @@ pub fn import(mgr: &ConfigManager, enrollment: Option<PathBuf>, config: Option<P
+         client_cert_alias: flexible_string(&v, "client_cert_alias"),
+         os_profile: Some("windows".to_string()),
+         cert_source: Some("windows-store".to_string()),
++        remote_signer: None,
++        remote_signer_script: None,
++        remote_signer_thumbprint: None,
+     };
+ 
+     // --- 3. Verify the certificate-store identity exists for this device ---
+diff --git a/src/control/sync.rs b/src/control/sync.rs
+index a87ccc0..da34959 100644
+--- a/src/control/sync.rs
++++ b/src/control/sync.rs
+@@ -42,6 +42,13 @@ impl ConfigSync {
+         let enrollment = self.config_mgr.load_enrollment()
+             .context("Failed to load enrollment state for ConfigSync")?;
+ 
++        // `cert_source = "remote"`: ConfigSync uses the same delegated
++        // CertificateVerify signature as the data plane. `run` usually
++        // initializes this already; `sync` as a standalone command does not.
++        if let Err(e) = crate::crypto::remote_sign::init(&enrollment, self.config_mgr.base_dir()) {
++            tracing::warn!("Remote signing identity initialization failed: {e:#}");
++        }
++
+         let sync_url = Url::parse(&enrollment.config_sync_url)
+             .with_context(|| format!("Invalid config_sync_url: {}", enrollment.config_sync_url))?;
+ 
+@@ -70,7 +77,10 @@ impl ConfigSync {
+         let use_store_identity = false;
+ 
+         let tls_cfg = TlsConfig::for_http1(cert_opt, key_opt);
+-        let connector = if use_store_identity {
++        // `cert_source = "remote"` has no local private key, so skip the
++        // OpenSSL connector and let the rustls remote signer handle TLS.
++        let remote_identity = crate::crypto::remote_sign::get().is_some();
++        let connector = if use_store_identity || remote_identity {
+             None
+         } else {
+             Some(create_ssl_connector(&tls_cfg)?)
+@@ -123,7 +133,20 @@ impl ConfigSync {
+             let _ = tcp.set_nodelay(true);
+             configure_proxy_tcp_socket(&tcp);
+ 
+-            let mut tls_stream: Pin<Box<dyn AsyncIo>> = if let Some(connector) = connector {
++            let mut tls_stream: Pin<Box<dyn AsyncIo>> =
++                if let Some(remote_cfg) = crate::crypto::remote_sign::get() {
++                    tracing::info!(
++                        "Using remote (SSH-delegated) TPM identity for ConfigSync mTLS"
++                    );
++                    let s = crate::crypto::remote_sign::connect(
++                        &sync_host,
++                        tcp,
++                        b"http/1.1",
++                        remote_cfg,
++                    )
++                    .await?;
++                    Box::pin(s)
++                } else if let Some(connector) = connector {
+                 let ssl = connector
+                     .configure()?
+                     .into_ssl(&sync_host)
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index bcb1fca..c42db39 100644
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -1,5 +1,6 @@
+ pub mod acme;
+ pub mod dpop;
++pub mod remote_sign;
+ #[cfg(target_os = "windows")]
+ pub mod schannel_identity;
+ #[cfg(target_os = "windows")]
+diff --git a/src/crypto/remote_sign.rs b/src/crypto/remote_sign.rs
+new file mode 100644
+index 0000000..e2fc7b9
+--- /dev/null
++++ b/src/crypto/remote_sign.rs
+@@ -0,0 +1,676 @@
++//! Remote mTLS identity: reuse a certificate whose private key lives on
++//! another host (the Windows TPM/CNG identity) without exporting it.
++//!
++//! `cert_source = "remote"` makes the TLS stack sign every
++//! `CertificateVerify` on the remote host: the message is framed over an
++//! `ssh` child process running `signer-serve.ps1`, which calls
++//! `ECDsaCng.SignHash` on the certificate's CNG key and returns the raw P1363
++//! signature. The private key never leaves the TPM.
++//!
++//! The local side verifies every returned signature against the leaf public
++//! key before handing it to rustls, so a broken pipe or a swapped helper makes
++//! the handshake fail instead of producing an invalid certificate proof.
++
++use anyhow::{bail, Context, Result};
++use p256::pkcs8::DecodePublicKey as _;
++use rustls::pki_types::{CertificateDer, ServerName};
++use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
++use rustls::{ClientConfig, RootCertStore, SignatureAlgorithm, SignatureScheme};
++use sha2::{Digest, Sha256};
++use std::io::{BufReader, Read, Write};
++use std::path::{Path, PathBuf};
++use std::process::{Child, Command, Stdio};
++use std::sync::mpsc::{self, Receiver, Sender};
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::Duration;
++use tokio::net::TcpStream;
++use tokio_rustls::client::TlsStream;
++
++use crate::config::schema::EnrollmentState;
++use crate::crypto::server_policy::ServerCertPolicy;
++
++const DEFAULT_SCRIPT: &str = r"C:\ProgramData\open-cisco-zta\signer-serve.ps1";
++const SIGN_TIMEOUT: Duration = Duration::from_secs(5);
++// TLS 1.2 signs the full handshake transcript (chain included), not the
++// ~130-byte TLS 1.3 CertificateVerify input.
++const MAX_MESSAGE: usize = 64 * 1024;
++const MAX_SIGNATURE: usize = 256;
++
++/// Everything needed to spawn the signing channel. Cloning shares the same
++/// `RemoteSigner` (and therefore the same ssh child) through `Arc`.
++#[derive(Clone, Debug)]
++pub struct RemoteSignerCfg {
++    ssh: SshCfg,
++    cert_path: PathBuf,
++    signer: Arc<Mutex<Option<Arc<RemoteSigner>>>>,
++}
++
++#[derive(Clone, Debug)]
++struct SshCfg {
++    target: String,
++    port: u16,
++    script: String,
++    thumbprint: String,
++}
++
++impl RemoteSignerCfg {
++    fn signer(&self) -> Arc<RemoteSigner> {
++        let mut guard = self.signer.lock().unwrap_or_else(|e| e.into_inner());
++        guard
++            .get_or_insert_with(|| Arc::new(RemoteSigner::new(self.ssh.clone())))
++            .clone()
++    }
++}
++
++static CFG: OnceLock<Option<RemoteSignerCfg>> = OnceLock::new();
++
++/// Parse `cert_source = "remote"` from an enrollment record. Returns `None`
++/// for every other identity source, so existing paths are untouched.
++pub fn config_from_enrollment(
++    enrollment: &EnrollmentState,
++    base_dir: &Path,
++) -> Result<Option<RemoteSignerCfg>> {
++    if enrollment.cert_source.as_deref() != Some("remote") {
++        return Ok(None);
++    }
++    let raw = enrollment
++        .remote_signer
++        .as_deref()
++        .context("cert_source=remote requires remote_signer (user@host:port)")?;
++    let (target, port) = parse_target(raw)?;
++    let thumbprint = enrollment
++        .remote_signer_thumbprint
++        .as_deref()
++        .or(enrollment.cert_thumbprint.as_deref())
++        .context("cert_source=remote requires remote_signer_thumbprint or cert_thumbprint")?;
++    let thumbprint = normalized_thumbprint(thumbprint)?;
++    let script = enrollment
++        .remote_signer_script
++        .clone()
++        .unwrap_or_else(|| DEFAULT_SCRIPT.to_string());
++    if script.contains('"') || script.contains('\n') || script.contains('\r') {
++        bail!("remote_signer_script contains an unsupported character");
++    }
++    Ok(Some(RemoteSignerCfg {
++        ssh: SshCfg {
++            target,
++            port,
++            script,
++            thumbprint,
++        },
++        cert_path: base_dir.join("client_cert.pem"),
++        signer: Arc::new(Mutex::new(None)),
++    }))
++}
++
++/// Process-wide initialization, called once `run`/`auth` has loaded the
++/// enrollment. The cache keeps a single ssh child for mux, ConfigSync and the
++/// 407 exchange.
++pub fn init(enrollment: &EnrollmentState, base_dir: &Path) -> Result<()> {
++    // `run` and `ConfigSync` both call this; only the first call may prewarm.
++    if CFG.get().is_some() {
++        return Ok(());
++    }
++    let cfg = config_from_enrollment(enrollment, base_dir)?;
++    if let Some(cfg) = cfg.as_ref() {
++        tracing::info!(
++            "Using remote mTLS identity: cert {} via {}",
++            cfg.cert_path.display(),
++            cfg.ssh.target
++        );
++        // Warm one ssh child without delaying startup; a failed prewarm is
++        // retried by the first handshake.
++        let signer = cfg.signer();
++        if let Err(e) = std::thread::Builder::new()
++            .name("remote-signer-prewarm".into())
++            .spawn(move || {
++                if let Err(e) = signer.prewarm() {
++                    tracing::warn!(
++                        "remote signer prewarm failed (will retry on first handshake): {e:#}"
++                    );
++                }
++            })
++        {
++            tracing::warn!("spawn remote signer prewarm thread: {e:#}");
++        }
++    }
++    let _ = CFG.set(cfg);
++    Ok(())
++}
++
++pub fn get() -> Option<&'static RemoteSignerCfg> {
++    CFG.get().and_then(|cfg| cfg.as_ref())
++}
++
++// ---------------------------------------------------------------------------
++// rustls identity
++// ---------------------------------------------------------------------------
++
++pub fn client_config_with_policy(
++    alpn: &[u8],
++    cfg: &RemoteSignerCfg,
++    policy: &ServerCertPolicy,
++) -> Result<ClientConfig> {
++    let pem = std::fs::read_to_string(&cfg.cert_path)
++        .with_context(|| format!("read remote client chain {}", cfg.cert_path.display()))?;
++    let chain = pem_certificates(&pem)?;
++    let leaf = chain.first().context("client certificate chain is empty")?;
++    let x509 =
++        openssl::x509::X509::from_der(leaf).context("parse the remote client leaf certificate")?;
++    let spki = x509
++        .public_key()
++        .context("read the remote client public key")?
++        .public_key_to_der()
++        .context("encode the remote client public key")?;
++    let verifying_key = p256::ecdsa::VerifyingKey::from_public_key_der(&spki)
++        .context("remote client certificate is not a P-256 key")?;
++
++    let key: Arc<dyn SigningKey> = Arc::new(RemoteSigningKey {
++        signer: cfg.signer(),
++        verifying_key,
++    });
++    let certified = SingleCertAndKey::from(CertifiedKey::new(chain, key));
++
++    let roots = root_store()?;
++    let provider = Arc::new(rustls::crypto::ring::default_provider());
++    let mut client = ClientConfig::builder_with_provider(provider)
++        .with_safe_default_protocol_versions()
++        .context("select rustls protocol versions")?
++        .with_root_certificates(roots.clone())
++        .with_client_cert_resolver(Arc::new(certified));
++
++    if !policy.is_empty() {
++        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
++            .build()
++            .context("build WebPKI server verifier")?;
++        client.dangerous().set_certificate_verifier(Arc::new(
++            crate::crypto::server_policy::PolicyVerifier::new(inner, policy.clone()),
++        ));
++        tracing::info!(
++            "Server certificate policy active: {} DN rule(s), {} pin(s)",
++            policy.dn_rules.len(),
++            policy.spki_pins.len()
++        );
++    }
++    client.alpn_protocols = vec![alpn.to_vec()];
++    Ok(client)
++}
++
++pub async fn connect(
++    host: &str,
++    tcp: TcpStream,
++    alpn: &[u8],
++    cfg: &RemoteSignerCfg,
++) -> Result<TlsStream<TcpStream>> {
++    connect_with_policy(host, tcp, alpn, cfg, &ServerCertPolicy::none()).await
++}
++
++pub async fn connect_with_policy(
++    host: &str,
++    tcp: TcpStream,
++    alpn: &[u8],
++    cfg: &RemoteSignerCfg,
++    policy: &ServerCertPolicy,
++) -> Result<TlsStream<TcpStream>> {
++    let connector =
++        tokio_rustls::TlsConnector::from(Arc::new(client_config_with_policy(alpn, cfg, policy)?));
++    let server_name = ServerName::try_from(host.to_string())
++        .with_context(|| format!("invalid TLS server name {host}"))?;
++    connector
++        .connect(server_name, tcp)
++        .await
++        .context("remote-identity mTLS handshake failed")
++}
++
++#[derive(Clone, Debug)]
++struct RemoteSigningKey {
++    signer: Arc<RemoteSigner>,
++    verifying_key: p256::ecdsa::VerifyingKey,
++}
++
++impl SigningKey for RemoteSigningKey {
++    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
++        if !offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) {
++            return None;
++        }
++        Some(Box::new(self.clone()))
++    }
++
++    fn algorithm(&self) -> SignatureAlgorithm {
++        SignatureAlgorithm::ECDSA
++    }
++}
++
++impl Signer for RemoteSigningKey {
++    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, rustls::Error> {
++        let raw = self
++            .signer
++            .sign(message)
++            .map_err(|e| rustls::Error::General(format!("remote signer: {e:#}")))?;
++        verify_and_encode(&self.verifying_key, message, &raw)
++            .map_err(|e| rustls::Error::General(format!("remote signature rejected: {e:#}")))
++    }
++
++    fn scheme(&self) -> SignatureScheme {
++        SignatureScheme::ECDSA_NISTP256_SHA256
++    }
++}
++
++/// Verify the raw P1363 signature against the leaf key, then produce the DER
++/// encoding rustls expects for ECDSA.
++fn verify_and_encode(
++    key: &p256::ecdsa::VerifyingKey,
++    message: &[u8],
++    raw: &[u8],
++) -> Result<Vec<u8>> {
++    use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
++    let signature = p256::ecdsa::Signature::from_slice(raw)
++        .context("remote helper returned a non-P1363 P-256 signature")?;
++    let digest = Sha256::digest(message);
++    key.verify_prehash(&digest, &signature)
++        .context("signature does not verify with the leaf public key")?;
++    Ok(signature.to_der().as_bytes().to_vec())
++}
++
++// ---------------------------------------------------------------------------
++// signing channel
++// ---------------------------------------------------------------------------
++
++type Job = (Vec<u8>, Sender<std::result::Result<Vec<u8>, String>>);
++
++#[derive(Debug)]
++struct Worker {
++    tx: Sender<Job>,
++}
++
++#[derive(Debug)]
++struct RemoteSigner {
++    ssh: SshCfg,
++    worker: Mutex<Option<Worker>>,
++}
++
++impl RemoteSigner {
++    fn new(ssh: SshCfg) -> Self {
++        Self {
++            ssh,
++            worker: Mutex::new(None),
++        }
++    }
++
++    fn prewarm(&self) -> Result<()> {
++        let _ = self.sign(b"open-cisco-zta remote signer prewarm")?;
++        Ok(())
++    }
++
++    fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
++        let mut last_error = None;
++        for attempt in 0..2 {
++            let tx = self.ensure_worker()?;
++            let (reply_tx, reply_rx) = mpsc::channel();
++            if tx.send((message.to_vec(), reply_tx)).is_err() {
++                last_error = Some(anyhow::anyhow!("remote signer worker exited"));
++                self.reset();
++                continue;
++            }
++            match reply_rx.recv_timeout(SIGN_TIMEOUT) {
++                Ok(Ok(signature)) => return Ok(signature),
++                Ok(Err(e)) => {
++                    last_error = Some(anyhow::anyhow!(e));
++                    self.reset();
++                }
++                Err(e) => {
++                    last_error = Some(anyhow::anyhow!("remote signer timed out: {e}"));
++                    self.reset();
++                }
++            }
++            if attempt == 1 {
++                break;
++            }
++        }
++        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("remote signer unavailable")))
++    }
++
++    fn ensure_worker(&self) -> Result<Sender<Job>> {
++        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
++        if guard.is_none() {
++            let (tx, rx) = mpsc::channel();
++            let ssh = self.ssh.clone();
++            std::thread::Builder::new()
++                .name("remote-signer".into())
++                .spawn(move || worker_loop(ssh, rx))
++                .context("spawn remote signer thread")?;
++            *guard = Some(Worker { tx });
++        }
++        Ok(guard.as_ref().unwrap().tx.clone())
++    }
++
++    fn reset(&self) {
++        // Dropping the sender ends the worker loop, which kills the child.
++        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    }
++}
++
++fn worker_loop(ssh: SshCfg, rx: Receiver<Job>) {
++    let mut child = match spawn_ssh(&ssh) {
++        Ok(child) => child,
++        Err(e) => {
++            let msg = format!("spawn ssh: {e:#}");
++            for (_, reply) in rx {
++                let _ = reply.send(Err(msg.clone()));
++            }
++            return;
++        }
++    };
++    let mut stdin = match child.stdin.take() {
++        Some(s) => s,
++        None => return,
++    };
++    let mut stdout = match child.stdout.take() {
++        Some(s) => BufReader::new(s),
++        None => return,
++    };
++
++    for (message, reply) in rx {
++        let result = write_frame(&mut stdin, &message)
++            .and_then(|_| read_frame(&mut stdout, MAX_SIGNATURE))
++            .map_err(|e| format!("signing channel: {e}"));
++        let failed = result.is_err();
++        let _ = reply.send(result);
++        if failed {
++            break;
++        }
++    }
++    let _ = child.kill();
++    let _ = child.wait();
++}
++
++fn spawn_ssh(ssh: &SshCfg) -> Result<Child> {
++    let remote = format!(
++        "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" -Thumbprint {}",
++        ssh.script, ssh.thumbprint
++    );
++    let child = Command::new("ssh")
++        .args([
++            "-p",
++            &ssh.port.to_string(),
++            "-o",
++            "BatchMode=yes",
++            "-o",
++            "ConnectTimeout=10",
++            "-o",
++            "ServerAliveInterval=10",
++            "-o",
++            "ServerAliveCountMax=2",
++            &ssh.target,
++            &remote,
++        ])
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .spawn()
++        .context("start ssh for the remote signer")?;
++    Ok(child)
++}
++
++fn write_frame<W: Write>(out: &mut W, message: &[u8]) -> std::io::Result<()> {
++    if message.is_empty() || message.len() > MAX_MESSAGE {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::InvalidInput,
++            format!("message length {}", message.len()),
++        ));
++    }
++    out.write_all(&(message.len() as u32).to_le_bytes())?;
++    out.write_all(message)?;
++    out.flush()
++}
++
++fn read_frame<R: Read>(input: &mut R, max: usize) -> std::io::Result<Vec<u8>> {
++    let mut len = [0u8; 4];
++    input.read_exact(&mut len)?;
++    let len = u32::from_le_bytes(len) as usize;
++    if len == 0 || len > max {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::InvalidData,
++            format!("frame length {len}"),
++        ));
++    }
++    let mut buf = vec![0u8; len];
++    input.read_exact(&mut buf)?;
++    Ok(buf)
++}
++
++// ---------------------------------------------------------------------------
++// helpers
++// ---------------------------------------------------------------------------
++
++fn parse_target(raw: &str) -> Result<(String, u16)> {
++    let raw = raw.trim();
++    if raw.is_empty() {
++        bail!("empty remote_signer");
++    }
++    let (user, host_part) = match raw.rsplit_once('@') {
++        Some((user, host)) => (Some(user), host),
++        None => (None, raw),
++    };
++    let (host, port) = if let Some(rest) = host_part.strip_prefix('[') {
++        let (host, after) = rest
++            .split_once(']')
++            .context("unterminated '[' in remote_signer")?;
++        let port = match after.strip_prefix(':') {
++            Some(p) => p.parse::<u16>().context("invalid port in remote_signer")?,
++            None => 22,
++        };
++        (host.to_string(), port)
++    } else if host_part.matches(':').count() == 1 {
++        let (host, port) = host_part.rsplit_once(':').unwrap();
++        (
++            host.to_string(),
++            port.parse::<u16>()
++                .context("invalid port in remote_signer")?,
++        )
++    } else {
++        // No port, or a bare IPv6 literal (more than one colon).
++        (host_part.to_string(), 22)
++    };
++    if host.is_empty() {
++        bail!("empty host in remote_signer");
++    }
++    let target = match user {
++        Some(user) if !user.is_empty() => format!("{user}@{host}"),
++        _ => host,
++    };
++    Ok((target, port))
++}
++
++/// Normalize to the SHA-1 hex form .NET compares against `X509Certificate2
++/// .Thumbprint`. Spaces and colons are accepted for pasted values.
++fn normalized_thumbprint(value: &str) -> Result<String> {
++    let hex: String = value
++        .chars()
++        .filter(|c| !c.is_whitespace() && *c != ':')
++        .collect();
++    if hex.len() != 40 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
++        bail!("remote signer thumbprint must be a 40-character SHA-1 hex string");
++    }
++    Ok(hex.to_ascii_uppercase())
++}
++
++/// Extract every `CERTIFICATE` PEM block. Used for the client chain and for
++/// the system roots reported by `security find-certificate -a -p`.
++fn pem_certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
++    use base64::Engine;
++    let mut out = Vec::new();
++    let mut block: Option<String> = None;
++    for line in pem.lines() {
++        let line = line.trim();
++        if line.contains("BEGIN CERTIFICATE") {
++            block = Some(String::new());
++        } else if line.contains("END CERTIFICATE") {
++            if let Some(body) = block.take() {
++                let der = base64::engine::general_purpose::STANDARD
++                    .decode(body.as_bytes())
++                    .context("invalid base64 in PEM certificate")?;
++                out.push(CertificateDer::from(der));
++            }
++        } else if let Some(body) = block.as_mut() {
++            body.push_str(line);
++        }
++    }
++    Ok(out)
++}
++
++fn system_root_ders() -> Vec<Vec<u8>> {
++    #[cfg(target_os = "macos")]
++    {
++        let output = Command::new("security")
++            .args(["find-certificate", "-a", "-p"])
++            .output();
++        if let Ok(output) = output {
++            if let Ok(pem) = String::from_utf8(output.stdout) {
++                if let Ok(certs) = pem_certificates(&pem) {
++                    return certs.into_iter().map(|c| c.as_ref().to_vec()).collect();
++                }
++            }
++        }
++        Vec::new()
++    }
++    #[cfg(target_os = "linux")]
++    {
++        [
++            "/etc/ssl/certs/ca-certificates.crt",
++            "/etc/pki/tls/certs/ca-bundle.crt",
++            "/etc/ssl/cert.pem",
++        ]
++        .iter()
++        .filter_map(|path| std::fs::read_to_string(path).ok())
++        .flat_map(|pem| {
++            pem_certificates(&pem)
++                .unwrap_or_default()
++                .into_iter()
++                .map(|c| c.as_ref().to_vec())
++                .collect::<Vec<_>>()
++        })
++        .collect()
++    }
++    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
++    {
++        Vec::new()
++    }
++}
++
++fn root_store() -> Result<RootCertStore> {
++    let mut roots = RootCertStore::empty();
++    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
++    for der in system_root_ders() {
++        let _ = roots.add(CertificateDer::from(der));
++    }
++    if roots.is_empty() {
++        bail!("no trusted roots available for the remote-identity TLS stack");
++    }
++    Ok(roots)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_user_host_port() {
++        assert_eq!(
++            parse_target("administrator@192.168.196.3:8022").unwrap(),
++            ("administrator@192.168.196.3".to_string(), 8022)
++        );
++        assert_eq!(parse_target("host").unwrap(), ("host".to_string(), 22));
++        assert_eq!(
++            parse_target("user@[fd00::1]:2200").unwrap(),
++            ("user@fd00::1".to_string(), 2200)
++        );
++        assert_eq!(
++            parse_target("fd00::1").unwrap(),
++            ("fd00::1".to_string(), 22)
++        );
++    }
++
++    #[test]
++    fn normalizes_and_rejects_bad_thumbprints() {
++        assert_eq!(normalized_thumbprint(&"a".repeat(40)).unwrap(), "A".repeat(40));
++        // Pasted SHA-1 values may carry grouping colons and whitespace.
++        assert_eq!(
++            normalized_thumbprint("a2:49 19:60").unwrap_err().to_string(),
++            "remote signer thumbprint must be a 40-character SHA-1 hex string"
++        );
++        assert_eq!(
++            normalized_thumbprint("a2:49:19:60:e9:32:63:81:62:59:c3:c4:6e:ad:f4:ea:54:ec:ce:20")
++                .unwrap(),
++            "A2491960E93263816259C3C46EADF4EA54ECCE20"
++        );
++        // .NET's Thumbprint is SHA-1 only; a 64-char SHA-256 value can never match.
++        assert!(normalized_thumbprint(&"a".repeat(64)).is_err());
++        assert!(normalized_thumbprint("xyz").is_err());
++        assert!(normalized_thumbprint(&"g".repeat(40)).is_err());
++    }
++
++    #[test]
++    fn verifies_and_der_encodes_a_p1363_signature() {
++        use p256::ecdsa::signature::hazmat::PrehashSigner as _;
++        let signing = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
++        let verifying = *signing.verifying_key();
++        let message = b"tls certificate verify transcript";
++        let digest = Sha256::digest(message);
++        let signature: p256::ecdsa::Signature = signing.sign_prehash(&digest).unwrap();
++        let raw = signature.to_bytes();
++
++        let der = verify_and_encode(&verifying, message, &raw).unwrap();
++        assert!(der.starts_with(&[0x30]));
++        assert_ne!(der, raw.to_vec());
++        // The generic RustCrypto verifier accepts the DER form too.
++        use p256::ecdsa::signature::Verifier as _;
++        let parsed = p256::ecdsa::Signature::from_der(&der).unwrap();
++        verifying.verify(message, &parsed).unwrap();
++    }
++
++    #[test]
++    fn rejects_a_signature_over_the_wrong_message() {
++        use p256::ecdsa::signature::hazmat::PrehashSigner as _;
++        let signing = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
++        let verifying = *signing.verifying_key();
++        let digest = Sha256::digest(b"other message");
++        let signature: p256::ecdsa::Signature = signing.sign_prehash(&digest).unwrap();
++        assert!(verify_and_encode(&verifying, b"expected message", &signature.to_bytes()).is_err());
++    }
++
++    #[test]
++    fn frame_round_trip_and_bounds() {
++        let mut buf = Vec::new();
++        write_frame(&mut buf, b"hello").unwrap();
++        let mut cursor = std::io::Cursor::new(buf);
++        assert_eq!(read_frame(&mut cursor, 64).unwrap(), b"hello");
++
++        let mut empty = Vec::new();
++        assert!(write_frame(&mut empty, b"").is_err());
++
++        // TLS 1.2 signs the whole handshake transcript; a multi-KB frame must
++        // pass at the production cap.
++        let large = vec![0x5au8; 4096];
++        let mut frame = Vec::new();
++        write_frame(&mut frame, &large).unwrap();
++        let mut cursor = std::io::Cursor::new(frame);
++        assert_eq!(read_frame(&mut cursor, MAX_MESSAGE).unwrap(), large);
++
++        // A declared length above the cap must be rejected before allocating.
++        let mut bad = Vec::new();
++        bad.extend_from_slice(&u32::MAX.to_le_bytes());
++        let mut cursor = std::io::Cursor::new(bad);
++        assert!(read_frame(&mut cursor, 64).is_err());
++    }
++
++    #[test]
++    fn parses_multiple_pem_blocks() {
++        let one = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
++        let two = format!("{one}{one}");
++        // Base64 "MIIB" decodes to three bytes; the parser must not merge blocks.
++        let certs = pem_certificates(&two).unwrap();
++        assert_eq!(certs.len(), 2);
++        assert_eq!(certs[0].as_ref(), &[0x30, 0x82, 0x01]);
++    }
++}
+diff --git a/src/crypto/rustls_cng.rs b/src/crypto/rustls_cng.rs
+index b111bf2..f2595ad 100644
+--- a/src/crypto/rustls_cng.rs
++++ b/src/crypto/rustls_cng.rs
+@@ -387,12 +387,12 @@ pub fn client_config_with_policy(
+     let mut cfg = ClientConfig::builder_with_provider(provider)
+         .with_safe_default_protocol_versions()
+         .context("Failed to select rustls protocol versions")?
+-        .with_root_certificates(roots)
++        .with_root_certificates(roots.clone())
+         .with_client_cert_resolver(Arc::new(certified));
+     if !policy.is_empty() {
+         // `WebPkiServerVerifier` keeps hostname verification intact; wrapping it
+         // rather than replacing it is the whole point.
+-        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store()?))
++        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+             .build()
+             .context("build WebPKI server verifier")?;
+         cfg.dangerous()
+diff --git a/src/crypto/server_policy.rs b/src/crypto/server_policy.rs
+index 4593461..b282559 100644
+--- a/src/crypto/server_policy.rs
++++ b/src/crypto/server_policy.rs
+@@ -16,14 +16,10 @@
+ //! additive.
+ 
+ use anyhow::{bail, Context, Result};
+-#[cfg(target_os = "windows")]
+ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+-#[cfg(target_os = "windows")]
+ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+-#[cfg(target_os = "windows")]
+ use rustls::{DigitallySignedStruct, SignatureScheme};
+ use sha2::Digest;
+-#[cfg(target_os = "windows")]
+ use std::sync::Arc;
+ 
+ /// What to check on top of the default WebPKI validation.
+@@ -185,21 +181,18 @@ pub fn spki_sha256_b64(der: &[u8]) -> Result<String> {
+ }
+ 
+ /// Wraps the WebPKI verifier: PKI first, then our policy.
+-#[cfg(target_os = "windows")]
+ #[derive(Debug)]
+ pub struct PolicyVerifier {
+     inner: Arc<dyn ServerCertVerifier>,
+     policy: ServerCertPolicy,
+ }
+ 
+-#[cfg(target_os = "windows")]
+ impl PolicyVerifier {
+     pub fn new(inner: Arc<dyn ServerCertVerifier>, policy: ServerCertPolicy) -> Self {
+         Self { inner, policy }
+     }
+ }
+ 
+-#[cfg(target_os = "windows")]
+ impl ServerCertVerifier for PolicyVerifier {
+     fn verify_server_cert(
+         &self,
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index ba6f5e0..6f7e64e 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -547,7 +547,10 @@ impl Http2MuxTransport {
+ 
+         let server_policy = self.server_policy.clone();
+         let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt);
+-        let connector = if use_store_identity {
++        // The remote identity has no local private key: an OpenSSL connector
++        // built from `client_key.pem` would fail before the remote branch runs.
++        let remote_identity = crate::crypto::remote_sign::get().is_some();
++        let connector = if use_store_identity || remote_identity {
+             None
+         } else {
+             Some(create_ssl_connector(&tls_cfg)?)
+@@ -573,7 +576,20 @@ impl Http2MuxTransport {
+ 
+                 // Type-erase the TLS stream so both backends unify for h2.
+                 let io: Pin<Box<dyn AsyncIo>> =
+-                    if let Some(connector) = connector {
++                    if let Some(remote_cfg) = crate::crypto::remote_sign::get() {
++                        tracing::info!(
++                            "Using remote (SSH-delegated) TPM identity for mTLS"
++                        );
++                        let tls = crate::crypto::remote_sign::connect_with_policy(
++                            &proxy_host,
++                            tcp,
++                            b"h2",
++                            remote_cfg,
++                            &server_policy,
++                        )
++                        .await?;
++                        Box::pin(tls)
++                    } else if let Some(connector) = connector {
+                         let ssl = connector
+                             .configure()?
+                             .into_ssl(&proxy_host)
+diff --git a/src/dataplane/proxy_auth.rs b/src/dataplane/proxy_auth.rs
+index 3dc567b..4692649 100644
+--- a/src/dataplane/proxy_auth.rs
++++ b/src/dataplane/proxy_auth.rs
+@@ -29,6 +29,21 @@ pub fn init(base_dir: &Path) {
+     }
+ }
+ 
++/// Lazily resolve the remote-identity config for the 407 exchange. `run`
++/// initializes it at startup; `auth`/`reauth` may not have run.
++#[cfg(not(target_os = "windows"))]
++fn remote_signer_cfg() -> Option<&'static crate::crypto::remote_sign::RemoteSignerCfg> {
++    if let Some(cfg) = crate::crypto::remote_sign::get() {
++        return Some(cfg);
++    }
++    let dir = BASE_DIR.get()?;
++    let enrollment = crate::config::ConfigManager::with_dir(dir.clone())
++        .load_enrollment()
++        .ok()?;
++    let _ = crate::crypto::remote_sign::init(&enrollment, dir);
++    crate::crypto::remote_sign::get()
++}
++
+ pub fn current() -> Option<String> {
+     TOKEN.read().ok().and_then(|g| g.clone())
+ }
+@@ -326,10 +341,40 @@ pub async fn exchange_auth_code(
+         }
+         #[cfg(not(target_os = "windows"))]
+         {
+-            let _ = (&mode, &ua, &content_type, &body_str, &path, &request_id, &enrollment);
+-            Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
+-                "SSO token exchange requires the Windows CNG identity path"
+-            ))
++            if let Some(cfg) = remote_signer_cfg() {
++                let mut header_block = format!(
++                    "POST {} HTTP/1.1\r\n\
++                     Host: {}\r\n\
++                     Content-Type: {}\r\n\
++                     Content-Length: {}\r\n\
++                     Accept: application/json\r\n\
++                     x-request-id: {}\r\n\
++                     x-zta-enrollment-id: {}\r\n",
++                    path,
++                    host,
++                    content_type,
++                    body_str.len(),
++                    request_id,
++                    enrollment
++                );
++                if let Some(u) = &ua {
++                    header_block.push_str(&format!("User-Agent: {}\r\n", u));
++                }
++                header_block.push_str("Connection: close\r\n\r\n");
++                let mut tls =
++                    crate::crypto::remote_sign::connect(&host, tcp, b"http/1.1", cfg).await?;
++                tls.write_all(header_block.as_bytes()).await?;
++                tls.write_all(body_str.as_bytes()).await?;
++                tls.flush().await?;
++                let mut buf = Vec::new();
++                tls.read_to_end(&mut buf).await?;
++                Ok::<Vec<u8>, anyhow::Error>(buf)
++            } else {
++                let _ = (&mode, &ua, &content_type, &body_str, &path, &request_id, &enrollment);
++                Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
++                    "SSO token exchange requires the Windows CNG identity path or cert_source=remote"
++                ))
++            }
+         }
+     })
+     .await
+@@ -444,10 +489,36 @@ pub async fn probe_grant(
+         }
+         #[cfg(not(target_os = "windows"))]
+         {
+-            let _ = (&path_owned, &host_owned, &body_str, &request_id, &enrollment);
+-            Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
+-                "token grant probe requires the Windows CNG identity path"
+-            ))
++            if let Some(cfg) = remote_signer_cfg() {
++                let header_block = format!(
++                    "POST {} HTTP/1.1\r\n\
++                     Host: {}\r\n\
++                     Content-Type: application/x-www-form-urlencoded\r\n\
++                     Content-Length: {}\r\n\
++                     Accept: application/json\r\n\
++                     x-request-id: {}\r\n\
++                     x-zta-enrollment-id: {}\r\n\
++                     Connection: close\r\n\r\n",
++                    path_owned,
++                    host_owned,
++                    body_str.len(),
++                    request_id,
++                    enrollment
++                );
++                let mut tls =
++                    crate::crypto::remote_sign::connect(&host_owned, tcp, b"http/1.1", cfg).await?;
++                tls.write_all(header_block.as_bytes()).await?;
++                tls.write_all(body_str.as_bytes()).await?;
++                tls.flush().await?;
++                let mut buf = Vec::new();
++                tls.read_to_end(&mut buf).await?;
++                Ok::<Vec<u8>, anyhow::Error>(buf)
++            } else {
++                let _ = (&path_owned, &host_owned, &body_str, &request_id, &enrollment);
++                Err::<Vec<u8>, anyhow::Error>(anyhow::anyhow!(
++                    "token grant probe requires the Windows CNG identity path or cert_source=remote"
++                ))
++            }
+         }
+     })
+     .await

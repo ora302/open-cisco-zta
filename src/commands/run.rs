@@ -62,17 +62,34 @@ pub(crate) async fn cmd_run(
     let enrollment = mgr.load_enrollment()
         .context("Could not load enrollment. Please check ~/.config/open-cisco-zta/enrollment.json")?;
 
+    // `cert_source = "remote"` delegates TLS CertificateVerify signatures to
+    // the host that owns the TPM-bound key. Initialization is best-effort:
+    // a failure surfaces on the first handshake with a clear error.
+    if let Err(e) = open_cisco_zta::crypto::remote_sign::init(&enrollment, mgr.base_dir()) {
+        tracing::warn!("Remote signing identity initialization failed: {e:#}");
+    }
+    let remote_identity = enrollment.cert_source.as_deref() == Some("remote");
+
     // When reusing the official client's Windows certificate-store (TPM)
     // identity, the official Cisco agent must remain running: it owns the
-    // certificate and the Duo posture that keeps it valid. In that mode we
-    // relax the concurrent-agent safety check automatically.
-    let store_identity = enrollment.cert_source.as_deref() == Some("windows-store");
+    // certificate and the Duo posture that keeps it valid. The same applies
+    // when the key is used remotely over SSH (`cert_source = "remote"`).
+    let store_identity = matches!(
+        enrollment.cert_source.as_deref(),
+        Some("windows-store") | Some("remote")
+    );
     open_cisco_zta::control::check_conflicting_cisco_agents(force || store_identity)?;
     if store_identity {
-        tracing::info!(
-            "Using official client's Windows certificate-store identity; \
-             official Cisco agent is expected to stay active"
-        );
+        if remote_identity {
+            tracing::info!(
+                "Using the remote host's TPM identity over SSH; the key owner is expected to stay active"
+            );
+        } else {
+            tracing::info!(
+                "Using official client's Windows certificate-store identity; \
+                 official Cisco agent is expected to stay active"
+            );
+        }
     }
 
     let profile = os_profile.unwrap_or_else(|| {
@@ -322,10 +339,20 @@ pub(crate) async fn cmd_run(
     // replay window), signed by the device key the enrollment registered.
     // Keeps device posture alive with neither Duo Desktop nor the official
     // Cisco agent running. See docs/posture-keepalive.md.
-    open_cisco_zta::dataplane::posture_report::spawn(
-        mgr.base_dir().to_path_buf(),
-        posture_attestation(&enrollment),
-    );
+    //
+    // With `cert_source = "remote"`, the device record belongs to the host
+    // that owns the key; that host keeps posture fresh. Reporting local facts
+    // for its device id would contradict the remote record.
+    if remote_identity {
+        tracing::info!(
+            "Remote signing identity: posture is owned by the key's host; skipping local posture reports"
+        );
+    } else {
+        open_cisco_zta::dataplane::posture_report::spawn(
+            mgr.base_dir().to_path_buf(),
+            posture_attestation(&enrollment),
+        );
+    }
 
     // Captive-portal watchdog. On a hotel/airport network the portal intercepts
     // everything, so keeping the TUN takeover active makes the login page

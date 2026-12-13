@@ -1,5 +1,6 @@
 pub mod acme;
 pub mod dpop;
+pub mod remote_sign;
 #[cfg(target_os = "windows")]
 pub mod schannel_identity;
 #[cfg(target_os = "windows")]

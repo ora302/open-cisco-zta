@@ -498,6 +498,9 @@ pub(crate) async fn cmd_enroll(
         os_profile: Some(os_profile.to_string()),
         cert_source: Some("pem".to_string()),
         cert_thumbprint: None,
+        remote_signer: None,
+        remote_signer_script: None,
+        remote_signer_thumbprint: None,
     };
     mgr.save_enrollment(&enrollment)?;
     println!("  Saved enrollment info to {:?}", mgr.enrollment_path());

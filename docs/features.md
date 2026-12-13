@@ -147,3 +147,10 @@ Traditional DNS queries for internal enterprise domains often fail or leak when 
 - Inspects GitHub redirect endpoints to bypass API rate limits.
 - Never blocks or delays execution of CLI commands.
 - Can be disabled at any time with `ZTA_NO_UPDATE_CHECK=1` or `CI=1`.
+
+### 13. Remote TPM Identity Reuse (`cert_source = "remote"`)
+
+- **What it is:** the client presents a certificate whose private key stays in another host's TPM/CNG store. TLS `CertificateVerify` signatures are delegated over SSH; the local side verifies every signature against the leaf public key before rustls accepts it.
+- **Why:** some tenants issue ZTNA certificates only to Windows devices, and a standalone macOS client is rejected at both `dhaEnrollInit` (`400 unsupported OS`) and ACME (`rejectedIdentifier`). Exporting the key is impossible (`NTE_BAD_KEY_STATE`), so remote signing is the only client-side reuse path.
+- **Scope:** requires explicit administrator approval to use one device identity from a second host. The key never leaves the TPM; nothing is forged. Data plane, ConfigSync and 407 exchange share one signing channel.
+- **Posture:** owned by the key's host; the remote client skips local posture reports to avoid contradicting the device record. Full setup and failure modes: [macos-remote-identity.md](macos-remote-identity.md).

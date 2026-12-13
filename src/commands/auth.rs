@@ -20,6 +20,9 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
             tracing::info!(
                 "Detected authorization_code cookie; exchanging at https://{host}{path} (mTLS device identity)..."
             );
+            if let Ok(enrollment) = mgr.load_enrollment() {
+                let _ = open_cisco_zta::crypto::remote_sign::init(&enrollment, mgr.base_dir());
+            }
             let enrollment_id = mgr
                 .load_enrollment()
                 .map(|e| e.ztna_device_id)

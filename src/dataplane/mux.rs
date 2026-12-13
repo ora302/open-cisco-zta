@@ -547,7 +547,10 @@ impl Http2MuxTransport {
 
         let server_policy = self.server_policy.clone();
         let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt);
-        let connector = if use_store_identity {
+        // The remote identity has no local private key: an OpenSSL connector
+        // built from `client_key.pem` would fail before the remote branch runs.
+        let remote_identity = crate::crypto::remote_sign::get().is_some();
+        let connector = if use_store_identity || remote_identity {
             None
         } else {
             Some(create_ssl_connector(&tls_cfg)?)
@@ -573,7 +576,20 @@ impl Http2MuxTransport {
 
                 // Type-erase the TLS stream so both backends unify for h2.
                 let io: Pin<Box<dyn AsyncIo>> =
-                    if let Some(connector) = connector {
+                    if let Some(remote_cfg) = crate::crypto::remote_sign::get() {
+                        tracing::info!(
+                            "Using remote (SSH-delegated) TPM identity for mTLS"
+                        );
+                        let tls = crate::crypto::remote_sign::connect_with_policy(
+                            &proxy_host,
+                            tcp,
+                            b"h2",
+                            remote_cfg,
+                            &server_policy,
+                        )
+                        .await?;
+                        Box::pin(tls)
+                    } else if let Some(connector) = connector {
                         let ssl = connector
                             .configure()?
                             .into_ssl(&proxy_host)

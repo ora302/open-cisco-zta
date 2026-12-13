@@ -16,14 +16,10 @@
 //! additive.
 
 use anyhow::{bail, Context, Result};
-#[cfg(target_os = "windows")]
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-#[cfg(target_os = "windows")]
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-#[cfg(target_os = "windows")]
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::Digest;
-#[cfg(target_os = "windows")]
 use std::sync::Arc;
 
 /// What to check on top of the default WebPKI validation.
@@ -185,21 +181,18 @@ pub fn spki_sha256_b64(der: &[u8]) -> Result<String> {
 }
 
 /// Wraps the WebPKI verifier: PKI first, then our policy.
-#[cfg(target_os = "windows")]
 #[derive(Debug)]
 pub struct PolicyVerifier {
     inner: Arc<dyn ServerCertVerifier>,
     policy: ServerCertPolicy,
 }
 
-#[cfg(target_os = "windows")]
 impl PolicyVerifier {
     pub fn new(inner: Arc<dyn ServerCertVerifier>, policy: ServerCertPolicy) -> Self {
         Self { inner, policy }
     }
 }
 
-#[cfg(target_os = "windows")]
 impl ServerCertVerifier for PolicyVerifier {
     fn verify_server_cert(
         &self,
