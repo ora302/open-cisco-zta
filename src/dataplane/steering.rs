@@ -89,7 +89,12 @@ pub struct HeadendSelector {
 }
 
 fn parse_server_url(id: &str, label: Option<String>, raw: &str) -> Option<HeadendEndpoint> {
-    let parsed = url::Url::parse(raw).ok()?;
+    // Cisco's policy sends some server URLs without a scheme
+    // (`proxy-<org>.zpc.sse.cisco.com`). Without defaulting to https the whole
+    // steering rule — and its pause state — is silently dropped.
+    let parsed = url::Url::parse(raw)
+        .or_else(|_| url::Url::parse(&format!("https://{raw}")))
+        .ok()?;
     let host = parsed.host_str()?.to_string();
     if host.is_empty() {
         return None;
@@ -869,6 +874,16 @@ mod tests {
             update_enrollment: None,
             version: Some(1),
         }
+    }
+
+    #[test]
+    fn scheme_less_server_url_still_steers() {
+        let mut c = cfg();
+        c.proxy_servers.as_mut().unwrap()[0].url = "proxy-a.zpc.sse.cisco.com".into();
+        let s = HeadendSelector::from_config(&c, "fallback.sse.cisco.com".into(), 443);
+        let a = s.select("app.apac.corp:443");
+        assert_eq!(a.endpoint.host, "proxy-a.zpc.sse.cisco.com");
+        assert_eq!(a.proxy_config_id.as_deref(), Some("pc-a"));
     }
 
     #[test]
