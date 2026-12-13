@@ -208,10 +208,21 @@ That one line would have ended the earlier investigation in seconds.
 
 ## `rejectedIdentifier` at the challenge step
 
-This is **already established as a server-side issuance policy**, not a client
-bug — see `tpm-computer-key.md`. It is repeated here because the staged flow
-makes it easy to re-litigate from scratch and burn a lot of certificates and
-device records doing so.
+> ⚠️ **2026-12-14 修订：本节原有的「server-side issuance policy，不是客户端 bug」判断已撤回。**
+>
+> 官方客户端在同一租户、同一台 Windows 上**持续签发成功**，三条独立证据：
+> `ZtaGuardian\guardian.log` 里 `expires` 从 `2026-12-27` 推到 `2026-12-30`（一次续期），
+> 现存证书 `A2491960…` 由 `PROD Internal ZTNA Sub CA 1 pca` 于 12-07 签发、到期 2027-01-11，
+> 以及 12-14 重装官方 agent 后 mTLS 配置同步 200。
+>
+> **该 CA 对本租户是开放的。** 我们拿不到证书的真因是身份错配：
+> `done_jwt.txt` 里的设备（服务端在 `dhaEnrollInit` 时分配的新 ID）与本地签名密钥所属设备不是同一台，
+> 因为 `dhaEnrollInit` 的请求体只有 `{"acidex", "dha_enroll_pubkey"}`，没有任何字段能声明「我是既有设备」。
+>
+> 完整取证见 `official-client-acme-reverse.md` §5.1.0。
+>
+> **不要再把 `rejectedIdentifier` 当作「服务端策略、此路不通」的依据。** 下面的排除表仍有效
+> （它确实排除了若干构造因素），但它推导出的结论是错的。
 
 The order is accepted; the challenge answer is refused:
 
@@ -232,6 +243,7 @@ What has been ruled out:
 | Too few fields | Submitted only `dhaid` + `deviceid` | `malformed`, not `rejectedIdentifier` |
 | Stale device state | Re-registered, got a fresh `module_device_id` and `originId`, ran the whole chain | Still rejected |
 | `x-zta-enrollment-id` is wrong | Used the DR-JWT `module_device_key` GUID | Still rejected |
+| **JWT device vs signing key** | **Never checked until 12-14** | **← the actual gap; see the revision note above** |
 
 The order/submit behaviour is informative: an incomplete field set is
 rejected as `malformed`, a complete set is accepted at order time and refused
@@ -240,8 +252,12 @@ correct one. So the order endpoint checks the shape of the identifier, not its
 value — the binding check happens when the done JWT is presented as the DPoP
 bearer, and the CA declines to bind it.
 
-**A genuine new device does not get a certificate from this CA.** That is the
-boundary, and no client-side flag moves it.
+> ~~**A genuine new device does not get a certificate from this CA.** That is the
+> boundary, and no client-side flag moves it.~~
+>
+> **撤回（2026-12-14）。** 官方在本租户持续签发成功（见本节开头）。
+> 这句话把「我们的身份错配」误读成「CA 的签发边界」，是本议题影响最大的错误结论。
+> 正确表述：**CA 拒绝绑定一份「JWT 声明的设备 ≠ 签名密钥所属设备」的证明** —— 这是正确行为。
 
 ### Do not re-run `dev-reg` to test this
 

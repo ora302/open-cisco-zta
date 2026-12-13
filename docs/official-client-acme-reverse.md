@@ -227,51 +227,103 @@ Content-Type: application/jose+json
 
 ## 5. 对本项目的推论
 
-### 5.1 `rejectedIdentifier` 的机理（实测确认：不是客户端能修的问题）
+### 5.1 `rejectedIdentifier` 的机理（**结论已修订，见 5.1.0**）
 
 官方客户端在 ACME 层与我们**完全同构**：同样的三种 challenge、同样的 `ZtnaUriList` identifier、同样只是被动接收服务端错误码。**它没有任何额外的客户端侧证明。**
 
-**2026-12-10 决定性实测**——用官方客户端的真实身份（`import-official` 导入，设备 `...d817dd`，证书指纹 `692307…`，TPM 密钥）跑续期，identifier 与服务端记录逐项一致：
+**但这不等于我们不可能签发。** 官方在同一租户、同一台机器上持续签发成功（§5.1.0），问题出在身份链路，不在 ACME 构造。
 
-| 字段 | 证书 SAN | 官方 enrollment.json |
-|---|---|---|
-| `dhaid` | `c14b1bea9e5e456491556049ddb7c036` | ✅ 同 |
-| `ztna:deviceid` | `1000000028d817dd` | ✅ 同 |
-| `orgid` / `userid` | `8431660` / `1441651178` | ✅ 同 |
-
-**结果仍是 `400 rejectedIdentifier`。**
-
-逐一排除的构造因素（全部实测，非推测）：
-
-| 因素 | 实测 | 结论 |
-|---|---|---|
-| challenge token | JWT payload 与 authz 返回逐字节相同 | ✗ 无关 |
-| `x5c` 链 | leaf + Cisco Secure Edge Intermediate CA | ✗ 无关 |
-| 签名格式 | 86 字符 = 64 字节 raw P1363 | ✗ 无关 |
-| `kid` | `2019-01-01`（逆自 `0xe880f4`） | ✗ 无关 |
-| DPoP `body_hash` = JWT 字面值 | 400 | ✗ 无关 |
-| DPoP `body_hash` = `b64url(sha256("{}"))`（RFC 9449） | **完全相同的 400** | ✗ 无关 |
-| challenge 类型 `ztna-jwt` vs `ztna-renew` | 同样 400 | ✗ 无关 |
-| identifier 集合与服务端一致 | **仍然 400** | ✗ 无关 |
-
-**结论**：`rejectedIdentifier` 不取决于请求的任何可构造部分。合理的解释是**该 CA 对这台设备/这个组织不开放签发**（组织策略、设备状态或证书类型限制），而非客户端构造错误。
-
-> **三次误判记录（防止再次走回头路）**：
-> 1. ~~「CA 拿 `jwk` 比对公钥登记表」~~ — 错。没有任何证据支持公钥参与裁决。
-> 2. ~~「错误码被复用，detail 文案误导」~~ — 错。order 阶段通过只是因为资格检查在 challenge 阶段做。
-> 3. ~~「证书 SAN 与服务端 identifier 漂移」~~ — 错。**用官方身份、identifier 完全一致时依然拒绝**，这是最有力的一次证伪，因为官方客户端本身就是这个标识集合的持有者。
+> ⚠️ **本节原有的「决定性实测」结论已于 2026-12-14 撤回。**
 >
-> 三次误判的共同模式：**用一次失败的观测反推机理，而没有先排除变量**。本次用官方身份做的对照实验才真正排除了 identifier 这个维度。
+> 原文声称「用官方 client 的真实身份（`d817dd`）跑续期，identifier 逐项一致，结果仍是 400，故 CA 不对该设备签发」。
+>
+> **该实验无效。** 当时 `acme-renew` 读的 `done_jwt.txt` 是同一轮 `enroll` 刚刷新出来的，里面声明的设备是服务端新分配的 `1000000028e96861`（`dhaid` `bfc85f28…`，`originid` `686385249`），而签名用的是 `d817dd` 的 TPM 密钥（`60b5529d…PCPKEY`）。**JWT 声明的设备 ≠ 签名密钥所属设备**，CA 拒绝绑定是正确行为。
+>
+> 一手记录（`2026-12-10.md` 当时已写下这个矛盾，只是没意识到它使实验失效）：
+>
+> > 每次 `enroll` 走 SSO，服务端分配**新 device id**：`d817dd` → `e58cc7` → `e96861` → `e99f6f`
+> > 而 TPM 里只有 `d817dd` 的密钥。
+>
+> 这是**实验设计缺陷**，不是服务端策略证据。
 
-`warn_on_identifier_drift` 仍然保留：它确实能发现证书与服务端记录不一致的情况（这在换设备或重注册后会发生），只是**它不是 `rejectedIdentifier` 的原因**，不要用它去解释这个错误。
+#### 5.1.0 反证：官方客户端在该租户持续签发成功（2026-12-14 实证）
 
-#### 5.1.1 二次复核：ACME 状态机全表（2026-12-13，zword 直接取证）
+用户反馈官方客户端在 Windows/Mac 上都能签发。复核本机数据，**成立**，三条独立证据互证。
 
-上一轮的结论建立在"字符串 + 实测对照"上。本轮用 zword 把官方内置的 `acme-client` 状态机**整体枚举**出来，从结构层面再确认一次"官方没有额外证明"。
+**证据一：`C:\ProgramData\ZtaGuardian\guardian.log`**（第三方守护脚本，每 5 分钟读官方 enrollment 文件）
 
-**（1）官方 ACME 是标准 8 状态机，一个不多一个不少**
+```
+2026-11-24 21:09:14 [INFO] ZTA enrolled OK (state=Ok expires=2026-12-27 failed_renewals=0)
+2026-11-25 18:55:08 [INFO] ZTA enrolled OK (state=Ok expires=2026-12-30 failed_renewals=0)   ← 续期成功
+...
+2026-11-29 17:35:08 [INFO] ZTA enrolled OK (state=Ok expires=2026-12-30 failed_renewals=0)
+```
 
-从 `.rdata` 的 `0xea0018–0xea0be0` 段完整拉出（2716 条字符串，属同一模块），状态处理器共 8 个，全部在 `src/acme-client/state-handlers/`：
+`expires` 从 `2026-12-27` 跳到 `2026-12-30`，**这就是一次续期成功的直接痕迹**。全程 `failed_renewals=0`。
+
+**证据二：现存证书本体**
+
+`identity-backup/ztna-leaf-A2491960.pem`，即在 `Cert:\LocalMachine\My` 中的 `A2491960E93263816259C3C46EADF4EA54ECCE20`：
+
+| 项 | 值 |
+|---|---|
+| Subject | `CN=urn:cisco:sse:ztna:deviceid:1000000028d817dd` |
+| Issuer | `PROD Internal ZTNA Sub CA 1 pca` |
+| 有效期 | 2026-12-07 10:50 → **2027-01-11 10:50** |
+| 序列号 | `280000009A7E750AE785A18105C5B588670A` |
+| SAN | `dhaid`, `orgid`, `userid`, `username`, `ztna:deviceid`, `ztna:originid` 六项齐全 |
+| 私钥 | TPM（`Microsoft Platform Crypto Provider`），容器 `60b5529dc42739a6e9284e72283b7ac8549629c9.PCPKEY` |
+
+这张证书是 **12-07 那次续期的产物**（到期日从 `2026-12-30` 推到 `2027-01-11`）。**该 CA 对本租户是开放的。**
+
+**证据三：2026-12-14 重装官方客户端后的实机验证**
+
+把官方 enrollment 写回 `...\ZTA\enrollments\enrollment.json` 后启动 `csc_zta_agent`：
+
+- agent 接受该身份，未重新 enroll（目录下未产生新 enrollment）
+- `last_config_sync_success_time` 更新为 `2026-12-14 00:25:19`，`fail_cnt_since_last_sync_success = 0`
+- `config_etag` / `config_hash` 双双刷新 → **真实的服务端 200 响应，mTLS 通过**
+- `certificate_renewal_status = Ok`
+
+**身份在 2026-12-14 依然完全有效。所以「CA 不对该设备签发」是错的。**
+
+#### 5.1.0.1 那我们的 `rejectedIdentifier` 到底是什么
+
+真问题从「服务端不肯发」变成「**我们拿不到属于某台设备的 done JWT**」。
+
+`done_jwt.txt` 的唯一写入点是 `enrollment.rs:994`，内容来自 **dhaEnrollDone 的响应体**。设备 ID 由服务端在 `dhaEnrollInit` 时分配，而该请求体只有两个字段：
+
+```rust
+serde_json::json!({
+    "acidex": acidex,
+    "dha_enroll_pubkey": dha_enroll_pubkey,
+})
+```
+
+**没有任何字段能声明「我是既有设备 `d817dd`」。** 于是每次 enroll 都被分到新设备，而本地可用的签名密钥只有旧设备的 —— 两者永远错配。
+
+`enrollment.rs:988-993` 的注释已描述过这个失效模式：
+
+> Leaving it stale silently points ACME at the previous device's done JWT (and at a `dha_pub_key_hash` no local key matches), which looks like a key/identifier bug rather than a missing write.
+
+**这才是我们续期从未成功的真因：不是 CA 拒绝，是从来没让「JWT 里的设备」与「签名的密钥」对上过。**
+
+#### 5.1.0.2 官方如何做到自洽
+
+官方 `AcmeEnroller::HandleChallenge`（`0x7aafe0`）是虚函数 `slot_4`，接收 8 个栈参数，内部有 `'No enrollment/renewal JWT was received'` —— **ACME 层不生产身份凭证，JWT 由上游 DHA 流程注入**。官方一条链路里，DHA 注册产出的设备与后续 ACME 用的是同一台，天然自洽。
+
+我们缺的不是 ACME 层的证明，是「**复用既有设备身份去换 done JWT**」这条入口。
+
+两条路（均未验证）：
+
+1. **寄生官方续期**：让官方客户端按期续期 `d817dd`（12-07 已证明可行），再用其产物
+2. **`cert_source="remote"`**（B 方案）：把签发委托给身份自洽的主机
+
+已排除：改 enrollment 的 `certificate_expiration_time` 逼官方提前续期无效 —— **agent 会读证书实际 NotAfter 覆盖回去**。`cert_renewal_interval_seconds` 也不是 enrollment 字段（写进去会被删除）。续期窗口由证书本身决定（11-24→12-27、11-25→12-30 推算，约到期前 30 天）。
+
+#### 5.1.0.3 ACME 状态机全表（2026-12-13，zword 直接取证）
+
+从 `.rdata` 的 `0xea0018–0xea0be0` 段完整拉出（2716 条字符串，属同一模块），官方内置 `acme-client` 的状态处理器共 8 个，全部在 `src/acme-client/state-handlers/`：
 
 | 顺序 | Handler | 关键 state 字段 |
 |---|---|---|
@@ -280,28 +332,23 @@ Content-Type: application/jose+json
 | 3 | `CreateAccountHandler` | `accountPubKey` / `ordersUrl` / `acmeAccountUrl` |
 | 4 | `SubmitOrderHandler` | `currentOrderUrl` / `currentOrderFinalizeUrl` / `currentOrderAuthorizationUrls` |
 | 5 | `FetchChallengesHandler` | `challenges` / `challengeToken` / `challengeType` / `challengeIdentifier` |
-| 6 | `RespondToChallengeHandler` | `ignored_challenges` / `pending challenge` / `Location does not match a known challenge URL` |
+| 6 | `RespondToChallengeHandler` | `ignored_challenges` / `location mismatch` / `Unsupported challenge` |
 | 7 | `FinalizeOrderHandler` | `currentOrderFinalizeUrl` + `{"csr":"` |
 | 8 | `GetCertificateHandler` | `certificateUrl` / `application/pem-certificate-chain` |
 
-这是 RFC 8555 的教科书流程，**没有任何 Cisco 私有的、插在 challenge 应答与 finalize 之间的状态**。若官方存在"额外的设备证明步骤"，它必须体现为第 9 个 handler 或 `RespondToChallengeHandler` 里的额外请求；两者都不存在。
+这是 RFC 8555 的教科书流程，**没有 Cisco 私有的、插在 challenge 应答与 finalize 之间的状态**。若官方有额外设备证明，必须体现为第 9 个 handler 或 `RespondToChallengeHandler` 内的额外请求 —— 两者都不存在。
 
-**（2）`DpopProof::Builder` 的调用者是 `HandleChallenge`，确认 ENROLL 只在应答时构造 DPoP**
-
-用 `xrefs` 反查 `DpopProof.cpp` 的四个字符串，调用者逐一落定：
+`DpopProof::Builder` 的三个字符串，xref 全部落在 `AcmeEnroller::HandleChallenge`（`0x7aafe0`）：
 
 | 字符串 | 地址 | 唯一调用者 |
 |---|---|---|
 | `DpopProof::Builder::Builder` | `0xe89864` | `0x7c4000` |
-| `DpopProof::Builder::Build` | `0xe898d4` | `0x7c50a0`（3 处引用，调用点 `0x7ac2a1`） |
+| `DpopProof::Builder::Build` | `0xe898d4` | `0x7c50a0`（调用点 `0x7ac2a1`） |
 | `DpopProof::Builder::HashAndAddPayloadClaim` | `0xe89914` | `0x7c4e90`（调用点 `0x7ac1b3`、`0x7ac282`） |
-| `DpopProof::DpopProof` | `0xe89978` | `0x7c5680` |
 
-而这四个函数**都出现在 `AcmeEnroller::HandleChallenge`（`0x7aafe0`）的 callee 列表里**。反向也成立：`HandleChallenge` 的 42 个 callee 中**没有任何 crypto 签名函数**（签名只出现在 `SignDataWithAccountKey`、`GetCSR`），也就是说 challenge 应答阶段的全部密码学动作就是"用 DPoP key 签一个 proof"——与我们的 `respond_challenge` 一致。
+而 `HandleChallenge` 的 42 个 callee 中**没有任何 crypto 签名函数**（签名只见于 `SignDataWithAccountKey`、`GetCSR`）：应答路径上唯一的密码学动作就是签一个 DPoP proof。
 
-**（3）`ath` 的构造是唯一入口，语义明确**
-
-`HashAndAddPayloadClaim` 这个名字本身就是答案：**取出某个值 → SHA-256 → base64url → 塞进 DPoP payload**。对应到我们的实现是 `src/crypto/dpop.rs` 中的：
+`HashAndAddPayloadClaim` 一一对应 `src/crypto/dpop.rs` 的：
 
 ```rust
 let ath = access_token.map(|tok| {
@@ -311,22 +358,26 @@ let ath = access_token.map(|tok| {
 });
 ```
 
-`access_token` 传入的就是 `auth_jwt`（done JWT）。**算法与官方同名函数一一对应**，不存在"官方多算了一步"的可能。
+另外 `ZtnaUriList`(`0xe876f0`)、`ztna-jwt`(`0xe876d8`)、`ztna-renew`(`0xe876e4`)、`ztna-c-renew`(`0xe876b0`)、`Identifier value does not match the expected value`(`0xe87ab8`) 五条字符串的 xref **全部只有一个函数 `0x7aafe0`** —— identifier 的值是从 authz 响应读回比对，不是客户端计算的。
 
-**（4）identifier 值的来源锁定在 `HandleChallenge` 内部**
+**结论**：ACME 层我们与官方字节级同构。差异不在这一层。
 
-`ZtnaUriList`(`0xe876f0`)、`ztna-jwt`(`0xe876d8`)、`ztna-renew`(`0xe876e4`)、`ztna-c-renew`(`0xe876b0`)、`Identifier value does not match the expected value`(`0xe87ab8`) 这五条字符串的 xref **全部只有一个函数：`0x7aafe0`**。其中 `0xe876d8`（`ztna-jwt`）被引用 3 次，与"分支比较 + 分支体内使用 + 日志"三段式吻合。
+#### 5.1.0.4 误判记录（修订版）
 
-这意味着：identifier 的**值**在客户端侧是从 authz 响应里读出来做一致性校验，**不是客户端自己算出来的**。这也从结构上解释了 `docs/dha-staged-enrollment.md` 记录的现象——order 端点只查形状（客户端能过），绑定校验在 CA 侧（客户端无从干预）。
+本议题错三次，第三次是在正确方向上用错误实验反证：
 
-**（5）对本项目的影响：零**
+| # | 错误结论 | 错在哪 |
+|---|---|---|
+| 1 | 「CA 拿 `jwk` 比对公钥登记表」 | 无任何证据支持公钥参与裁决 |
+| 2 | 「错误码被复用，detail 文案误导」 | order 通过只因资格检查在 challenge 阶段做 |
+| 3 | 「官方身份也一样被拒 → 服务端策略」 | **实验无效**：JWT 声明的设备（`e96861`）与签名密钥（`d817dd`）不是同一台 |
 
-这四条证据没有改变任何行动项。它们的价值在于：**把"我们和官方同构"从一次实测推断，升级为可复核的结构性事实**。以后若再有人怀疑"是不是我们少发了一个证明字段"，直接看本节，不必重跑对照实验。
+第 3 次危害最大，因为它把一个**可继续排查的问题**写成了「此路不通」，还附了方法论。两条真教训：
 
-至此 §5.1 的归因可以视为**关闭**：
-- `rejectedIdentifier` 发生在 **challenge 应答**（`RespondToChallengeHandler` 之后的 CA 侧裁决），**不在 finalize**
-- 官方与我们在此路径上字节级同构，无客户端侧解法
-- 绕过路径只有改签发来源（B 方案 `cert_source="remote"`），或等租户侧策略放开
+- **对照实验必须验证「受控变量」在请求字节里自洽** —— 只换身份名不够
+- **反面证据要优先怀疑，正面证据（日志、证书实物）往往更硬** —— `guardian.log` 和那张 12-07 的证书一直在磁盘上，随手可查，却被「一次 400」压过去了
+
+`warn_on_identifier_drift` 仍然保留：它确实能发现证书与服务端记录不一致的情况（这在换设备或重注册后会发生），只是**它不是 `rejectedIdentifier` 的原因**，不要用它去解释这个错误。
 
 ### 5.2 续期路径值得对齐的点
 
@@ -388,18 +439,17 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
 | identifier 值相等校验 | 行 112-119 + `0xe87ab8` | **高** |
 | RENEW 用 `CertKeyStore` | 函数内字符串 `0xe880bc` | **高** |
 | RENEW payload 是 `{"token":...}` | 字段名 `0xe87440` + JSON 构造 | **中高** |
-| ENROLL 用 DPoP header | `DpopProof::Builder` 系列串 | **高**（§5.1.1 已由 xref 落定调用者） |
-| **官方 ACME 无额外状态** | 8 个 handler 全表枚举（§5.1.1） | **高**（结构枚举，非推断） |
-| **challenge 应答阶段无额外证明** | `HandleChallenge` 42 个 callee 全枚举，无 crypto 签名函数 | **高**（结构枚举） |
-| **`ath` = sha256(token) 且是唯一哈希入口** | `HashAndAddPayloadClaim` 命名 + 唯一调用者 | **高** |
+| ENROLL 用 DPoP header | `DpopProof::Builder` 系列串 | **高**（§5.1.0.3 已由 xref 落定调用者） |
+| **官方 ACME 无额外状态** | 8 个 handler 全表枚举（§5.1.0.3） | **高**（结构枚举，非推断） |
+| **challenge 应答阶段无额外证明** | `HandleChallenge` 42 个 callee 全枚举，无签名函数 | **高**（结构枚举） |
+| **官方在本租户持续签发成功** | `guardian.log` 到期日推进 + 12-07 证书实物 | **高**（外部日志 + CA 签发产物） |
+| **2026-12-10「官方也被拒」无效** | done-JWT 设备 `e96861` ≠ 密钥设备 `d817dd` | **高**（双方字段可逐项核对） |
 | iat 校验作用于 ENROLL | `0xe87720` 文案明写 "DPoP JWT" | **中高** |
 | iat 校验是否作用于 RENEW | 无直接证据 | **未确定** |
 | 具体 JWT claims 字段名 | — | **未取得** |
 | iat 校验的容差阈值 | 只有错误文案 | **未取得** |
 
 `HandleChallenge` 的 `analysis_status` 是 **partial**：1693 行中有 141 条指令未建模，335 个值未解析。所以上表标"中高"的项属于**语义可从字符串与调用结构推断，但未经动态验证**。
-
-> **关于本节的读法（2026-12-13 修订）**：`partial` 只影响**单个函数体内的取值流**（如"某个寄存器此刻装的是什么"）。§5.1.1 的四条新证据全部是**跨函数的结构关系**——符号表里的状态处理器名单、xref 给出的是谁引用了哪个字符串、callee 列表里有没有签名函数。这类关系不依赖未建模的指令，因此可信度标"高"。混淆这两个层次是上一轮把"同构"只标到"中高"的原因。
 
 **未做动态验证**（未在真实机器上运行官方客户端抓包）。若要确认 claims 字段与 payload 精确结构，需要在已安装官方客户端的机器上抓一次续期请求的完整报文。
 
@@ -409,7 +459,7 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
 
 | 文档 | 关系 |
 |---|---|
-| `docs/tpm-computer-key.md` | `rejectedIdentifier` 是服务端准入策略的结论 — **本文 §5.1 用官方身份实测确认**：与可构造的请求内容无关 |
+| `docs/tpm-computer-key.md` | 该文档记的「`rejectedIdentifier` 是服务端准入策略」**已被本文 §5.1.0 推翻**：官方在同一租户持续签发成功，真因是我方身份错配。以本文为准。 |
 | `docs/dha-staged-enrollment.md` | DHA 两阶段流程 — 本文补充 ACME 层的 challenge 分支 |
 | `docs/uninstall-identity-sop.md` | "真实续期从未成功验证" — **本文 §5.2 给出 5 个排查方向**（第 1、2 条已落地） |
 
