@@ -57,3 +57,5 @@ Thumbs.db
 .build-cache/
 # Scratch CARGO_TARGET_DIR, used to keep an isolated build out of target/.
 .build-tmp/
+.zword/
+_work/

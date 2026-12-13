@@ -86,9 +86,7 @@ impl AcmeClient {
         let mut rng = rand::thread_rng();
         let account_key = SigningKey::random(&mut rng);
         Self {
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
+            client: crate::net::http_client::build(std::time::Duration::from_secs(30))
                 .unwrap_or_else(|_| reqwest::Client::new()),
             directory_url: directory_url.to_string(),
             account_key,

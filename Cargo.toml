@@ -78,7 +78,13 @@ semver = "1.0"
 
 hickory-proto = "0.24"
 netstack-smoltcp = "0.2.4"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# `system-proxy` is not on by default when `default-features = false`, and
+# without it reqwest ignores HTTP_PROXY/HTTPS_PROXY entirely. A user behind a
+# corporate proxy therefore cannot enroll at all, and the failure looks like a
+# DNS or TLS problem rather than a missing feature. The official agent honours
+# the same variables (libcurl reads http_proxy/https_proxy), so matching it also
+# keeps the two clients on the same network path.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "system-proxy"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 schannel = "0.1"
