@@ -118,8 +118,8 @@ The client registers its hardware identity with Cisco Umbrella:
 
 ### Phase 4: DHA Posture Registration
 
-1. The client constructs the device posture payload (`AcidexPayload`), honoring the `--os-profile` flag (`auto`, `linux`, `windows`).
-2. An ephemeral EC P-256 key (`dha_enroll_pubkey`) is generated.
+1. The client constructs the device posture payload (`AcidexPayload`), honoring the `--os-profile` flag (`auto`, `linux`, `windows`, `macos`).
+2. An EC P-256 key (`dha_enroll_pubkey`) is generated once and persisted as `dha_dpop_key.pem`; re-enrollment reuses it because the server derives the device IDs from this public key.
 3. The client sends a `POST` request to `dha_reg_url`:
    ```json
    {
@@ -133,7 +133,9 @@ The client registers its hardware identity with Cisco Umbrella:
    ```
 5. **Dual-Token DPoP Proof:**
    The `Dpop` proof embeds `elb_ath` (hash of `sso_jwt`), `dr_ath` (hash of `dr_jwt`), and `body_hash`.
-6. A completed enrollment returns `DHA_ENROLL_DONE_JWT`, which contains the authoritative ACME identity URIs and serves as the bearer token for the ACME challenge. If the response explicitly identifies itself as `dha-enroll-init-jwt`, device health enrollment is incomplete. The client stops before ACME; use your organization's supported Cisco Secure Client and Duo workflow.
+6. A completed enrollment returns `DHA_ENROLL_DONE_JWT`, which contains the authoritative ACME identity URIs and serves as the bearer token for the ACME challenge.
+7. If the response is `dha-enroll-init-jwt`, the device still needs Duo's `registration/complete`. `enroll` accepts the init JWT and runs the staged flow automatically: Duo registration (TPM computer key on Windows, a persisted software P-256 key elsewhere), `dhaEnrollDone`, then ACME.
+   - The tenant's DHA service may reject an OS profile outright with `HTTP 400 unsupported OS` before any of this. On macOS, spoofing `AcidexPayload` fields does not change that verdict; enroll with `--os-profile windows` and let the software key complete Duo registration.
 
 ---
 

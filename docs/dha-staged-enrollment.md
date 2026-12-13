@@ -149,10 +149,25 @@ Both were latent because `enroll` never surfaces them.
 
 ### `dha-init` rejected the init JWT
 
-The strict response handler treats `dha-enroll-init-jwt` as a failure, which is
-right for `enroll` and wrong for `dha-init`. Fixed by adding
-`register_dha_init_token`, which returns the JWT type alongside the token. The
-strict path is untouched.
+The strict response handler used to treat `dha-enroll-init-jwt` as a failure.
+That is wrong for both commands: an init JWT is the staged flow's starting
+point. `dha-init` returns it directly, and `enroll` now accepts it too and runs
+Duo registration, `dhaEnrollDone`, and ACME in sequence. A genuine failure still
+surfaces as a broken token or a rejected `registration/complete`.
+
+### Non-Windows machines have no TPM computer key
+
+`registration/complete` needs a `device_signature` from Duo's SSE computer key.
+On Windows that key lives in `C:\ProgramData\Duo\Keys`. Elsewhere there is no
+TPM/CNG provider, so `enroll` mints a software P-256 key, persists it as
+`duo_computer_key.pem`, and signs the same digest chain —
+`SHA256(SHA256(payload))` — with it. The server accepts the registration
+(`Duo Device Registration: OK (direct)`), and `dhaEnrollDone` issues a done JWT.
+
+What this does **not** change: ACME first issuance still answers
+`rejectedIdentifier` for a device record that has never been officially
+enrolled. The software key removes the DHA/Duo blocker, not the CA admission
+boundary described below.
 
 ### `dha-done` never updated `done_jwt.txt`
 

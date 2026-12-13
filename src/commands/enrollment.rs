@@ -609,6 +609,7 @@ pub(crate) async fn cmd_dha_init(
     mgr: &ConfigManager,
     pubkey: Option<&std::path::Path>,
     new_key: bool,
+    os_profile: open_cisco_zta::plugins::OsProfile,
 ) -> Result<()> {
     use open_cisco_zta::control::enroll::EnrollmentService;
 
@@ -635,10 +636,17 @@ pub(crate) async fn cmd_dha_init(
     // A missing file is the first-run case, so fall back to minting there.
     let dha_key_path = dir.join("dha_dpop_key.pem");
     let persisted_pem = fs::read_to_string(&dha_key_path).ok();
-    let (reuse_key, needs_persist) =
+    let (mut reuse_key, needs_persist) =
         select_dha_key(persisted_pem.as_deref(), new_key, override_pem.is_some());
     if reuse_key.is_some() {
         println!("  Reusing existing DHA keypair from {}", dha_key_path.display());
+    }
+    // Persist before the request: a rejected init must not discard the key the
+    // server bound the attempt to, or every retry registers another device.
+    if needs_persist {
+        let key = reuse_key.get_or_insert_with(DpopSigner::new_random);
+        fs::write(&dha_key_path, key.private_key_pem()?)?;
+        println!("  Wrote DHA keypair to {}", dha_key_path.display());
     }
 
     let dha_reg_url = "https://enroll.ztna.sse.cisco.com/dhaEnrollInit";
@@ -649,20 +657,12 @@ pub(crate) async fn cmd_dha_init(
             &sso_jwt,
             &dr_jwt,
             &dpop,
-            OsProfile::Windows,
+            os_profile,
             override_pem.as_deref(),
             reuse_key,
         )
         .await
         .context("dhaEnrollInit failed")?;
-
-    // Persist only when the key is new, so a re-run cannot rewrite the file that
-    // `dha-register` will sign with. `needs_persist` (not `!exists`) drives this:
-    // with --new-key the file already exists yet must be replaced.
-    if needs_persist {
-        fs::write(&dha_key_path, dha_dpop.private_key_pem()?)?;
-        println!("  Wrote DHA keypair to {}", dha_key_path.display());
-    }
 
     let init_jwt_path = dir.join("init_jwt.txt");
     fs::write(&init_jwt_path, &dha_jwt)?;

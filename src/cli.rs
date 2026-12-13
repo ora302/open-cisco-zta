@@ -85,6 +85,8 @@ pub(crate) enum Commands {
         pubkey: Option<PathBuf>,
         #[arg(long, help = "Mint a new DHA keypair instead of reusing dha_dpop_key.pem (registers a new device server-side)")]
         new_key: bool,
+        #[arg(long, default_value = "windows", help = "OS profile reported to dhaEnrollInit (auto, linux, windows, macos)")]
+        os_profile: OsProfile,
     },
 
     #[command(about = "Duo-side device registration (registration/complete) using the persisted init JWT; TPM computer key signs the payload")]
@@ -251,7 +253,7 @@ pub(crate) enum Commands {
             long = "os-profile",
             alias = "spoof-os",
             value_enum,
-            help = "Override OS profile / posture spoofing (auto, linux, windows). Defaults to enrollment profile"
+            help = "Override OS profile / posture spoofing (auto, linux, windows, macos). Defaults to enrollment profile"
         )]
         os_profile: Option<OsProfile>,
 
@@ -279,7 +281,7 @@ pub(crate) enum Commands {
             alias = "spoof-os",
             value_enum,
             default_value = "auto",
-            help = "OS profile / posture spoofing (auto, linux, windows)"
+            help = "OS profile / posture spoofing (auto, linux, windows, macos)"
         )]
         os_profile: OsProfile,
 
@@ -386,7 +388,7 @@ pub(crate) enum Commands {
             alias = "spoof-os",
             value_enum,
             default_value = "auto",
-            help = "OS profile / posture spoofing (auto, linux, windows)"
+            help = "OS profile / posture spoofing (auto, linux, windows, macos)"
         )]
         os_profile: OsProfile,
 

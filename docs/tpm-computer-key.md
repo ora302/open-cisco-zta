@@ -45,7 +45,7 @@ open-cisco-zta tpm-create-key --out-dir C:\ProgramData\Duo\Keys --sign-test
 
 ## 结论与边界
 
-- **TPM 密钥不再是 DHA 门槛。** 缺 Duo 密钥的机器可以自建，注册能过。
+- **TPM 密钥不再是 DHA 门槛。** 缺 Duo 密钥的机器可以自建，注册能过。非 Windows 平台没有 TBS，`enroll` 改用持久化的软件 P-256 密钥（`duo_computer_key.pem`）签同一摘要链；`registration/complete` 与 `dhaEnrollDone` 同样会成功。
 - **证书只能来自官方 enrollment。** 全新机器仍必须先官方登记一次；之后可用 `provision.ps1 -SkipEnroll` 全程不装官方客户端。
 - 自建 key 后 DHA 会创建一条新的服务端设备记录（本次为 `1000000028e702c1`），但没有证书。若用它去“恢复”已有设备的 posture，会得到与现有证书标识不一致的新 deviceid，风险高，未验证。
 - `C:\ProgramData\Duo\Keys` 下同时存在多对 `privatekey-*` 时，`enroll` 取**最旧**的一对。测试自建 key 前应先把官方 key 移走，否则仍会用官方的。

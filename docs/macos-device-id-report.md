@@ -105,6 +105,8 @@ dha/DhaPostureClientFactory.cpp
 ## 对我们的意义
 
 1. **macOS 上做不到「姿态达标」是平台能力边界**，不是我们的实现缺陷。官方自己也做不到，因为它同样没有本机检查器可上报。租户若给 macOS 下发了 Windows 专属的检查项，服务端在 `DHARegistration` 判定失败即返回 `unsupported OS`，客户端侧无解。
+
+   2026-12-13 用 `dha-init --os-profile macos` 做过一轮字段矩阵：`os.name`（`macOS` / `Mac OS X` / `Mac OS X 15.6.1` / `macOS 15.6.1` / `Macintosh`）、`os.version`（15.6.1 / 15.0 / 14.6.1 / 26.0）、`os.arch`（aarch64 / arm64 / x86_64）、`os.platform`（mac / macOS / darwin）、`client.platform`（mac-* / macOS / darwin / Mac OS X）——**全部 HTTP 400 `unsupported OS`**。因此这项裁决不读这些可构造字段，换字段无效。可行路径是改用 Windows profile（DHA 接受 init），再用软件 P-256 key 完成 Duo 注册，见 `dha-staged-enrollment.md`。
 2. **设备标识必须复刻 SHA-1(IOPlatformUUID) 这个算法**，否则同一台机器在不同实现下会被登记成两个设备。这条对我们在 macOS 上做身份对齐是硬约束。
 3. **`client_generated_id` 由客户端生成**，所以「换实现 = 换设备 id」是必然的，除非刻意复用同一条哈希链。Windows 侧遇到的 `done_jwt` 与 `enrollment.json` 生成代不匹配（见 `posture-400-identity-generation.md`），在 macOS 上会是同一个问题的另一种表现。
 

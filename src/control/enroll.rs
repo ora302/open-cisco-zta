@@ -514,8 +514,18 @@ impl EnrollmentService {
         })?;
 
         if !status.is_success() {
+            let category = if text.contains("unsupported OS") {
+                ": unsupported OS"
+            } else {
+                ""
+            };
+            tracing::error!(
+                "DHA init failed (HTTP {}, {} bytes)",
+                status.as_u16(),
+                text.len()
+            );
             bail!(
-                "DHA registration rejected (HTTP {}, x-request-id: {request_id})",
+                "DHA registration rejected (HTTP {}, x-request-id: {request_id}){category}",
                 status.as_u16()
             );
         }
@@ -542,7 +552,11 @@ impl EnrollmentService {
             // Report the known rejection category without echoing the reply.
             // The body is deliberately not logged: it can carry tenant
             // identifiers and is attacker-influenced.
-            let category = if text.contains("unsupported OS") { ": unsupported OS" } else { "" };
+            let category = if text.contains("unsupported OS") {
+                ": unsupported OS — the DHA service rejected this OS profile for the tenant (server-side posture policy)"
+            } else {
+                ""
+            };
             tracing::error!(
                 "DHA registration failed (HTTP {http}, {}, {} bytes, jwt_type {})",
                 if content_type.is_empty() { "<none>" } else { content_type },
@@ -551,8 +565,11 @@ impl EnrollmentService {
             );
             bail!("DHA registration rejected (HTTP {http}, x-request-id: {request_id}){category}");
         }
+        // An init JWT means the device still needs the Duo `registration/complete`
+        // step. The caller runs it next and then exchanges the init JWT for the
+        // done JWT via `dhaEnrollDone`, so this is the staged flow, not a failure.
         if jwt_type.trim().eq_ignore_ascii_case("dha-enroll-init-jwt") {
-            bail!("DHA enrollment is not complete (HTTP {http}, x-request-id: {request_id}; initialization response). Use your organization's supported device health enrollment workflow.");
+            tracing::info!("DHA returned an init JWT; continuing with staged Duo registration");
         }
         let (dha_jwt, dha_claims) = Self::parse_dha_token(text).map_err(|_| {
             anyhow::anyhow!("Invalid DHA enrollment token response (HTTP {http}, x-request-id: {request_id})")
@@ -643,7 +660,11 @@ impl EnrollmentService {
     ///
     /// Without this step `dhaEnrollDone` fails with `500 "404 response from
     /// DUO"` because the txid has no device registered on the Duo side.
-    #[cfg(target_os = "windows")]
+    ///
+    /// Windows uses the TPM computer key from `C:\ProgramData\Duo\Keys`. On
+    /// other platforms the same P-256 signature is produced by a persisted
+    /// software key (see [`resolve_computer_key`]) so the staged flow can be
+    /// completed where no TPM/CNG provider exists.
     pub async fn register_duo_device(
         &self,
         org_id: &str,
@@ -720,7 +741,7 @@ impl EnrollmentService {
 
         // The device signature key is the TPM SSE computer key; advertise its
         // public half in the payload so the server can verify the signature.
-        let (priv_blob, pub_blob) = resolve_computer_key()?;
+        let (priv_blob, pub_blob) = resolve_computer_key(base_dir)?;
         let device_pub_pem = match std::env::var("ZTA_PUBKEY_FMT").as_deref() {
             Ok("enroll-pem") => enroll.public_key_pem()?,
             Ok("enroll-der") => {
@@ -820,8 +841,8 @@ impl EnrollmentService {
         let payload_bytes: &[u8] = &signed_bytes;
         let digest = Sha256::digest(Sha256::digest(payload_bytes));
 
-        let device_sig = crate::crypto::tpm_sign::tpm_sign(&priv_blob, &pub_blob, payload_bytes)
-            .context("TPM device signature failed")?;
+        let device_sig = device_sign(&priv_blob, &pub_blob, payload_bytes)
+            .context("device signature failed")?;
         let sig_raw = std::env::var("ZTA_SIG_RAW").is_ok();
         let enc = |sig: &p256::ecdsa::Signature| -> String {
             if sig_raw {
@@ -872,6 +893,7 @@ impl EnrollmentService {
                 let reg_sig: p256::ecdsa::Signature = enroll.signing_key().sign(payload_bytes);
                 format!("\"{}\"", enc(&reg_sig))
             }
+            #[cfg(target_os = "windows")]
             "cng" => {
                 // Legacy experiment: sign with an arbitrary CNG container.
                 if reg_sig_key.is_empty() {
@@ -1358,7 +1380,7 @@ impl EnrollmentService {
 /// `C:\ProgramData\Duo\Keys` — the one created at original provisioning; keys
 /// from later re-registrations are newer and not computer-attested.
 #[cfg(target_os = "windows")]
-fn resolve_computer_key() -> Result<(Vec<u8>, Vec<u8>)> {    const DUO_KEYS_DIR: &str = r"C:\ProgramData\Duo\Keys";
+fn resolve_computer_key(_base_dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {    const DUO_KEYS_DIR: &str = r"C:\ProgramData\Duo\Keys";
     let dir = Path::new(DUO_KEYS_DIR);
 
     let mut privs: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
@@ -1527,23 +1549,61 @@ fn tpm_pubkey_pem(pub_blob: &[u8]) -> Result<String> {
     Ok(pem)
 }
 
+/// Software stand-in for the TPM SSE computer key where no TPM/CNG provider
+/// exists. Generated once and persisted so re-runs keep the same device key,
+/// mirroring how the Duo `privatekey-*` blobs stay fixed on Windows.
+#[cfg(not(target_os = "windows"))]
+fn resolve_computer_key(base_dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+    let path = base_dir.join("duo_computer_key.pem");
+    let pem = match fs::read_to_string(&path) {
+        Ok(pem) => pem,
+        Err(_) => {
+            let pem = DpopSigner::new_random().private_key_pem()?;
+            fs::write(&path, &pem).with_context(|| format!("write {}", path.display()))?;
+            println!("  computer key        : software P-256 at {}", path.display());
+            pem
+        }
+    };
+    let signer =
+        DpopSigner::from_pem(&pem).with_context(|| format!("parse {}", path.display()))?;
+    Ok((pem.into_bytes(), signer.public_key_pem()?.into_bytes()))
+}
+
+/// The non-Windows `resolve_computer_key` already stores the SPKI PEM here.
+#[cfg(not(target_os = "windows"))]
+fn tpm_pubkey_pem(pub_blob: &[u8]) -> Result<String> {
+    String::from_utf8(pub_blob.to_vec()).context("software public key is not UTF-8")
+}
+
+/// `device_signature` is ECDSA over SHA256(SHA256(payload)): Duo's
+/// `TpmHash.FromData` plus a scheme-NULL TPM `Sign`. A raw P-256 prehash with
+/// the software key is byte-equivalent, so the server verifies it the same way.
+#[cfg(target_os = "windows")]
+fn device_sign(priv_blob: &[u8], pub_blob: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+    crate::crypto::tpm_sign::tpm_sign(priv_blob, pub_blob, payload)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn device_sign(priv_pem: &[u8], _pub_blob: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+    use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+    let pem = std::str::from_utf8(priv_pem).context("software key is not UTF-8")?;
+    let signer = DpopSigner::from_pem(pem)?;
+    let digest: [u8; 32] = {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(Sha256::digest(payload)).into()
+    };
+    let sig: p256::ecdsa::Signature = signer
+        .signing_key()
+        .sign_prehash(&digest)
+        .context("software ECDSA sign failed")?;
+    Ok(sig.to_der().as_bytes().to_vec())
+}
+
 /// Non-Windows stubs for the official-client (TPM/CNG) flows. They keep the
 /// command surface compiling everywhere and fail at the call site with an
 /// actionable message instead of a missing-method error.
 #[cfg(not(target_os = "windows"))]
 impl EnrollmentService {
-    pub async fn register_duo_device(
-        &self,
-        _org_id: &str,
-        _init_jwt: &str,
-        _dha_base_url: &str,
-        _base_dir: &Path,
-        _reg_sig_mode: &str,
-        _reg_sig_key: &str,
-    ) -> Result<String> {
-        bail!("Duo device registration (TPM/CNG) is only available on Windows")
-    }
-
     pub fn build_renewal_jwt(
         _token: &str,
         _x5c: &[String],
@@ -1572,6 +1632,39 @@ impl EnrollmentService {
 mod tests {
     use super::*;
 
+    /// The non-Windows Duo fallback must persist one software key and produce
+    /// a signature the server can verify over SHA256(SHA256(payload)).
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn software_computer_key_persists_and_signs() {
+        use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
+        use p256::ecdsa::{Signature, VerifyingKey};
+        use p256::pkcs8::DecodePublicKey as _;
+        use sha2::{Digest as _, Sha256};
+
+        let dir = std::env::temp_dir().join(format!("zta-ck-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let (priv1, pub1) = resolve_computer_key(&dir).unwrap();
+        let (priv2, pub2) = resolve_computer_key(&dir).unwrap();
+        assert_eq!(priv1, priv2, "software key must be reused");
+        assert_eq!(pub1, pub2);
+        assert!(String::from_utf8_lossy(&pub1).starts_with("-----BEGIN PUBLIC KEY-----"));
+
+        let payload = b"duo registration payload";
+        let der = device_sign(&priv1, &pub1, payload).unwrap();
+        let sig = Signature::from_der(&der).unwrap();
+        let vk = VerifyingKey::from_public_key_pem(std::str::from_utf8(&pub1).unwrap()).unwrap();
+        let digest: [u8; 32] = Sha256::digest(Sha256::digest(payload)).into();
+        vk.verify_prehash(&digest, &sig)
+            .expect("signature must verify over SHA256(SHA256(payload))");
+        // Negative pair: a different digest must not verify.
+        let other: [u8; 32] = Sha256::digest(Sha256::digest(b"other")).into();
+        assert!(vk.verify_prehash(&other, &sig).is_err());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn dha_dump_redacts_credentials() {
         let jwt = ["ey", "J", "abc", ".", "def", ".", "ghi"].concat();
@@ -1599,7 +1692,7 @@ mod tests {
         for (body, category) in [
             (
                 r#"{"message":"unsupported OS from client","detail":"private-fixture"}"#,
-                ": unsupported OS",
+                ": unsupported OS — the DHA service rejected this OS profile for the tenant (server-side posture policy)",
             ),
             ("private-fixture", ""),
         ] {
@@ -1621,8 +1714,10 @@ mod tests {
         }
     }
 
+    /// An init JWT is the staged flow's starting point: it must be returned
+    /// (the caller runs Duo registration next), never treated as a done token.
     #[tokio::test]
-    async fn dha_http_initialization_error_reports_the_sent_request_id() -> Result<()> {
+    async fn dha_http_initialization_response_enters_the_staged_flow() -> Result<()> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -1672,37 +1767,26 @@ mod tests {
             tokio::join!(fixture, registration)
         })
         .await?;
-        let sent_id = sent_id?;
-        let error = match result {
-            Ok(_) => panic!("initialization must not yield an ACME token"),
-            Err(e) => e,
-        };
-        let message = format!("{error:#}");
-        assert!(message.contains("DHA enrollment is not complete"));
-        assert!(message.contains(&format!("HTTP 200, x-request-id: {sent_id}")));
-        assert!(!message.contains(TOKEN));
+        sent_id?;
+        let (token, _claims, _signer) = result?;
+        assert_eq!(token, TOKEN);
         Ok(())
     }
 
     #[test]
-    fn incomplete_dha_registration_does_not_produce_an_acme_token() {
+    fn init_dha_response_is_returned_for_staged_registration() {
         let token = concat!("eyJhbGciOiJub25lIn0", ".e30.", "synthetic-test-fixture");
         let request_id = uuid::Uuid::new_v4();
-        let err = match EnrollmentService::process_dha_response(
+        let (returned, _claims, _signer) = EnrollmentService::process_dha_response(
             reqwest::StatusCode::OK,
             request_id,
             "dha-enroll-init-jwt",
             "text/plain",
             token,
             DpopSigner::new_random(),
-        ) {
-            Ok(_) => panic!("an init response must not advance to certificate issuance"),
-            Err(e) => e,
-        };
-        let message = format!("{err:?}");
-        assert!(message.contains("DHA enrollment is not complete"));
-        assert!(message.contains(&format!("HTTP 200, x-request-id: {request_id}")));
-        assert!(!message.contains(token));
+        )
+        .expect("init response must enter the staged flow");
+        assert_eq!(returned, token);
     }
 
     #[test]
