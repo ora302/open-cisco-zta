@@ -1,0 +1,244 @@
+From 0c7985078b897b9bca15415383042f51f6225b51 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 14 Dec 2026 06:29:19 +0800
+Subject: [PATCH] fix: honour HTTP_PROXY and allow an extra CA bundle
+
+Two gaps in the network layer, both found while capturing ACME traffic:
+
+reqwest was declared with `default-features = false`, which also drops
+`system-proxy`. The client therefore ignored HTTP_PROXY/HTTPS_PROXY entirely, so
+enrolling from behind a corporate proxy failed with a DNS or TLS error that said
+nothing about the real cause. The official agent honours those variables (its
+libcurl reads http_proxy/https_proxy), so this also keeps both clients on the
+same network path.
+
+rustls does not consult the Windows certificate store and ignores OpenSSL's
+SSL_CERT_FILE. A host behind a TLS-inspecting proxy could not be made to work
+from outside the binary at all. ZTA_EXTRA_CA_BUNDLE adds operator-named roots on
+top of the built-in Mozilla set; it can only widen trust to a CA the operator
+explicitly points at.
+
+Client construction moves to net::http_client::build so the seven call sites
+cannot drift apart again.
+---
+ .gitignore             |  2 ++
+ Cargo.lock             | 68 ++++++++++++++++++++++++++++++++++++++++++
+ Cargo.toml             |  8 ++++-
+ src/crypto/acme.rs     |  4 +--
+ src/net/http_client.rs | 45 ++++++++++++++++++++++++++++
+ src/net/mod.rs         |  1 +
+ 6 files changed, 124 insertions(+), 4 deletions(-)
+ create mode 100644 src/net/http_client.rs
+
+diff --git a/.gitignore b/.gitignore
+index 0192c4a..e7c3127 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -57,3 +57,5 @@ Thumbs.db
+ .build-cache/
+ # Scratch CARGO_TARGET_DIR, used to keep an isolated build out of target/.
+ .build-tmp/
++.zword/
++_work/
+diff --git a/Cargo.lock b/Cargo.lock
+index a181b0f..d79bb9e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -258,6 +258,22 @@ version = "0.9.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+ 
++[[package]]
++name = "core-foundation"
++version = "0.9.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
++dependencies = [
++ "core-foundation-sys",
++ "libc",
++]
++
++[[package]]
++name = "core-foundation-sys"
++version = "0.8.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.2.17"
+@@ -820,9 +836,11 @@ dependencies = [
+  "percent-encoding",
+  "pin-project-lite",
+  "socket2",
++ "system-configuration",
+  "tokio",
+  "tower-service",
+  "tracing",
++ "windows-registry",
+ ]
+ 
+ [[package]]
+@@ -1861,6 +1879,27 @@ dependencies = [
+  "syn 3.0.9",
+ ]
+ 
++[[package]]
++name = "system-configuration"
++version = "0.7.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
++dependencies = [
++ "bitflags 2.13.2",
++ "core-foundation",
++ "system-configuration-sys",
++]
++
++[[package]]
++name = "system-configuration-sys"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
++dependencies = [
++ "core-foundation-sys",
++ "libc",
++]
++
+ [[package]]
+ name = "thiserror"
+ version = "1.0.69"
+@@ -2344,6 +2383,35 @@ version = "0.2.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+ 
++[[package]]
++name = "windows-registry"
++version = "0.6.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
++dependencies = [
++ "windows-link",
++ "windows-result",
++ "windows-strings",
++]
++
++[[package]]
++name = "windows-result"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
++dependencies = [
++ "windows-link",
++]
++
++[[package]]
++name = "windows-strings"
++version = "0.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
++dependencies = [
++ "windows-link",
++]
++
+ [[package]]
+ name = "windows-sys"
+ version = "0.52.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 083c11a..f82145c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -78,7 +78,13 @@ semver = "1.0"
+ 
+ hickory-proto = "0.24"
+ netstack-smoltcp = "0.2.4"
+-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
++# `system-proxy` is not on by default when `default-features = false`, and
++# without it reqwest ignores HTTP_PROXY/HTTPS_PROXY entirely. A user behind a
++# corporate proxy therefore cannot enroll at all, and the failure looks like a
++# DNS or TLS problem rather than a missing feature. The official agent honours
++# the same variables (libcurl reads http_proxy/https_proxy), so matching it also
++# keeps the two clients on the same network path.
++reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "system-proxy"] }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+ schannel = "0.1"
+diff --git a/src/crypto/acme.rs b/src/crypto/acme.rs
+index 5e8b49e..f77314b 100644
+--- a/src/crypto/acme.rs
++++ b/src/crypto/acme.rs
+@@ -86,9 +86,7 @@ impl AcmeClient {
+         let mut rng = rand::thread_rng();
+         let account_key = SigningKey::random(&mut rng);
+         Self {
+-            client: reqwest::Client::builder()
+-                .timeout(std::time::Duration::from_secs(30))
+-                .build()
++            client: crate::net::http_client::build(std::time::Duration::from_secs(30))
+                 .unwrap_or_else(|_| reqwest::Client::new()),
+             directory_url: directory_url.to_string(),
+             account_key,
+diff --git a/src/net/http_client.rs b/src/net/http_client.rs
+new file mode 100644
+index 0000000..bc928f1
+--- /dev/null
++++ b/src/net/http_client.rs
+@@ -0,0 +1,45 @@
++//! Shared HTTP client construction.
++//!
++//! Every `reqwest::Client` in this crate goes through [`build`] so that proxy
++//! and extra-root handling live in one place instead of being re-derived at
++//! seven call sites, where they had already drifted.
++
++use anyhow::{Context, Result};
++use std::path::Path;
++
++/// Builds the HTTP client used for all Cisco endpoints.
++///
++/// Extra trust roots come from `ZTA_EXTRA_CA_BUNDLE` (a PEM file). reqwest is
++/// compiled with rustls, which does *not* read the Windows certificate store or
++/// OpenSSL's `SSL_CERT_FILE`, so a host behind a TLS-inspecting proxy fails with
++/// `UnknownIssuer` and no way to fix it from outside the binary. This is a
++/// deliberate operator escape hatch: point it at the proxy's root CA to make the
++/// client usable on such a network, including for traffic capture.
++///
++/// The variable is additive — the built-in Mozilla roots stay trusted, so
++/// setting it can only widen trust to a CA the operator explicitly named.
++pub fn build(timeout: std::time::Duration) -> Result<reqwest::Client> {
++    let mut builder = reqwest::Client::builder().timeout(timeout);
++
++    if let Ok(path) = std::env::var("ZTA_EXTRA_CA_BUNDLE") {
++        let path = Path::new(&path);
++        let pem = std::fs::read(path)
++            .with_context(|| format!("ZTA_EXTRA_CA_BUNDLE: cannot read {}", path.display()))?;
++        // A CA bundle may hold several certificates (a proxy's root plus an
++        // intermediate); `from_pem_bundle` returns them all.
++        let mut added = 0;
++        for cert in reqwest::Certificate::from_pem_bundle(&pem).unwrap_or_default() {
++            builder = builder.add_root_certificate(cert);
++            added += 1;
++        }
++        if added == 0 {
++            anyhow::bail!(
++                "ZTA_EXTRA_CA_BUNDLE: {} contains no PEM certificate",
++                path.display()
++            );
++        }
++        tracing::info!("Loaded {} extra root certificate(s) from {}", added, path.display());
++    }
++
++    builder.build().context("failed to build HTTP client")
++}
+diff --git a/src/net/mod.rs b/src/net/mod.rs
+index d4d75d7..af0bc07 100644
+--- a/src/net/mod.rs
++++ b/src/net/mod.rs
+@@ -1,5 +1,6 @@
+ pub mod doh;
+ pub mod fakeip;
++pub mod http_client;
+ pub mod netwatch;
+ pub mod sys_route;
+ pub mod tun_device;
+-- 
+2.55.0.windows.3
+

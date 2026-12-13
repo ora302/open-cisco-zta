@@ -76,3 +76,5 @@
 0077-docs-rejectedidentifier-attribution-revised.patch
 0078-enroll-reuse-device-identity.patch
 0079-docs-enroll-identity-reuse.patch
+0080-http-proxy-extra-ca.patch
+0081-identity-check-command.patch
