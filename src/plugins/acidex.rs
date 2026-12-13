@@ -7,6 +7,7 @@ pub enum OsProfile {
     Auto,
     Linux,
     Windows,
+    #[value(name = "macos", alias = "mac-os", alias = "mac", alias = "darwin")]
     MacOS,
 }
 
@@ -338,7 +339,18 @@ impl AcidexPayload {
             OsProfile::MacOS => {
                 let udid = detect_macos_udid(&udid);
                 let global_udid = udid.replace('-', "").to_uppercase();
-                let arch = detect_macos_arch();
+                // Diagnostic overrides used to match the tenant's OS allow-list
+                // without a browser round-trip; unset in normal operation.
+                let arch = std::env::var("ZTA_OS_ARCH")
+                    .unwrap_or_else(|_| detect_macos_arch().to_string());
+                let os_name =
+                    std::env::var("ZTA_OS_NAME").unwrap_or_else(|_| "macOS".to_string());
+                let os_version = std::env::var("ZTA_OS_VERSION")
+                    .unwrap_or_else(|_| detect_macos_version());
+                let os_platform =
+                    std::env::var("ZTA_OS_PLATFORM").unwrap_or_else(|_| "mac".to_string());
+                let client_platform = std::env::var("ZTA_CLIENT_PLATFORM")
+                    .unwrap_or_else(|_| format!("mac-{arch}"));
                 Self {
                     status: OriginStatus {
                         origin_type_name: "ztna_client".to_string(),
@@ -347,14 +359,14 @@ impl AcidexPayload {
                         client: ClientDetail {
                             name: "Zero Trust Access".to_string(),
                             version: "5.1.17.5300".to_string(),
-                            platform: format!("mac-{arch}"),
+                            platform: client_platform,
                             global_udid,
                         },
                         os: OsDetail {
-                            name: "macOS".to_string(),
-                            version: detect_macos_version(),
-                            arch: arch.to_string(),
-                            platform: "mac".to_string(),
+                            name: os_name,
+                            version: os_version,
+                            arch,
+                            platform: os_platform,
                         },
                         system: SystemDetail {
                             hostname,
@@ -390,6 +402,23 @@ mod tests {
         assert_eq!("macos".parse::<OsProfile>().unwrap(), OsProfile::MacOS);
         assert_eq!("mac".parse::<OsProfile>().unwrap(), OsProfile::MacOS);
         assert_eq!("darwin".parse::<OsProfile>().unwrap(), OsProfile::MacOS);
+    }
+
+    /// The docs and README spell it `macos`; clap's derived name used to be
+    /// `mac-os` only, so the documented command was rejected.
+    #[test]
+    fn test_clap_accepts_documented_macos_spelling() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Args {
+            #[arg(long)]
+            os_profile: OsProfile,
+        }
+        for spelling in ["macos", "mac-os", "mac", "darwin"] {
+            let parsed = Args::try_parse_from(["test", "--os-profile", spelling])
+                .unwrap_or_else(|e| panic!("{spelling} rejected: {e}"));
+            assert_eq!(parsed.os_profile, OsProfile::MacOS);
+        }
     }
 
     #[test]

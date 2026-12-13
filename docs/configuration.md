@@ -115,6 +115,9 @@ open-cisco-zta/
 ├── client_cert.pem        # Signed mTLS client certificate chain
 ├── client_key.pem         # Client EC P-256 private key (PEM format)
 ├── machine_id             # Persistent hardware UDID for posture stability
+├── dpop_key.pem           # Enrollment DPoP key (reused across re-enrollment)
+├── dha_dpop_key.pem       # DHA enroll key; the server derives device IDs from it
+├── duo_computer_key.pem   # Non-Windows software stand-in for the Duo TPM key
 ├── .update_cache.json     # Cached latest release version and check timestamp
 ├── renewal_state.json     # Renewal attempts, backoff and last installed thumbprint
 ├── proxy_cookies.json     # Proxy-issued cookies (e.g. posture-cookie) to replay
@@ -165,7 +168,7 @@ Key fields:
 - `ztna_device_id`: Canonical device ID issued by Cisco Umbrella.
 - `config_sync_url`: Cloud URL used for dynamic policy sync via HTTP/1.1 mTLS.
 - `config_etag`: ETag string received during the last successful policy sync.
-- `os_profile`: OS posture profile selected during enrollment (`auto`, `linux`, `windows`).
+- `os_profile`: OS posture profile selected during enrollment (`auto`, `linux`, `windows`, `macos`).
 
 ---
 

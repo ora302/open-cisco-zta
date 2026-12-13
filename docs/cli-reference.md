@@ -35,7 +35,7 @@ open-cisco-zta enroll [OPTIONS]
 | Flag / Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--token <JWT>` | String | *None* | Pass corporate SSO JWT token directly to bypass automated browser login. |
-| `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | `auto` | OS posture profile (`auto`, `linux`, `windows`). |
+| `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | `auto` | OS posture profile (`auto`, `linux`, `windows`, `macos`). |
 | `--allow-root` | Flag | `false` | Allow running enrollment as root/sudo (normally blocked to protect browser cookies and user permissions). |
 | `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom directory to save configuration and certificates. |
 
@@ -71,7 +71,7 @@ open-cisco-zta run [OPTIONS]
 | :--- | :--- | :--- | :--- |
 | `--proxy-only` | Flag | `false` | Run in userspace SOCKS5h proxy mode only (no TUN interface, no root/Administrator needed). On Windows, omit it to use Wintun TUN mode. |
 | `-f, --force` | Flag | `false` | Force start even if conflicting official Cisco daemons (`csc_zta_agent`, `acsockd`) are detected. |
-| `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | Profile from `enrollment.json` | Override client OS posture profile (`auto`, `linux`, `windows`). |
+| `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | Profile from `enrollment.json` | Override client OS posture profile (`auto`, `linux`, `windows`, `macos`). |
 | `--socks-addr <IP:PORT>` | SocketAddr | `127.0.0.1:1080` | Local SOCKS5h proxy listen address. |
 | `--dns-addr <IP:PORT>` | SocketAddr | `127.0.0.1:1053` | Embedded Fake-IP DNS server listen address. |
 | `--upstream-dns <IP:PORT>` | SocketAddr | `1.1.1.1:53` | Upstream DNS resolver for non-corporate public domains. |
@@ -474,6 +474,7 @@ jq '.flow_log | group_by(.verdict) | map({v: .[0].verdict, n: length})' /tmp/ztn
 | `ZTA_ACME_ACCOUNT_ONLY_EXISTING` | Probe `newAccount` with `onlyReturnExisting` instead of creating a new account. |
 | `ZTA_SAN_DHAID` | Override the `urn:cisco:sse:dhaid` identifier used in the ACME order. |
 | `ZTA_SAN_MAP_FILE` | JSON file that completely replaces the ACME SAN map before order submission. |
+| `ZTA_OS_NAME` / `ZTA_OS_VERSION` / `ZTA_OS_ARCH` / `ZTA_OS_PLATFORM` / `ZTA_CLIENT_PLATFORM` | macOS profile only. Diagnostic overrides for the `acidex` OS fields during enrollment debugging; defaults are the detected macOS values. |
 | `ZTA_REG_SIG_MODE` | `dha` (default) or `ksp` for Duo `registration/complete` signature parity. |
 | `ZTA_POSTURE_SIGN_MODE` | Posture report signing mode: `tpm` (in-process TBS), `subprocess` (duosign.exe), `auto` (default, TPM then external), or `software` (plaintext P-256 PEM signing for hosts without a TPM, e.g. cloud VMs). |
 | `ZTA_POSTURE_PRIVKEY_PEM` | Required for `ZTA_POSTURE_SIGN_MODE=software`. Path to a PKCS#8 PEM P-256 private key; must be the private half of the server-registered device public key. Convert a SEC1 key with `openssl pkcs8 -topk8 -nocrypt` first. |

@@ -52,6 +52,8 @@ Enterprise posture rules often restrict access to specific operating systems (fo
   - `auto`: Uses the native host OS information.
   - `linux`: Emulates an authorized Ubuntu 22.04 LTS x86_64 workstation with modern kernel metadata.
   - `windows`: Emulates an enterprise Windows 11 Enterprise installation (`10.0.22631`).
+  - `macos`: Reports the native macOS identity, version, model and hardware serial.
+- **Server-side OS verdict:** A tenant's DHA service can reject a profile with `400 unsupported OS`; changing posture fields does not alter that verdict. On platforms without a TPM, `enroll` completes the staged Duo step with a persisted software P-256 key (`duo_computer_key.pem`).
 - **Protocol Consistency:** Posture attributes are consistently applied across all stages:
   1. **Device Enrollment:** Hardware and OS identity exchanged during DHA registration (`register_dha`).
   2. **ConfigSync:** Attached to mTLS policy synchronization requests.
