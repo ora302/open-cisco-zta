@@ -74,3 +74,5 @@
 0075-remote-signer.patch
 0076-audit-fixes.patch
 0077-docs-rejectedidentifier-attribution-revised.patch
+0078-enroll-reuse-device-identity.patch
+0079-docs-enroll-identity-reuse.patch
