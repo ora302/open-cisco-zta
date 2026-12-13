@@ -279,6 +279,42 @@ Before experimenting, back up `dr_jwt.txt`, `init_jwt.txt`, `done_jwt.txt`,
 healthy restore is confirmed by `status` reporting the original
 `ZTNA Device ID` and `sync` returning `304 Not Modified`.
 
+### The fix: stop minting a new identity on every run
+
+The official client never reaches this problem because it refuses to re-run DHA
+at all. `SSEZtnaEnroller::actionSendDhaEnrollCommand` (`0x541e40`) opens with a
+persisted flag:
+
+```c
+if (*(uint8_t*)(ecx + 0x488) != 0) {
+    ...log("DHA enrollment already done previously, bypassing it")...
+```
+
+Its state machine even names the branch `DhaAlreadyDone_ex`. We had no such
+short-circuit, so every `enroll` re-ran the whole chain and every step along it
+reassigned the device identity while the keypair stayed put — producing exactly
+the「JWT device ≠ key device」combination the CA is right to reject.
+
+Three changes, matching the official behaviour:
+
+| Change | Where | Effect |
+|---|---|---|
+| `client_generated_id` is read back from the DR JWT's `module_device_id` and reused; `--new-id` is the explicit opt-out | `commands/enrollment.rs` (`cmd_enroll`) | The record the DHA keypair is bound to stays the same across re-runs |
+| An absent or differing device id in the registration response is logged instead of silently swallowed | `control/enroll.rs` (`register_device`) | A server-side reassignment can no longer pass unnoticed |
+| `check_identity_coherence()` runs before the chain and aborts when `done_jwt.txt` and `enrollment.json` name different devices | `commands/enrollment.rs` | The stale-done-JWT state fails with a named cause instead of surfacing as `rejectedIdentifier` three steps later |
+
+The default is deliberately「reuse when `dr_jwt.txt` exists」rather than
+「reuse only with a flag」: re-running `enroll` is far more common than
+registering a genuinely new device, and an abandoned device record costs more
+than typing `--new-id` once. What must not remain is a default that quietly
+creates a new identity — that *is* the bug this section documents.
+
+The `dhaEnrollInit` body still carries only `acidex` and `dha_enroll_pubkey`;
+no field lets a caller assert「I am the existing device」. That is a protocol
+constraint and cannot be fixed client-side. Keeping `client_generated_id` and
+`dha_dpop_key.pem` stable is what makes the server land on the same device
+record anyway.
+
 ---
 
 ## Verification status of the local checks
@@ -314,7 +350,8 @@ again and fails. `openssl dgst -sha256 -verify` over `SHA256(payload)` returns
 | `done_jwt.txt expired … ago: run 'dha-done' again` | The done JWT lives one hour; re-mint it |
 | `is not a 3-segment JWT (got N segment(s))` | Truncated token — often a captured log line rather than the captured body |
 | `has no ztna_device_id claim` | An init JWT was placed in `done_jwt.txt` |
-| `rejectedIdentifier` at challenge | See the section above; check the device identity is consistent from `dev-reg` onward |
+| `rejectedIdentifier` at challenge | See the section above; the done JWT's device and the signing key belong to different devices — delete `done_jwt.txt` and re-run `enroll` |
+| `done_jwt.txt names device X but enrollment.json names Y` | The pre-flight check fired: the done JWT is stale. Delete it and re-run `enroll` |
 | `MATCHING_DUO_DEVICE_NOT_FOUND` | The report went out without a `duo_device_id`, or with one that does not belong to the report's `ztna_device_id` |
 | `computer key for device … not found` | The device id has no `privatekey-zo-{id}-{org}` — usually the wrong device id rather than a missing key |
 | `has no ztna_device_id` / `has no org_id` | The identity source is incomplete; these are now rejected instead of sent empty |
