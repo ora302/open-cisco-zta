@@ -497,22 +497,50 @@ RFC 7638 thumbprint，全部由 `identity-check` 直接打印：
 
 这台机器上同时存在两套完整身份，`ZTA_CONFIG_DIR` 决定读哪套：
 
+下表是**当时（12-11 前后）的观测**，括号里是 12-14 复查的现状。列这一栏是因为后续几轮反复 enroll 已经把两侧都改写过，照旧表比对会得到错误结论。
+
 | | `%APPDATA%\open-cisco-zta`（`run` 默认） | `C:\ProgramData\open-cisco-zta\config` |
 |---|---|---|
-| `enrollment.json` | `ztna_device_id=1000000028d817dd`, `cert_thumbprint=bde4ab36…` | 同左 |
+| `enrollment.json` | 当时 `ztna_device_id=1000000028d817dd`, `cert_thumbprint=bde4ab36…`<br>**现状 `ebe1ba`, `cert_thumbprint=null`** | 当时同左<br>**现状 `d817dd`, `cert_thumbprint=a2491960…`** |
 | `dr_jwt.txt` | `module_device_id=1000000028eb9460` | `module_device_id=1000000028ea5b9c` |
 | `done_jwt.txt` | `ztna_device_id=1000000028eb9460` | **不存在** |
 | `dha_dpop_key.pem` | `8BLbuf…`（= done_jwt 所绑） | `a5oU2L…` |
 | 证书 | 磁盘上是 `official_leaf.pem`，SHA1 `ed2633…` | 同左 |
 
-两处不一致：
+当时的两处不一致：
 
-1. **`enrollment.json` 记录的证书 thumbprint 是 `bde4ab36…`，磁盘上的证书是 `ed2633…`** —— 引用的证书已不在。
+1. **`enrollment.json` 记录的证书 thumbprint 是 `bde4ab36…`，磁盘上的证书是 `ed2633…`** —— 引用的证书已不在。这个值的成因见 §5.6.5，它**不是笔误**。
 2. **`enrollment.json` 的设备 ID `d817dd` 与 `done_jwt` 的 `eb9460` 不同**，而 `run` 续期用的是 `d817dd` 那张证书去签 `ztna-renew`。
 
 `identity-check` 对 AppData 的判定：`bearer key OK`、`registration key OK`、`device id MISMATCH`。
 
 > **一条方法论教训**：上一轮曾把 AppData 的 `done_jwt` 与 ProgramData 的证书、密钥混着比，得出「`done_jwt` 绑了已被替换的旧密钥」——**该结论作废**。跨目录比对不是比对。`identity-check` 现在会在表头打印它实际读的是哪个目录。
+
+#### 5.6.5 `bde4ab36…` 是第三张证书的墓碑，不是笔误
+
+早期判断（§5.7.3 初稿）写的是「`ed2633…` 与 `a2491960…` 是同一张证书的两种书写形式」。**该判断错误，此处作废。** 实测：
+
+| 文件 | SHA-1 | 序列号 | notBefore | 公钥 |
+|---|---|---|---|---|
+| `config/official_leaf.pem` (`%APPDATA%` 同名副本亦然) | `ED:26:33:79:57:7A:A5:2E:27:26:55:F4:15:23:2A:9E:43:A2:59:96` | `28000000DE63EDA6D108A8173A782D9ABC94` | 2026-12-06 04:00Z | `a47e40af…` |
+| `a249.pem` / `identity-backup/ztna-leaf-A2491960.cer` | `A2:49:19:60:E9:32:63:81:62:59:C3:C4:6E:AD:F4:EA:54:EC:CE:20` | `280000009A7E750AE785A18105C5B588670A` | 2026-12-07 02:50Z | `8801f6f4…` |
+
+两张是**独立的证书**：序列号不同、公钥不同、签发时间差 23 小时。之所以先前会误判成同一张，是因为把 `ed2633…` 当成了 `A2491960…` 的小写去冒号形式——**但 SHA-1 是 40 位十六进制，`ed263379…` 只有 39 位**，`ed` 与 `2633` 之间漏了一个 `26`。位数都不对，自然对不上。
+
+两者的 **SAN 逐项相同**（`dhaid:c14b1bea…` / `deviceid:1000000028d817dd` / `originid:685250525` / `orgid:8431660` / `userid:1441651178` / `username:li.shaojia@…`），CN 也相同。同一设备记录配两张证书，正是 §5.8 那个机制的产物：`dhaEnrollInit` 每调一次就建一条记录，每条记录各配一次签发。
+
+`bde4ab36…` 则是**第三张**：
+
+- 全盘（`C:\ProgramData\open-cisco-zta` + `C:\ProgramData\Cisco` + `%APPDATA%\open-cisco-zta`）grep，只命中**一个文件**：`config/enrollment.json.bak-before-uninstall`
+- `certutil -store My` 无此指纹
+- 唯二落盘的证书是上表两张，都不是它
+- 该备份的 `certificate_expiration_time = 1799997945`（= 2027-01-15 15:25 +8），与现存两张（2027-01-10 / 01-11）**都不重合**
+
+结论：`bde4ab36…` 对应的证书**真实签发过**，但其本体既没进证书库也没落盘，只留下 JSON 里这一串引用。它是墓碑，不是脏数据——**不该被「修正」成 `a2491960…`，那等于伪造一条从未发生过的对应关系**。
+
+同批次丢失的还有 `client_cert_alias = 246f2ecd77a05786a0bbed8b79c5ca4855de9e07`（证书库中同样不存在）。它与 `bde4ab36…` 属于同一张失踪证书的 alias 槽位。
+
+处理方式（12-14）：`enrollment.json.bak-before-uninstall` 更名为 `enrollment.json.bak-before-uninstall.dead-third-cert`，内容一字不改——备份的价值在于它是**当时状态的快照**，改了就失去证据效力。现网 `enrollment.json` 的 `cert_thumbprint` 已是 `a2491960…`（与证书库一致），无需改动。
 
 ### 5.7 2026-12-14 下午：客户端变量全部试尽，CA 侧仍无解
 
@@ -562,7 +590,7 @@ E 组说明服务端不打算告诉我们原因：`x-amzn-requestid` 可追溯�
 | 密钥 | **TPM**（`Microsoft Platform Crypto Provider`，容器 `942bacd46d9aafeba20c69f3050fbbc7558e327c`，私钥不可导出） |
 | SAN | `dhaid:c14b1bea…` / `deviceid:d817dd` / `originid:685250525` |
 
-而 `enrollment.json` 里的 `cert_thumbprint = bde4ab36…` **在证书库和磁盘上都不存在**，是一个幽灵值。真实存在的只有 `ed2633…`（磁盘 `official_leaf.pem`）与 `a2491960…`（证书库，两者是同一张证书：`ed2633…` 就是 `A2491960…` 的小写无分隔形式）。
+而 `enrollment.json` 里的 `cert_thumbprint = bde4ab36…` **在证书库和磁盘上都不存在**。真实存在的有两张：`ed2633…`（`official_leaf.pem`）与 `a2491960…`（证书库 / `a249.pem`）——**它们是两张不同的证书，不是同一张**，成因见 §5.6.5。`bde4ab36…` 属于第三张、已失踪的证书。
 
 **结论：证书侧没有问题，问题是这把证书属于 `d817dd` 这条记录，而 ACME 账本是 `ebd2e1`。**
 
@@ -752,12 +780,13 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
 | **本机存在两个配置目录且各自成账** | 两目录逐文件比对 + `ZTA_CONFIG_DIR` 分别跑 `identity-check` | **高** |
 | **`enrollment.json` 引用的证书已不在磁盘** | `cert_thumbprint=bde4ab36…` vs `official_leaf.pem` SHA1 `ed2633…` | **高** |
 | **上一轮「done_jwt 绑了已被替换的旧密钥」** | 跨目录比对产生的伪结论 | **已作废**（§5.6.4） |
+| **上一轮「`ed2633…` 与 `a2491960…` 是同一张证书」** | 位数都不对（39 vs 40 hex）；序列号、公钥、签发时间三项全不同 | **已作废**（§5.6.5） |
 | **`dhaEnrollInit` 的 DPOP 报错源于 cookie 类型错误** | 换 `elb-sso-jwt` 后一步通过（§5.7.1） | **高**（实测，可复现） |
 | **账本对齐后仍被拒** | 全新 done JWT + `deviceid` 自洽 + key hash 精确匹配，仍 `rejectedIdentifier` | **高**（实测） |
 | **用 CA 已签发过的 identifier 组仍被拒** | `d817dd`/`c14b1bea`/`685250525` 照抄进订单（§5.7.2 D 组） | **高**（实测） |
 | **`body_hash` 有无不影响裁决** | 两跑返回逐字节相同（§5.7.2 B 组） | **高**（实测） |
 | **证书 TPM 私钥签 challenge 也被拒** | `acme-renew`，CNG 容器 `942bacd4…`（§5.7.5） | **高**（实测） |
-| **`enrollment.json` 的 `cert_thumbprint` 是幽灵值** | 证书库 + 磁盘全扫无 `bde4ab36…`；实际两张是同一张证书（§5.7.3） | **高**（可复核） |
+| **`enrollment.json` 的 `cert_thumbprint` 指向一张已失踪的证书** | 全盘 grep + `certutil -store My` 均无 `bde4ab36…`；落盘的两张（`ed2633…` / `a2491960…`）是**不同的两张**证书，序列号与公钥均不同（§5.6.5） | **高**（可复核） |
 | **官方账本三元组闭合** | `duo_device_id`/`ztna_device_id`/`client_cert_alias` 与证书逐项一致（§5.7.4） | **高**（官方 JSON 原文） |
 | **官方从未续期过** | 官方 `enrollment.json` 的 `last_renewal_attempt_time = 0` | **高**（原文） |
 | **§5.6.4「下一步对齐账本」行动项** | 已被 §5.7 实测证伪 | **已撤回** |
