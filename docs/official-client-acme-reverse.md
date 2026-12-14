@@ -701,6 +701,109 @@ CA 按 `enroll_pub_key_hash` 反查设备记录，命中五条，**无法确定�
 3. TLS 栈差异（官方 curl 8.19.0 + 静态 OpenSSL，本项目 reqwest + rustls）**经推理排除**：收到的是规范 `application/problem+json`，说明 TLS 与 HTTP 层已通过，请求进入了 ACME 业务逻辑。
 4. 唯一干净的解法是**租户侧清理后只 enroll 一次**；控制台不可登录期间，本机侧无可行路径。
 
+### 5.9 S4 的现场后果：数据面被 407 拒绝，`device-origin-id = 0`（2026-12-14 21:15 实证）
+
+§5.8 讲的是 CA 侧看不到记录。这一节是同一个机制在**数据面**上的后果——而且它比 CA 侧更早、更直接地伤到可用性。
+
+#### 5.9.1 现象
+
+`2026-12-14T21:15:11+08` 起，所有代理 CONNECT 返回 `407 Proxy Authentication Required`，直到 21:40 服务被停为止。之前一切正常。
+
+日志（`C:\Program Files\open-cisco-zta\logs\service.log`）按状态码统计：
+
+| 状态 | 次数 |
+|---|---|
+| 200 | **613** |
+| 403 | 29 |
+| 407 | 158 |
+| 502 | 1 |
+
+613 次 200 的时间分布是从 `08:37` 到 `13:09Z`（本地 16:37–21:09），**连续 4.5 小时正常**。首次 407 精确出现在 `13:15:11.628Z`，此后全是 407。
+
+断点前后三条相邻记录是关键：
+
+```
+13:15:09.738  posture: report accepted (200) via tpm     ← 控制面正常
+13:15:10.741  ConfigSync 304 Not Modified                 ← 控制面正常
+13:15:11.628  CONNECT 10.16.185.157:22 → 407              ← 数据面被拒
+```
+
+**控制面与数据面在同一个进程、同一张证书下，一个通、一个不通。** 所以这既不是网络问题，也不是证书问题。
+
+#### 5.9.2 重新认证成功，但无用
+
+按 407 给的 URL 走了一次完整浏览器 SSO 重新认证：
+
+```
+authorization_code cookie  →  POST client.ztna.sse.cisco.com/oauth2/v1/token (mTLS)
+                           →  status=200, 906 bytes, fields: access_token,expires_in,scope,token_type
+                           →  [+] Exchange succeeded, session token (615 chars)
+```
+
+交换链路完全正常。新 token 解码后：
+
+```json
+"identity": {
+    "user-id":          "1441651178",
+    "zta-device-id":    "1000000028d817dd",      ← 有值
+    "dha-id":           "c14b1bea9e5e456491556049ddb7c036",  ← 有值
+    "org-id":           8431660,
+    "device-origin-id": 0                          ← 问题在这
+}
+```
+
+deviceid 和 dhaid **都是对的**，与 `enrollment.json` 逐字一致。数据面**仍然 407**。
+
+#### 5.9.3 授权码阶段就已经是这个状态
+
+原始 cookie 本身（`alg: none`，payload 只包一层 `authorization_code`）解开后，内层授权码的 identity 是：
+
+```json
+"zta-device-id":    "",      ← 空
+"dha-id":           "",      ← 空
+"device-origin-id": 0
+```
+
+两段对比说明：**空 deviceid 是交换环节用 mTLS 证书补上的**（本地链路没问题），但 `device-origin-id` **从头到尾都是 0，本地补不了**——这个值只能由上游按设备记录生成。
+
+#### 5.9.4 为什么 0 是致命的
+
+代理数据面与 CA 用的是不同的定位键：控制面按 `deviceid` 找得到记录（posture / ConfigSync 一直 200/304），数据面按 `originid` 找授权，`0` 等于「这条记录没有有效 origin 绑定」，于是 407。
+
+这正好是 §5.8 的后果。同一把 `dha_enroll_pubkey` 下堆了多条记录：
+
+| 记录 | deviceid | originid | 出处 |
+|---|---|---|---|
+| 官方 | `1000000028d817dd` | **`685250525`** | 唯一有证书 |
+| 我们的 | `e96861` / `eb9460` / `ebd2e1` / `ebe1ba` … | 各自不同 | §5.8.2 |
+
+记录一旦堆叠，`d817dd` 这条的 origin 绑定就不再是稳定的一对一关系，上游给出的会话里 `originid` 退化为 0。
+
+#### 5.9.5 已排除的本地路径
+
+| 尝试 | 结果 |
+|---|---|
+| 换 `elb-sso-jwt` 重新走 enroll | 一步通过（§5.7.1） |
+| 完整浏览器 SSO 重新认证，换新 session token | 交换 200，数据面仍 407 |
+| 换 token 类型（`ZTA_ACME_BODY_HASH` / `DPOP_KEY` 等） | §5.7.2 的 A/B/D 已全部排除 |
+| 换证书 | 证书与证书库一致；且控制面用同一张证书正常工作 |
+| 检查代理 token 长度是否用错 | 615 字符从 08:37 起一直是同一类，成功与失败期间**没有变化** |
+
+> 一条方法教训：本轮开头先把「615 字符 token 用错了」当作结论，随后统计发现 613 次成功用的正是同类 token、且长度 66 次刷新全是 615，**该判断当场推翻**。教训是：先看**成功样本**用什么，再判失败样本错在哪。
+
+#### 5.9.6 结论
+
+数据面的 407 是 **S4 的现场后果**，本地无解。与控制面无关，与证书无关，与 token 类型无关。
+
+在租户侧把 `d817dd` 之外的孤儿记录清掉、让 `d817dd` 重新获得 origin 绑定之前，数据面不会恢复。
+
+**运维处理**：21:40 用 `Stop-Service ZTNA-Client` 停掉服务，终止 407 重试风暴（停止后 `127.0.0.1:1080` 关闭、无残留进程）。恢复方式：
+
+```
+& 'C:\Program Files\open-cisco-zta\nssm.exe' start ZTNA-Client
+```
+
+服务是 `Automatic` 启动、`nssm` 托管，参数 `-c "C:\ProgramData\open-cisco-zta\config" run --proxy-only --force`。
 
 ### 5.5 续期路径值得对齐的点
 
@@ -788,6 +891,9 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
 | **证书 TPM 私钥签 challenge 也被拒** | `acme-renew`，CNG 容器 `942bacd4…`（§5.7.5） | **高**（实测） |
 | **`enrollment.json` 的 `cert_thumbprint` 指向一张已失踪的证书** | 全盘 grep + `certutil -store My` 均无 `bde4ab36…`；落盘的两张（`ed2633…` / `a2491960…`）是**不同的两张**证书，序列号与公钥均不同（§5.6.5） | **高**（可复核） |
 | **官方账本三元组闭合** | `duo_device_id`/`ztna_device_id`/`client_cert_alias` 与证书逐项一致（§5.7.4） | **高**（官方 JSON 原文） |
+| **数据面 407 源于 `device-origin-id=0`，控制面同时正常** | 同一进程同一证书下 posture 200 / ConfigSync 304 / CONNECT 407（§5.9.1） | **高**（实测） |
+| **重新认证可成功交换但 407 依旧** | token 交换 200，新 token 的 deviceid/dhaid 正确，originid 仍为 0（§5.9.2） | **高**（实测） |
+| **上一轮「615 字符 token 用错了类型」** | 613 次成功用的正是同类 token；66 次刷新长度全为 615，无变化 | **已作废**（§5.9.5） |
 | **官方从未续期过** | 官方 `enrollment.json` 的 `last_renewal_attempt_time = 0` | **高**（原文） |
 | **§5.6.4「下一步对齐账本」行动项** | 已被 §5.7 实测证伪 | **已撤回** |
 | `rejectedIdentifier` 的**最终**触发条件 | 客户端变量已穷尽，候选全部在服务端（S1/S2/S3） | **未确定**（§5.7.6） |
