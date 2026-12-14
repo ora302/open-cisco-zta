@@ -446,11 +446,19 @@ impl AcmeClient {
         ];
 
         let payload: &[u8] = body_bytes;
-        let (status, _headers, text) = self
+        let (status, resp_headers, text) = self
             .send_jws(chall_url, new_nonce_url, payload, &extra_headers)
             .await?;
 
         if !status.is_success() {
+            // The ACME problem document is one terse sentence. Any server-side
+            // hint about *which* identifier tripped it will be in a header, so
+            // dump them on the failure path rather than discarding them.
+            for (name, value) in resp_headers.iter() {
+                if let Ok(v) = value.to_str() {
+                    println!("  [resp header] {}: {}", name, v);
+                }
+            }
             if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(text.trim()) {
                 if let Ok(s) = String::from_utf8(raw) {
                     println!("  [ACME problem] {}", s);
