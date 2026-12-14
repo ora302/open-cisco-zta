@@ -76,11 +76,19 @@ fn retry_backoff(attempt: usize) -> Duration {
 }
 
 /// How long a `407`ed request is held while waiting for the supervisor to
-/// land a fresh token, from `ZTA_REPLAY_HOLD_SECS`. Defaults to 90s, which
-/// covers the observed full browser re-auth (~77s); unparseable values fall
-/// back to the default. `0` disables holding (fail fast as before).
+/// land a fresh token, from `ZTA_REPLAY_HOLD_SECS`. `0` disables holding (fail
+/// fast as before).
+///
+/// Defaults to 300s. The old 90s was derived from the cost of a browser leg,
+/// which is the wrong yardstick: the official client's `flow_log` shows a
+/// held request surviving **65s to 5 minutes** before the proxy finally let it
+/// through (e.g. rows 106-110 start at 23:53:19 and all end at 23:54:24 with a
+/// fresh 200 on the same connection). Giving up at 90s closed the tunnel just
+/// as authentication was converging, so every attempt looked like a failure and
+/// the next try had to start over. Waiting is cheap -- the user's request is
+/// stalled either way -- and the alternative is a guaranteed retry.
 fn replay_hold_timeout() -> Duration {
-    const DEFAULT_SECS: u64 = 90;
+    const DEFAULT_SECS: u64 = 300;
     match std::env::var("ZTA_REPLAY_HOLD_SECS") {
         Ok(v) => match v.trim().parse::<u64>() {
             Ok(secs) => Duration::from_secs(secs),
