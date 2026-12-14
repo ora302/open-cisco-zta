@@ -116,7 +116,7 @@ impl ReauthGate {
     }
 
     /// The proxy accepted the refreshed token: clear demand and backoff. The
-    /// caller re-arms the proactive timer from the new token's `exp`.
+    /// caller re-arms the proactive timer from the new token's session clock.
     pub(crate) fn on_success(&mut self, now: Instant) {
         self.demand = false;
         self.failures = 0;
@@ -173,12 +173,61 @@ pub(crate) fn time_until_expiry(token: &str, now: SystemTime, margin: Duration) 
     Some(remaining.saturating_sub(margin))
 }
 
-/// Read the current token off disk and compute the refresh delay from `exp`.
+/// The proxy session lives 24 hours from the moment it was authenticated.
+///
+/// `exp` is not that moment. The token we actually receive carries
+/// `exp` a year out (2027-12-14 for a session authenticated 2026-12-13) but
+/// `data.time-of-authn` at the true start. Measured on a live outage: last
+/// success 21:09:41, first 407 21:15:11, `time-of-authn` 21:14:03 the day
+/// before — 24h01m from the claim, while `exp` still showed 365 days.
+///
+/// Scheduling off `exp` therefore parked the refresh a year away and let a
+/// healthy-looking token die at the 24-hour mark with no 407 until a request
+/// happened to need the proxy.
+const SESSION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// When the session was authenticated, per the token's own claim.
+///
+/// Returns `None` when the claim is absent or unparseable, in which case the
+/// caller falls back to `exp` (still better than nothing) and the refresh ends
+/// up driven by the 407 itself.
+pub(crate) fn authenticated_at(token: &str) -> Option<SystemTime> {
+    let claims = crate::dataplane::proxy_auth::decode_jwt_payload(token)?;
+    // `data` is an object and the key contains hyphens, so it is not reachable
+    // through the plain `get` chain without quoting it.
+    let at = claims.get("data")?.get("time-of-authn")?.as_i64()?;
+    if at <= 0 {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(at as u64))
+}
+
+/// Seconds of session life left, from `time-of-authn` + 24h.
+///
+/// This is the figure the supervisor must schedule from. The margin is
+/// subtracted so the refresh lands *before* the cliff rather than on it.
+pub(crate) fn time_until_session_end(
+    token: &str,
+    now: SystemTime,
+    margin: Duration,
+) -> Option<Duration> {
+    let start = authenticated_at(token)?;
+    let deadline = start.checked_add(SESSION_LIFETIME)?;
+    let remaining = deadline.duration_since(now).ok()?;
+    Some(remaining.saturating_sub(margin))
+}
+
+/// Read the current token off disk and compute the refresh delay.
+///
+/// Prefers the session clock; falls back to `exp` only when the token carries
+/// no `time-of-authn`. Reading `exp` alone is what let the refresh slip a
+/// year into the future while the session was already hours from dying.
 fn scheduled_delay(base_dir: &Path, margin: Duration) -> Option<Duration> {
     let text = std::fs::read_to_string(base_dir.join(crate::dataplane::proxy_auth::TOKEN_FILE))
         .ok()?;
     let token = text.trim().trim_matches('"').trim();
-    time_until_expiry(token, SystemTime::now(), margin)
+    let now = SystemTime::now();
+    time_until_session_end(token, now, margin).or_else(|| time_until_expiry(token, now, margin))
 }
 
 fn disabled_by_env() -> bool {
@@ -261,19 +310,19 @@ pub fn spawn(base_dir: PathBuf) {
             }
             match run_once(&base_dir).await {
                 Ok(()) => {
-                    // The child wrote a fresh token; re-arm from its exp.
+                    // The child wrote a fresh token; re-arm from the session clock.
                     gate.on_success(Instant::now());
                     match scheduled_delay(&base_dir, margin) {
                         Some(delay) => {
                             gate.schedule_proactive(Instant::now(), delay);
                             tracing::info!(
-                                "auto re-auth finished; proxy token reloaded, next refresh in {:?} (exp-based){}",
+                                "auto re-auth finished; proxy token reloaded, next refresh in {:?} (session-age-based){}",
                                 delay,
                                 if proactive { " (proactive)" } else { "" }
                             );
                         }
                         None => tracing::info!(
-                            "auto re-auth finished; proxy token reloaded, no exp claim — refresh stays reactive"
+                            "auto re-auth finished; proxy token reloaded, no session age or exp — refresh stays reactive"
                         ),
                     }
                 }
@@ -723,5 +772,86 @@ mod tests {
     fn refresh_delay_none_without_exp_claim() {
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         assert_eq!(time_until_expiry("not-a-jwt", now, Duration::from_secs(60)), None);
+    }
+
+    /// Build an unsigned JWT with the given claims. Only the payload matters
+    /// to the decoders, which do not verify signatures.
+    fn jwt(payload: serde_json::Value) -> String {
+        use base64::Engine as _;
+        let enc = |v: &serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        format!(
+            "{}.{}.",
+            enc(&serde_json::json!({"alg": "none"})),
+            enc(&payload)
+        )
+    }
+
+    /// The live shape: `exp` a year out, `data.time-of-authn` the real start.
+    fn live_token(authn: u64) -> String {
+        jwt(serde_json::json!({
+            "exp": authn + 365 * 24 * 3600,
+            "iat": authn,
+            "data": { "time-of-authn": authn, "type-of-authn": "sso-oauth" },
+            "identity": { "zta-device-id": "1000000028d817dd" }
+        }))
+    }
+
+    #[test]
+    fn session_clock_beats_exp_for_scheduling() {
+        // 2026-12-13 21:14:03 UTC+8, the outage's actual time-of-authn.
+        let authn = 1_797_167_643u64;
+        let token = live_token(authn);
+        let start = std::time::UNIX_EPOCH + Duration::from_secs(authn);
+
+        // `exp` says a year. The session clock says 24h. If scheduling used
+        // `exp`, the refresh would be parked 365 days away and the session
+        // would die unnoticed at the 24-hour mark -- the bug this fixes.
+        let exp_based = time_until_expiry(&token, start, Duration::ZERO).unwrap();
+        assert!(exp_based > Duration::from_secs(364 * 24 * 3600));
+
+        let session_based = time_until_session_end(&token, start, Duration::ZERO).unwrap();
+        assert_eq!(session_based, SESSION_LIFETIME);
+
+        // One second before the cliff, one second of life remains.
+        let near = start + SESSION_LIFETIME - Duration::from_secs(1);
+        assert_eq!(
+            time_until_session_end(&token, near, Duration::ZERO).unwrap(),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn margin_is_subtracted_from_the_session_clock() {
+        let authn = 1_797_167_643u64;
+        let token = live_token(authn);
+        let start = std::time::UNIX_EPOCH + Duration::from_secs(authn);
+        let margin = Duration::from_secs(300);
+        let delay = time_until_session_end(&token, start, margin).unwrap();
+        assert_eq!(delay, SESSION_LIFETIME - margin);
+    }
+
+    #[test]
+    fn missing_session_claim_falls_back_to_none() {
+        // A token with `exp` but no `data.time-of-authn` must not be scheduled
+        // on the session clock; the caller then falls back to `exp`.
+        let token = jwt(serde_json::json!({"exp": 1_828_791_161i64}));
+        assert!(authenticated_at(&token).is_none());
+        assert!(time_until_session_end(
+            &token,
+            std::time::UNIX_EPOCH + Duration::from_secs(1_797_255_425),
+            Duration::ZERO
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn already_expired_session_yields_no_delay() {
+        let authn = 1_797_167_643u64;
+        let token = live_token(authn);
+        // Well past authn + 24h.
+        let late = std::time::UNIX_EPOCH + Duration::from_secs(authn + 100_000);
+        assert!(time_until_session_end(&token, late, Duration::ZERO).is_none());
     }
 }
