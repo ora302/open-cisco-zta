@@ -548,14 +548,19 @@ impl EnrollmentService {
             } else {
                 ""
             };
+            // The body is short and carries the actual reason; printing only the
+            // byte count makes a diagnosable refusal look opaque.
             tracing::error!(
-                "DHA init failed (HTTP {}, {} bytes)",
+                "DHA init failed (HTTP {}, {} bytes): {}",
                 status.as_u16(),
-                text.len()
+                text.len(),
+                text.chars().take(400).collect::<String>()
             );
             bail!(
-                "DHA registration rejected (HTTP {}, x-request-id: {request_id}){category}",
-                status.as_u16()
+                "DHA registration rejected (HTTP {}, x-request-id: {request_id}){category}\n\
+                 response body: {}",
+                status.as_u16(),
+                text.chars().take(400).collect::<String>()
             );
         }
 
