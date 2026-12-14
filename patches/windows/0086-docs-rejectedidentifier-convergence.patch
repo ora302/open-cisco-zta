@@ -1,0 +1,160 @@
+diff --git a/docs/official-client-acme-reverse.md b/docs/official-client-acme-reverse.md
+index 7fbeadc..3b01297 100644
+--- a/docs/official-client-acme-reverse.md
++++ b/docs/official-client-acme-reverse.md
+@@ -18,6 +18,18 @@
+ 
+ **对本项目的直接意义**：续期路径用的是**已经在证书库里的私钥**，不需要服务端新登记设备。这条路径与我们 `acme-renew` 的实现目标一致，值得逐字段对齐。
+ 
++### 0.1 2026-12-14 收敛后的状态
++
++三轮实测把 `rejectedIdentifier` 收敛到一句话：**CA 拒绝的是「出示的证书/账本，与它自己记录的设备，对不上」，而不是请求里的任何字段。**
++
++已经被排除的「请求侧」因素（全部实测）：
++
++- `x-zta-enrollment-id` 的三个候选值（`ztna_device_id` / DR GUID / 字面量）—— 返回一致
++- challenge 分支（`ztna-renew` / `ztna-jwt`）—— 两条都拒
++- 订单里的 identifiers —— 即使**全部换成服务端自己签发的 6 个值**，仍被拒（§5.6.2）
++
++因此下一步不再是调请求，而是**把本机的身份账本对齐**。当前已知的断点（§5.6.4）：`enrollment.json` 的设备 ID 是 `d817dd`，`done_jwt` 是 `eb9460`，且 `enrollment.json` 引用的证书 thumbprint 已不在磁盘上。
++
+ ---
+ 
+ ## 1. 二进制与提取
+@@ -120,7 +132,9 @@ AcmeEnroller::HandleChallenge   @ 0x7aafe0
+ 
+ 两个函数**都没有直接调用者**（全镜像 `call rel32` 扫描为空），都只被虚调用 —— 这与「由 `acme-client` 的 `RespondToChallengeHandler` 通过回调接口回调」一致。
+ 
+-**此处修正一条此前的错误说法**：`rejectedIdentifier`（`0xe87d04`）在 `.text` 里**没有任何立即数引用**（`push 0xE87D04` 在 4.4 MB 的 `.text` 中为零命中），整个镜像里唯一一个持有该地址的 4 字节是 `0xe88128`，而它在 `.rdata` 里是数据而非代码。所以「`0x7b1a8d` 处比较 `rejectedIdentifier`」是**跳转表推断的产物，不是实证**。文件的后半段（`0xe87a28` 起的 `SetCertificate` / `HandleRequestComplete` 那组字符串）与 `0x7b0ff0` 并不对齐，说明 zword 在 `slot_2` / `slot_4` 的边界推断上有偏差 —— 这两棵反编译树的**字符串与地址是可信的，函数归属不可尽信**。
++> **地址口径（2026-12-14 二次确认）**：本文所有 `0xe8xxxx` / `0xe5xxxx` 形如的地址是 **`ImageBase + RVA` 的完整 VA**，不是文件偏移。该镜像 `ImageBase=0x400000`，`.rdata` 覆盖 VA `0xe41000`–`0x1027eae`、文件偏移 `0x93f600` 起。把 VA 直接当文件偏移去读会读出界，从而误判「地址不在镜像内」。按 `VA - 0x400000 = RVA` 折算后，`0xe87d04 → "urn:ietf:params:acme:error:rejectedIdentifier"`、`0xe88170 → vtable` 均精确命中。
++
++**此处修正一条此前的错误说法**：`rejectedIdentifier`（`0xe87d04`）在 `.text` 里**没有任何立即数引用**（`push 0xE87D04` 在 9.7 MB 的 `.text`（VA `0x401000`–`0xd4018c`）中为零命中，按正确 VA 二次复核仍为 0），整个镜像里唯一一个持有该地址的 4 字节是 `0xe88128`，而它在 `.rdata` 里是数据而非代码。所以「`0x7b1a8d` 处比较 `rejectedIdentifier`」是**跳转表推断的产物，不是实证**。文件的后半段（`0xe87a28` 起的 `SetCertificate` / `HandleRequestComplete` 那组字符串）与 `0x7b0ff0` 并不对齐，说明 zword 在 `slot_2` / `slot_4` 的边界推断上有偏差 —— 这两棵反编译树的**字符串与地址是可信的，函数归属不可尽信**。
+ 
+ ### 3.1 三个阶段
+ 
+@@ -416,17 +430,81 @@ let ath = access_token.map(|tok| {
+ 
+ ### 5.4 `rejectedIdentifier` 的剩余假设（2026-12-14 收敛版）
+ 
+-已排除的见 §5.1 的排除表（9 类）与 §5.1.0.1 / §5.1.0.4。下面这三条是**没被排除、且能解释「order 通过、challenge 被拒」**的全部剩余可能，按可验证性排序：
++已排除的见 §5.1 的排除表（9 类）与 §5.1.0.1 / §5.1.0.4。原表三条假设，**H1 与 H2 已于 2026-12-14 实测，H3 被新的结构发现替代**（见 §5.6）：
+ 
+-| # | 假设 | 为什么仍成立 | 怎么验证（零成本优先） |
++| # | 假设 | 结论 | 证据 |
+ |---|---|---|---|
+-| H1 | **ACME 的 `x-zta-enrollment-id` 应为 `ztna_device_id` 而非 `module_device_id`** | 诱饵实验只证明服务端**不因该值不同而改变裁决**，没证明取对值会不会让它**放行**；而 §5.1.0.3.1 已证这是两本账 | 改一行：`acme_enrollment_id` 直接用 `device_id`（`ztna_device_id`），跑一次 ACME |
+-| H2 | **`dha_pub_key_hash` 绑定的不是 DPoP/CSR 密钥** | 我们此前只比对了 `dha_pub_key_hash` 与本地 DPoP jkt 相等，没比对它与**提交的 CSR 公钥**、与 `enroll_pub_key_hash` 的关系 | `identity-check` 里同时打印三者的 JWK thumbprint（`enroll_pub_key_hash` / `dha_pub_key_hash` / CSR pubkey / DPoP jkt），看是否 2:2 分裂 |
+-| H3 | **两本账在服务端指向不同设备（设备注册账 vs ACME 设备账从未被关联）** | `originId` 每次换、`module_device_id ≠ ztna_device_id` 从未被解释；官方之所以自洽，是因为它一条链路只走一本账 | 需要一条能拿到「服务端认为我这几台设备是什么关系」的只读接口，或等 12-09 后官方自然续期时抓包对照 |
++| H1 | ACME 的 `x-zta-enrollment-id` 应为 `ztna_device_id` 而非 `module_device_id` | **证伪**（但代码缺陷为真，已修） | 两个值各跑一次，均 `rejectedIdentifier`；`--challenge-type ztna-jwt` 亦被拒。见 §5.6.1 |
++| H2 | `dha_pub_key_hash` 绑定的不是 DPoP/CSR 密钥 | **证伪** | `identity-check` 四个 thumbprint 全表：`dha_pub_key_hash` 与 `dha_dpop_key.pem` 精确相等，`enroll_pub_key_hash` 与 `dpop_key.pem` 精确相等。见 §5.6.3 |
++| H3 | 两本账在服务端指向不同设备 | **仍成立，且已定位到本机哪两本账** | 本机存在两个配置目录，各自的 `done_jwt` 指向不同设备。见 §5.6.4 |
++
++**已验证无关**（不要重复做）：`x-zta-enrollment-id` 的值、`identifier` 内容与字段序、时钟偏移、`htu` 是否带 `:443`、请求形态（`application/jose+json`）、`dha_pub_key_hash` 与本地 DPoP jkt 是否一致、改 `certificate_expiration_time` 触发官方续期、ACME 层 DPoP proof 的构造（已字节级对齐官方）、**订单里的 identifiers 全部取自服务端自己签发的值**（§5.6.2）。
++
++### 5.6 2026-12-14 的两轮实测
++
++#### 5.6.1 H1：头不参与裁决，但代码确实取错了账本
+ 
+-**已验证无关**（不要重复做）：`x-zta-enrollment-id` 的值、`identifier` 内容与字段序、时钟偏移、`htu` 是否带 `:443`、请求形态（`application/jose+json`）、`dha_pub_key_hash` 与本地 DPoP jkt 是否一致、改 `certificate_expiration_time` 触发官方续期、ACME 层 DPoP proof 的构造（已字节级对齐官方）。
++改前 `acme_enrollment_id_from_dr_jwt()` 取 DR JWT 的 `module_device_key` GUID 当 `x-zta-enrollment-id`。实测同一台机器两个值：
++
++| `x-zta-enrollment-id` | 来源 | 结果 |
++|---|---|---|
++| `1000000028eb9460` | `done_jwt.ztna_device_id` | `400 rejectedIdentifier` |
++| `18511918-73b2-4bdb-ad78-d0eb6c7949a4` | `dr_jwt.module_device_key` 前缀 | `400 rejectedIdentifier` |
++
++两个都被拒，且 `--challenge-type ztna-jwt`（换 challenge 分支）同样被拒 —— 说明裁决发生在更上游，与这个头无关。**这是一个独立缺陷**：`ztna_device_id` 在 DR JWT 里根本不存在，原代码每次都在静默回落到 `device_id`。已拆函数修正（`acme_enrollment_id_from_done_jwt` / `module_device_id_from_dr_jwt`），`ZTA_ACME_ENROLLMENT_ID=guid` 保留旧行为供 A/B。
++
++#### 5.6.2 官方续期取 identifiers 的来源：JWT，不是证书
++
++这是本轮唯一新挖出的**客户端侧实现差异**。
++
++`ZtnaCertRenewalService` 的入口 `sub_535710`（0x535710）第一件事是查 JWT 里的 `identifiers` claim：
++
++```
++sub_45da20(esp - 0x2c, "identifiers" /* 0xe58914 */, 0xb);
++sub_79dfb0(esp - 0x4c, esp - 0x9c, esp - 0x2c, esp - 0x60);
++```
+ 
+-> **H1 优先**：它是唯一「改一行就能验」的，且直接来自 §5.1.0.3.1 的结构发现。
++claim 缺失才回退到证书的 legacy 字段推导（`0xe59ea0`，`Failed to extract ACME identifiers map from JWT, will derive it from legacy fields:`）。
++
++**我们一直是从证书 SAN 反推**，方向相反。两者会分叉：证书是签发时刻的快照，JWT 是活的账本。
++
++决定性实验：把 `done_jwt` 自己那 6 个 identifiers 通过 `ZTA_SAN_MAP_FILE` 注入续期订单（该开关原先只有 `acme`/`enroll` 支持，本轮为 `acme-renew` 补上），订单里 6 个值**全部是服务端亲自签发的**，authz 仍 `pending`，应答 challenge 仍 `400 rejectedIdentifier`。
++
++**结论：CA 校验的不是订单里的 identifier 集合，而是「认证密钥 ↔ 它自己的设备记录」这条绑定。**
++
++#### 5.6.3 四个密钥事实的全表（H2 证伪）
++
++RFC 7638 thumbprint，全部由 `identity-check` 直接打印：
++
++| 来源 | thumbprint | 对应本地密钥 |
++|---|---|---|
++| `done_jwt.enroll_pub_key_hash` | `z8Wee_FgTG3pa0qSSoK75xH5Xd5iciv5dOP6qObP960` | = `dpop_key.pem` ✅ |
++| `done_jwt.dha_pub_key_hash` | `8BLbufgsUfG1SLfqxV2Si-gS4kY5y9pFGi2SPIEG4SI` | = `dha_dpop_key.pem` ✅ |
++| `init_jwt.dha_pub_key_hash` | `a5oU2LMbP0HTfqB3oUiCxKV4QVcGddb78UqFBxXvzyY` | 另一把（ProgramData 目录的 DHA 密钥） |
++| `dr_jwt.enroll_pub_key_hash` | `z8Wee_…` | = `dpop_key.pem` ✅ |
++
++**`enroll_pub_key_hash` 在三份 JWT 里完全一致**，说明注册密钥从未变过；只有 `dha_pub_key_hash` 在不同目录之间有差异。因此「密钥绑定错」不成立 —— 每条 `done_jwt` 都精确绑定了**它自己那个目录里**的 DHA 密钥。
++
++#### 5.6.4 两个配置目录（H3 的具体形态）
++
++这台机器上同时存在两套完整身份，`ZTA_CONFIG_DIR` 决定读哪套：
++
++| | `%APPDATA%\open-cisco-zta`（`run` 默认） | `C:\ProgramData\open-cisco-zta\config` |
++|---|---|---|
++| `enrollment.json` | `ztna_device_id=1000000028d817dd`, `cert_thumbprint=bde4ab36…` | 同左 |
++| `dr_jwt.txt` | `module_device_id=1000000028eb9460` | `module_device_id=1000000028ea5b9c` |
++| `done_jwt.txt` | `ztna_device_id=1000000028eb9460` | **不存在** |
++| `dha_dpop_key.pem` | `8BLbuf…`（= done_jwt 所绑） | `a5oU2L…` |
++| 证书 | 磁盘上是 `official_leaf.pem`，SHA1 `ed2633…` | 同左 |
++
++两处不一致：
++
++1. **`enrollment.json` 记录的证书 thumbprint 是 `bde4ab36…`，磁盘上的证书是 `ed2633…`** —— 引用的证书已不在。
++2. **`enrollment.json` 的设备 ID `d817dd` 与 `done_jwt` 的 `eb9460` 不同**，而 `run` 续期用的是 `d817dd` 那张证书去签 `ztna-renew`。
++
++`identity-check` 对 AppData 的判定：`bearer key OK`、`registration key OK`、`device id MISMATCH`。
++
++> **一条方法论教训**：上一轮曾把 AppData 的 `done_jwt` 与 ProgramData 的证书、密钥混着比，得出「`done_jwt` 绑了已被替换的旧密钥」——**该结论作废**。跨目录比对不是比对。`identity-check` 现在会在表头打印它实际读的是哪个目录。
+ 
+ ### 5.5 续期路径值得对齐的点
+ 
+@@ -498,9 +576,15 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
+ | 具体 JWT claims 字段名 | — | **未取得** |
+ | iat 校验的容差阈值 | 只有错误文案 | **未取得** |
+ | **三套设备 ID 分属两本账** | `dr_jwt` / `done_jwt` 逐字段比对（§5.1.0.3.1） | **高**（JWT 原文可复核） |
+-| **`x-zta-enrollment-id` 不参与裁决** | 换 `d817dd` / `eb9460` 返回逐字节相同 | **高**（实测） |
+-| **`rejectedIdentifier` 在 `.text` 中无立即数引用** | 全 `.text` 4.4 MB `push imm32` 扫描为零命中 | **高**（可复算） |
+-| 两本账在服务端是否指向同一设备 | 无接口可查 | **未确定**（H3，§5.4） |
++| **`x-zta-enrollment-id` 不参与裁决** | 换 `d817dd` / `eb9460` / DR GUID 三个值，返回逐字节相同 | **高**（实测 3 次） |
++| **`rejectedIdentifier` 在 `.text` 中无立即数引用** | 全 `.text` 9.7 MB `push imm32` 扫描为零命中（按正确 VA 二次复核） | **高**（可复算） |
++| **官方续期的 identifiers 取自 JWT claim** | `sub_535710` 内 `"identifiers"` 查找 + `0xe59ea0` 回退分支 | **高**（反编译可见） |
++| **CA 校验的是密钥↔设备绑定，不是订单 identifier** | 注入 `done_jwt` 自身 6 个 identifiers，仍被拒（§5.6.2） | **高**（实测） |
++| **`dha_pub_key_hash` 精确等于本目录 DHA 密钥** | 四者 RFC 7638 thumbprint 全表（§5.6.3） | **高**（可复算） |
++| **本机存在两个配置目录且各自成账** | 两目录逐文件比对 + `ZTA_CONFIG_DIR` 分别跑 `identity-check` | **高** |
++| **`enrollment.json` 引用的证书已不在磁盘** | `cert_thumbprint=bde4ab36…` vs `official_leaf.pem` SHA1 `ed2633…` | **高** |
++| **上一轮「done_jwt 绑了已被替换的旧密钥」** | 跨目录比对产生的伪结论 | **已作废**（§5.6.4） |
++| `rejectedIdentifier` 的**最终**触发条件 | 已收敛到「证书/账本设备 ID 不一致」这一族，尚未定到单一字段 | **未确定**（H3，§5.4） |
+ 
+ ---
+ 
+@@ -517,7 +601,7 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
+ 
+ `partial` 只表示「部分指令未建模」，**不等于分析不出来**。真正的三个障碍及其绕行方式：
+ 
+-1. **字符串常量被折叠成裸地址** —— 伪代码里是 `*(uint32_t*)(x - 4) = 0xe87d04`，读不出语义。绕行：自己按 PE 段表（`.rdata` va `0xd41000` / file_off 9696768）解出 va→offset，把地址还原成字符串。这一步直接产出了 §3.2 的完整字符串表。
++1. **字符串常量被折叠成裸地址** —— 伪代码里是 `*(uint32_t*)(x - 4) = 0xe87d04`，读不出语义。绕行：自己按 PE 段表（`.rdata` va `0x941000` / file_off 9696768）解出 va→offset，把地址还原成字符串。注意这里出现的是 **`ImageBase+RVA` 的完整 VA**，需先减 `ImageBase=0x400000`。这一步直接产出了 §3.2 的完整字符串表。
+ 2. **调用参数被推断成 `?`** —— `sub_460740(v2, ?)` 这类，导致无法判断是在拼日志还是在做校验。绕行：用 `xrefs` 找字符串的**调用者**，再靠「日志函数必定出现在出错分支」这一模式反推控制流（本文件的阶段 A/B/C 划分就是这么得来的）。
+ 3. **i386 的 `thiscall` / 栈参数识别不稳，函数边界会错** —— 最典型的是 `slot_2` / `slot_4` 的归属：`0x7b0ff0` 被反编译出的后半段字符串（`SetCertificate` 那组）其实属于**另一个函数**。绕行：**永远用 vtable 和 `call rel32` 双重确认函数边界**（§3.0），不要相信 zword 给的函数名。
+ 
+@@ -525,6 +609,8 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
+ 
+ `HandleChallenge` 的 `analysis_status` 是 **partial**：1693 行中有 125 条指令未建模，335 个值未解析。所以上表标"中高"的项属于**语义可从字符串与调用结构推断，但未经动态验证**。
+ 
++**但「partial」不妨碍拿到确定结论。** 2026-12-14 用 zword 反编译 `sub_535710`（`ZtnaCertRenewalService` 取 ACME identifiers 的入口，426 行）就拿到了 §5.6.2 那条实现差异 —— 它同样是 `partial`，但 `"identifiers"` 这个 key 字符串（`0xe58914`）和它的查找调用点是完整可见的。**判断标准不是 status，而是「你需要的那个事实是否落在这棵树里」。**
++
+ **未做动态验证**（未在真实机器上运行官方客户端抓包）。若要确认 claims 字段与 payload 精确结构，需要在已安装官方客户端的机器上抓一次续期请求的完整报文。
+ 
+ ---
