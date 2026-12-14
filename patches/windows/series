@@ -92,3 +92,4 @@
 0093-dha-init-unused-signer.patch
 0094-docs-cert-thumbprint-provenance.patch
 0095-docs-dataplane-407-originid.patch
+0096-auto-reauth-session-clock-and-probe.patch

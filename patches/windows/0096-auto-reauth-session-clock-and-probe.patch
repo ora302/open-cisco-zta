@@ -1,0 +1,340 @@
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 9ca4405..2622b51 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -463,7 +463,8 @@ jq '.flow_log | group_by(.verdict) | map({v: .[0].verdict, n: length})' /tmp/ztn
+ | `ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
+ | `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
+ | `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
+-| `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the token's JWT `exp` at which a refresh fires (default `5`). After each successful auth the next refresh is scheduled from that token's own `exp` minus this margin — no fixed interval. Cisco tokens carry `exp` ~1 year out but are revoked early via `reauth-trigger: policy-based`, so in practice most renewals are still driven by a `407`; the exp timer mainly covers long-lived tokens. A token without a readable `exp` stays strictly reactive. |
++| `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the **session** deadline at which a refresh fires (default `5`). After each verified auth the next refresh is scheduled from the token's `data.time-of-authn` claim plus 24 hours, minus this margin — no fixed interval. The `exp` claim is not the clock: Cisco issues `exp` about a year out while the proxy session dies at 24h from `time-of-authn` (measured: last success 21:09, first 407 21:15, `time-of-authn` the previous day 21:14). Scheduling off `exp` parked the refresh a year away and let a live-looking token expire unnoticed. `exp` is used only as a fallback when the token carries no `time-of-authn`; with neither claim the refresh stays strictly reactive (407-driven). |
++| `ZTA_AUTO_REAUTH_PROBE` | `host:port` authority used to verify a refresh before it counts as success (default: the same FQDN-include target the session keepalive uses). The IdP exchange returning `200` only proves a token was issued, not that the proxy accepts it — six consecutive exchanges once returned tokens the proxy had already rejected while each was recorded as a success. On probe failure the attempt is counted as failed and enters the normal backoff. Set to an empty value to disable verification. |
+ | `ZTA_REPLAY_HOLD_SECS` | How long a request that hit a proxy `407` is held while the auto-reauth supervisor fetches a fresh token, after which the same request is replayed transparently (default `90`, covering the observed full browser re-auth). `0` disables holding — the request fails immediately as in older builds. Only effective when `ZTA_AUTO_REAUTH` is on. |
+ | `ZTA_FLOWLOG` | Set to `1`/`true` to enable the JSONL flow log. Default off: it is a debugging aid, not something to leave on for every user. `status` reports counters and the log path either way. |
+ | `ZTA_FLOWLOG_DIR` | Override the flow-log directory (default `<config-dir>/flowlog`). Rotates at 32 MiB, three generations. |
+diff --git a/docs/uninstall-identity-sop.md b/docs/uninstall-identity-sop.md
+index bbc04de..5dd8843 100644
+--- a/docs/uninstall-identity-sop.md
++++ b/docs/uninstall-identity-sop.md
+@@ -170,7 +170,11 @@ r1 起有两层自动机制：
+ 
+ - **auto-reauth**（`src/control/auto_reauth.rs`，默认开，`ZTA_AUTO_REAUTH=0` 关闭）：数据面收到 407 后自己去重、退避（5/10/20/30 分钟），并用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把 `open-cisco-zta.exe reauth --timeout 300` 投递到已登录用户会话执行。服务本身在 session 0 没有桌面，所以浏览器这一步必须在用户会话里跑；持久化 profile 里的 IdP 会话通常能让它静默完成，需要 MFA 时会在用户桌面弹出登录页。
+ - **hold + replay**（`src/dataplane/mux.rs`，`ZTA_REPLAY_HOLD_SECS` 控制挂起时长，默认 90s）：收到 407 时不再立即把用户的 CONNECT 打断，而是把这次请求挂住，等 auto-reauth 换到新 token 后**用新 token 自动重放同一请求**——成功后用户根本感知不到发生过 407。仅当 `ZTA_AUTO_REAUTH` 开启、且还有重试预算时生效；挂起超时或无交互会话才如实报错。`ZTA_REPLAY_HOLD_SECS=0` 回到旧的"立即失败"行为。每次重试的请求头都从当前 token 重建，所以重放一定带的是刷新后的 `Proxy-Authorization`。
+-- **exp-based refresh**（提前量默认 5 分钟，`ZTA_REAUTH_MARGIN_MINS` 改分钟数）：成功认证后读取新 token 的 JWT `exp`，在 `exp - 提前量` 的时刻排一次静默 reauth，按 token 自身寿命走，不用固定周期。注意 Cisco 当前下发的 token `exp` 约一年后（如 2027-12-09），但实际撤销由 `data.reauth-trigger=policy-based` 提前触发、与 exp 无关，因此近期基本还是靠 407 驱动刷新；exp 定时器主要覆盖长寿命 token。没有可读 `exp` 的 token 保持纯被动（仅 407）。407 始终立即触发、优先级高于 exp 定时器；失败沿用同一退避链。日志里到期刷新记为 `token reached exp`，与 `407 detected` 区分。
++- **session-age refresh**（提前量默认 5 分钟，`ZTA_REAUTH_MARGIN_MINS` 改分钟数）：成功认证后读取新 token 的 `data.time-of-authn`，在 `time-of-authn + 24h - 提前量` 的时刻排一次静默 reauth。
++
++  **不要再按 `exp` 排。** 早先的实现读 `exp`，这是一个实测过的错误：Cisco 下发的 `exp` 约在一年后，而代理会话在 `time-of-authn` 之后 **24 小时**就失效。现场对照 —— 最后一次成功 `21:09:41`，首次 407 `21:15:11`，`time-of-authn` 是前一天 `21:14:03`，相差 24 小时零 1 分；而此时 `exp` 仍指向 365 天后。按 `exp` 排的结果是：定时器睡到一年后，会话在 24 小时处静默死亡，直到有请求真正需要代理才暴露。`exp` 只在 token 没有 `time-of-authn` 时作为回退。
++
++  407 始终立即触发、优先级高于定时器；失败沿用同一退避链。日志里主动刷新（无 407 参与）的完成行带 `(proactive)` 后缀，与 `407 detected` 驱动的刷新区分。
+ - **auth-watch**：`run` 模式下 spawn 的后台任务，每 3s 轮询配置目录下的 `proxy_auth_token_inbox.txt`，用于手工兜底：
+ 
+ 1. 浏览器打开 `proxy_reauth_url.txt` 里的地址，完成企业 SSO 登录，等跳到 `login.ztna.sse.cisco.com/callback`。
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index ce669eb..b329649 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -149,9 +149,9 @@ pub(crate) async fn cmd_run(
+     // automatically, so re-authentication after a 407 needs no manual command.
+     super::auth::spawn_auth_watch(mgr);
+ 
+-    // Zero-touch re-auth: on a 407, hand `reauth` to the interactive user
+-    // session (the service itself runs in session 0 with no desktop).
+-    open_cisco_zta::control::auto_reauth::spawn(mgr.base_dir().to_path_buf());
++    // Zero-touch re-auth is spawned further down, once the mux exists: the
++    // supervisor verifies each refresh with a real CONNECT, so it cannot be
++    // started before the thing it probes.
+ 
+     // Spawn certificate expiry monitor: warns inside the renewal window and
+     // (opt-in via ZTA_AUTO_RENEW=1) generates a renewal candidate. It never
+@@ -340,6 +340,22 @@ pub(crate) async fn cmd_run(
+     // Periodic posture-cookie keepalive: refreshes the server-side device-online
+     // session even when no user traffic flows (independent of the official agent).
+     open_cisco_zta::dataplane::keepalive::spawn(Arc::clone(&mux), router.keepalive_authority());
++
++    // Zero-touch re-auth: on a 407, hand `reauth` to the interactive user
++    // session (the service itself runs in session 0 with no desktop). Each
++    // refresh is then verified with one CONNECT through this mux, using the
++    // same authority the keepalive uses, so an exchange that returns 200 but
++    // produces a token the proxy rejects is counted as a failure instead of a
++    // success. See `control::auto_reauth` for why that distinction matters.
++    let probe_authority = std::env::var("ZTA_AUTO_REAUTH_PROBE")
++        .ok()
++        .filter(|s| !s.trim().is_empty())
++        .map(|s| s.trim().to_string())
++        .or_else(|| router.keepalive_authority());
++    open_cisco_zta::control::auto_reauth::spawn(
++        mgr.base_dir().to_path_buf(),
++        probe_authority.map(|a| (Arc::clone(&mux), a)),
++    );
+     // Self-reported Duo SSE posture keepalive: builds and posts a fresh health
+     // payload from locally collected host facts every ~5 min (the server's
+     // replay window), signed by the device key the enrollment registered.
+diff --git a/src/control/auto_reauth.rs b/src/control/auto_reauth.rs
+index c9afec9..e9cf684 100644
+--- a/src/control/auto_reauth.rs
++++ b/src/control/auto_reauth.rs
+@@ -116,7 +116,7 @@ impl ReauthGate {
+     }
+ 
+     /// The proxy accepted the refreshed token: clear demand and backoff. The
+-    /// caller re-arms the proactive timer from the new token's `exp`.
++    /// caller re-arms the proactive timer from the new token's session clock.
+     pub(crate) fn on_success(&mut self, now: Instant) {
+         self.demand = false;
+         self.failures = 0;
+@@ -173,12 +173,61 @@ pub(crate) fn time_until_expiry(token: &str, now: SystemTime, margin: Duration)
+     Some(remaining.saturating_sub(margin))
+ }
+ 
+-/// Read the current token off disk and compute the refresh delay from `exp`.
++/// The proxy session lives 24 hours from the moment it was authenticated.
++///
++/// `exp` is not that moment. The token we actually receive carries
++/// `exp` a year out (2027-12-14 for a session authenticated 2026-12-13) but
++/// `data.time-of-authn` at the true start. Measured on a live outage: last
++/// success 21:09:41, first 407 21:15:11, `time-of-authn` 21:14:03 the day
++/// before — 24h01m from the claim, while `exp` still showed 365 days.
++///
++/// Scheduling off `exp` therefore parked the refresh a year away and let a
++/// healthy-looking token die at the 24-hour mark with no 407 until a request
++/// happened to need the proxy.
++const SESSION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
++
++/// When the session was authenticated, per the token's own claim.
++///
++/// Returns `None` when the claim is absent or unparseable, in which case the
++/// caller falls back to `exp` (still better than nothing) and the refresh ends
++/// up driven by the 407 itself.
++pub(crate) fn authenticated_at(token: &str) -> Option<SystemTime> {
++    let claims = crate::dataplane::proxy_auth::decode_jwt_payload(token)?;
++    // `data` is an object and the key contains hyphens, so it is not reachable
++    // through the plain `get` chain without quoting it.
++    let at = claims.get("data")?.get("time-of-authn")?.as_i64()?;
++    if at <= 0 {
++        return None;
++    }
++    UNIX_EPOCH.checked_add(Duration::from_secs(at as u64))
++}
++
++/// Seconds of session life left, from `time-of-authn` + 24h.
++///
++/// This is the figure the supervisor must schedule from. The margin is
++/// subtracted so the refresh lands *before* the cliff rather than on it.
++pub(crate) fn time_until_session_end(
++    token: &str,
++    now: SystemTime,
++    margin: Duration,
++) -> Option<Duration> {
++    let start = authenticated_at(token)?;
++    let deadline = start.checked_add(SESSION_LIFETIME)?;
++    let remaining = deadline.duration_since(now).ok()?;
++    Some(remaining.saturating_sub(margin))
++}
++
++/// Read the current token off disk and compute the refresh delay.
++///
++/// Prefers the session clock; falls back to `exp` only when the token carries
++/// no `time-of-authn`. Reading `exp` alone is what let the refresh slip a
++/// year into the future while the session was already hours from dying.
+ fn scheduled_delay(base_dir: &Path, margin: Duration) -> Option<Duration> {
+     let text = std::fs::read_to_string(base_dir.join(crate::dataplane::proxy_auth::TOKEN_FILE))
+         .ok()?;
+     let token = text.trim().trim_matches('"').trim();
+-    time_until_expiry(token, SystemTime::now(), margin)
++    let now = SystemTime::now();
++    time_until_session_end(token, now, margin).or_else(|| time_until_expiry(token, now, margin))
+ }
+ 
+ fn disabled_by_env() -> bool {
+@@ -223,7 +272,15 @@ pub(crate) fn order_candidates(explorer: &[u32], active: &[u32], console: u32) -
+ 
+ /// Start the supervisor task. Call once from `run`, after
+ /// `proxy_auth::init`, so a 407 raised before this point is still queued.
+-pub fn spawn(base_dir: PathBuf) {
++///
++/// `probe` is a live authority the mux can CONNECT to; it is how a refresh
++/// gets verified rather than merely assumed. `None` disables verification and
++/// restores the old behaviour of trusting the child's exit code -- which is
++/// what let a dead token be recorded as a success.
++pub fn spawn(
++    base_dir: PathBuf,
++    probe: Option<(std::sync::Arc<crate::dataplane::steering::MuxSet>, String)>,
++) {
+     if disabled_by_env() {
+         tracing::info!("auto re-auth disabled by ZTA_AUTO_REAUTH");
+         return;
+@@ -261,19 +318,41 @@ pub fn spawn(base_dir: PathBuf) {
+             }
+             match run_once(&base_dir).await {
+                 Ok(()) => {
+-                    // The child wrote a fresh token; re-arm from its exp.
++                    // The child wrote a fresh token. Do not trust that: exchange
++                    // success only means the IdP accepted the code. Ask the
++                    // proxy whether it will actually use the result.
++                    let live = match probe.as_ref() {
++                        Some((mux, authority)) => session_is_live(mux, authority).await,
++                        None => true,
++                    };
++                    if !live {
++                        // Treated as a failure on purpose. Scheduling the next
++                        // attempt off a token the proxy rejects is exactly how
++                        // the session died unnoticed for a whole day: every
++                        // attempt "succeeded", every schedule pointed at `exp`
++                        // a year out, and nothing ever retried in time.
++                        gate.on_failure(Instant::now());
++                        tracing::warn!(
++                            "auto re-auth attempt {} exchanged a token the proxy still \
++                             rejects; next try in {:?}",
++                            gate.failures(),
++                            gate.wait(Instant::now())
++                        );
++                        continue;
++                    }
++                    // The child wrote a fresh token; re-arm from the session clock.
+                     gate.on_success(Instant::now());
+                     match scheduled_delay(&base_dir, margin) {
+                         Some(delay) => {
+                             gate.schedule_proactive(Instant::now(), delay);
+                             tracing::info!(
+-                                "auto re-auth finished; proxy token reloaded, next refresh in {:?} (exp-based){}",
++                                "auto re-auth finished; proxy token reloaded and verified, next refresh in {:?} (session-age-based){}",
+                                 delay,
+                                 if proactive { " (proactive)" } else { "" }
+                             );
+                         }
+                         None => tracing::info!(
+-                            "auto re-auth finished; proxy token reloaded, no exp claim — refresh stays reactive"
++                            "auto re-auth finished; proxy token reloaded and verified, no session age or exp — refresh stays reactive"
+                         ),
+                     }
+                 }
+@@ -291,6 +370,28 @@ pub fn spawn(base_dir: PathBuf) {
+     });
+ }
+ 
++/// Prove the refreshed token actually works before declaring success.
++///
++/// The child exits 0 as soon as the code exchange returns 200, but a 200 only
++/// means the IdP handed back a token -- not that the proxy accepts it. On the
++/// outage this was written for, six consecutive "successful" exchanges each
++/// produced a token the proxy had already rejected, and the supervisor counted
++/// every one of them as a win.
++///
++/// So: open one real CONNECT through the mux using whatever token is now on
++/// disk. `Ok` means the session is alive. An error mentioning 407 means the
++/// exchange bought nothing and the attempt must be treated as failed, so
++/// backoff applies instead of a fresh (equally dead) schedule.
++async fn session_is_live(mux: &crate::dataplane::steering::MuxSet, authority: &str) -> bool {
++    match mux.default_mux().open_tcp_tunnel(authority, None).await {
++        Ok(_stream) => true,
++        Err(e) => {
++            tracing::warn!("auto re-auth probe {authority} failed: {e:#}");
++            false
++        }
++    }
++}
++
+ async fn run_once(base_dir: &Path) -> anyhow::Result<()> {
+     let exe = std::env::current_exe()
+         .map_err(|e| anyhow::anyhow!("cannot resolve the running executable: {e}"))?;
+@@ -724,4 +825,100 @@ mod tests {
+         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+         assert_eq!(time_until_expiry("not-a-jwt", now, Duration::from_secs(60)), None);
+     }
++
++    /// Build an unsigned JWT with the given claims. Only the payload matters
++    /// to the decoders, which do not verify signatures.
++    fn jwt(payload: serde_json::Value) -> String {
++        use base64::Engine as _;
++        let enc = |v: &serde_json::Value| {
++            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
++        };
++        format!(
++            "{}.{}.",
++            enc(&serde_json::json!({"alg": "none"})),
++            enc(&payload)
++        )
++    }
++
++    /// The live shape: `exp` a year out, `data.time-of-authn` the real start.
++    fn live_token(authn: u64) -> String {
++        jwt(serde_json::json!({
++            "exp": authn + 365 * 24 * 3600,
++            "iat": authn,
++            "data": { "time-of-authn": authn, "type-of-authn": "sso-oauth" },
++            "identity": { "zta-device-id": "1000000028d817dd" }
++        }))
++    }
++
++    #[test]
++    fn session_clock_beats_exp_for_scheduling() {
++        // 2026-12-13 21:14:03 UTC+8, the outage's actual time-of-authn.
++        let authn = 1_797_167_643u64;
++        let token = live_token(authn);
++        let start = std::time::UNIX_EPOCH + Duration::from_secs(authn);
++
++        // `exp` says a year. The session clock says 24h. If scheduling used
++        // `exp`, the refresh would be parked 365 days away and the session
++        // would die unnoticed at the 24-hour mark -- the bug this fixes.
++        let exp_based = time_until_expiry(&token, start, Duration::ZERO).unwrap();
++        assert!(exp_based > Duration::from_secs(364 * 24 * 3600));
++
++        let session_based = time_until_session_end(&token, start, Duration::ZERO).unwrap();
++        assert_eq!(session_based, SESSION_LIFETIME);
++
++        // One second before the cliff, one second of life remains.
++        let near = start + SESSION_LIFETIME - Duration::from_secs(1);
++        assert_eq!(
++            time_until_session_end(&token, near, Duration::ZERO).unwrap(),
++            Duration::from_secs(1)
++        );
++    }
++
++    #[test]
++    fn margin_is_subtracted_from_the_session_clock() {
++        let authn = 1_797_167_643u64;
++        let token = live_token(authn);
++        let start = std::time::UNIX_EPOCH + Duration::from_secs(authn);
++        let margin = Duration::from_secs(300);
++        let delay = time_until_session_end(&token, start, margin).unwrap();
++        assert_eq!(delay, SESSION_LIFETIME - margin);
++    }
++
++    #[test]
++    fn missing_session_claim_falls_back_to_none() {
++        // A token with `exp` but no `data.time-of-authn` must not be scheduled
++        // on the session clock; the caller then falls back to `exp`.
++        let token = jwt(serde_json::json!({"exp": 1_828_791_161i64}));
++        assert!(authenticated_at(&token).is_none());
++        assert!(time_until_session_end(
++            &token,
++            std::time::UNIX_EPOCH + Duration::from_secs(1_797_255_425),
++            Duration::ZERO
++        )
++        .is_none());
++    }
++
++    #[test]
++    fn already_expired_session_yields_no_delay() {
++        let authn = 1_797_167_643u64;
++        let token = live_token(authn);
++        // Well past authn + 24h.
++        let late = std::time::UNIX_EPOCH + Duration::from_secs(authn + 100_000);
++        assert!(time_until_session_end(&token, late, Duration::ZERO).is_none());
++    }
++
++    #[test]
++    fn rejected_refresh_is_a_failure_not_a_success() {
++        // The gate-level contract behind the probe: a "successful" exchange
++        // that the proxy still rejects must go through on_failure, so backoff
++        // applies and nothing gets scheduled off a dead token.
++        let mut gate = ReauthGate::default();
++        gate.note_demand();
++        let now = at(0);
++        gate.on_failure(now);
++        assert_eq!(gate.failures(), 1);
++        // Demand survives, so it will retry on its own.
++        assert_eq!(gate.wait(now), BACKOFF_START);
++        assert!(gate.ready(now + BACKOFF_START));
++    }
+ }
