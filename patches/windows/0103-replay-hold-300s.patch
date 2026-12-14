@@ -1,0 +1,57 @@
+From 7f3b2f56563139d2f1e0a642a5072632e43568d2 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Tue, 15 Dec 2026 01:19:26 +0800
+Subject: [PATCH] fix: hold a 407ed request for 300s, matching the official
+ client
+
+The 90s hold was derived from the cost of a browser leg (~77s), which is
+the wrong yardstick. The official client's `flow_log` shows a held request
+surviving far longer: rows 106-110 start at 23:53:19 with a 407 and all end
+at 23:54:24 with a fresh 200 on the same connection -- 65 seconds -- and
+the longest wait in that burst is over five minutes. The proxy converges
+on its own schedule, not ours.
+
+Giving up at 90s closed the tunnel exactly while authentication was still
+converging, so the attempt looked like a failure, the caller saw
+`no refreshed token within 90s`, and the next try had to begin again from
+nothing. That is the shape of the loop: not a rejected token, but a token
+that never got time to become acceptable.
+
+Waiting is nearly free. The user's request is stalled either way; the only
+choice is whether it stalls until it can succeed or stalls and then fails.
+
+`ZTA_REPLAY_HOLD_SECS` still overrides, and `0` still disables holding.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/dataplane/mux.rs | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 18a3eb3..dfaed5a 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -76,11 +76,19 @@ fn retry_backoff(attempt: usize) -> Duration {
+ }
+ 
+ /// How long a `407`ed request is held while waiting for the supervisor to
+-/// land a fresh token, from `ZTA_REPLAY_HOLD_SECS`. Defaults to 90s, which
+-/// covers the observed full browser re-auth (~77s); unparseable values fall
+-/// back to the default. `0` disables holding (fail fast as before).
++/// land a fresh token, from `ZTA_REPLAY_HOLD_SECS`. `0` disables holding (fail
++/// fast as before).
++///
++/// Defaults to 300s. The old 90s was derived from the cost of a browser leg,
++/// which is the wrong yardstick: the official client's `flow_log` shows a
++/// held request surviving **65s to 5 minutes** before the proxy finally let it
++/// through (e.g. rows 106-110 start at 23:53:19 and all end at 23:54:24 with a
++/// fresh 200 on the same connection). Giving up at 90s closed the tunnel just
++/// as authentication was converging, so every attempt looked like a failure and
++/// the next try had to start over. Waiting is cheap -- the user's request is
++/// stalled either way -- and the alternative is a guaranteed retry.
+ fn replay_hold_timeout() -> Duration {
+-    const DEFAULT_SECS: u64 = 90;
++    const DEFAULT_SECS: u64 = 300;
+     match std::env::var("ZTA_REPLAY_HOLD_SECS") {
+         Ok(v) => match v.trim().parse::<u64>() {
+             Ok(secs) => Duration::from_secs(secs),
