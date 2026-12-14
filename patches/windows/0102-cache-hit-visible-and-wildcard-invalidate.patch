@@ -1,0 +1,234 @@
+From e77a997009bab1f25e8743b74c6b1c0beebf6b7b Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Tue, 15 Dec 2026 01:09:12 +0800
+Subject: [PATCH] fix: make a cache hit visible, and invalidate the wildcard
+ entry too
+
+Two defects that together made the cache look like it worked while it
+could not.
+
+**A hit was logged at `debug`.** The service runs at `info`, so a working
+lookup and a stubbed-out one were indistinguishable in the log. Whether the
+cache actually served a request is the single fact that says this
+mechanism is alive; it belongs at `info`.
+
+**`invalidate` removed the wrong key.** Tokens minted by the exchange are
+stored under the wildcard resource (`scope|*`) because the exchange never
+learns which CONNECT the token was for, and `get` falls back to that
+entry. Invalidating only the exact `(scope, resource)` key therefore left
+the rejected token reachable: the next CONNECT for the same host found it
+again through the fallback, replayed it, and drew the same 407. The cache
+was *causing* the loop it exists to break.
+
+`invalidate` now takes the token that was actually rejected and removes
+the wildcard entry only when it holds that exact token. The wildcard is
+shared by every resource, so dropping it on a different token would throw
+away a good credential for every other host. When the caller cannot say
+which token was sent (`None`), the exact key still goes -- it is scoped to
+this resource anyway -- and the wildcard is left alone rather than guessed
+at.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/dataplane/mux.rs         | 17 ++++++-
+ src/dataplane/proxy_auth.rs  |  8 ++-
+ src/dataplane/token_cache.rs | 96 ++++++++++++++++++++++++++++++------
+ 3 files changed, 101 insertions(+), 20 deletions(-)
+
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 47d05b2..18a3eb3 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -800,7 +800,16 @@ impl Http2MuxTransport {
+         if let Some(tok) = crate::dataplane::token_cache::get(CACHED_SCOPE, authority) {
+             if let Ok(v) = http::HeaderValue::from_str(&format!("Bearer {tok}")) {
+                 headers.insert(http::header::PROXY_AUTHORIZATION, v);
+-                tracing::debug!("token cache hit for {} (cached token)", authority);
++                // `info`, not `debug`: whether the cache actually served a
++                // request is the single fact that tells an operator whether
++                // this whole mechanism is working. At `debug` it is invisible
++                // under the default `info` filter, which is how a stubbed-out
++                // lookup would look identical to a working one.
++                tracing::info!(
++                    "token cache hit for {} (cached token, {} chars)",
++                    authority,
++                    tok.len()
++                );
+             }
+         }
+         // Echo proxy-issued cookies (e.g. `posture-cookie`) back to the proxy,
+@@ -1007,7 +1016,11 @@ impl Http2MuxTransport {
+                 // Capture the token the proxy just rejected before the
+                 // supervisor overwrites it, then trigger re-auth.
+                 let rejected = crate::dataplane::proxy_auth::current();
+-                crate::dataplane::proxy_auth::handle_challenge(response.headers(), authority);
++                crate::dataplane::proxy_auth::handle_challenge(
++                    response.headers(),
++                    authority,
++                    rejected.as_deref(),
++                );
+                 // Hold the user's request instead of failing it: wait for the
+                 // supervisor to land a fresh token, then replay on the next
+                 // attempt (the request closure rebuilds headers from the new
+diff --git a/src/dataplane/proxy_auth.rs b/src/dataplane/proxy_auth.rs
+index e04d415..e0eb57b 100644
+--- a/src/dataplane/proxy_auth.rs
++++ b/src/dataplane/proxy_auth.rs
+@@ -704,7 +704,11 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
+ /// half of the token-cache key, so it must be passed in rather than guessed:
+ /// the challenge only sometimes carries `resource=`, and two hosts behind the
+ /// same scope must not invalidate each other's entries.
+-pub fn handle_challenge(headers: &HeaderMap, authority: &str) {
++///
++/// `rejected` is the token the failed attempt actually carried. It is needed to
++/// decide whether the shared wildcard entry is implicated; see
++/// `token_cache::invalidate`.
++pub fn handle_challenge(headers: &HeaderMap, authority: &str, rejected: Option<&str>) {
+     let mut challenge = String::new();
+     for v in headers.get_all(http::header::PROXY_AUTHENTICATE) {
+         if let Ok(s) = v.to_str() {
+@@ -723,7 +727,7 @@ pub fn handle_challenge(headers: &HeaderMap, authority: &str) {
+     if let Some(dir) = BASE_DIR.get() {
+         if let Some(scope) = scope_from_challenge(&challenge) {
+             let resource = resource_from_challenge(&challenge).unwrap_or(authority);
+-            crate::dataplane::token_cache::invalidate(dir, scope, resource);
++            crate::dataplane::token_cache::invalidate(dir, scope, resource, rejected);
+         }
+     }
+     // Persist the raw challenge too: it carries `tokenurl` and `callbackurl`
+diff --git a/src/dataplane/token_cache.rs b/src/dataplane/token_cache.rs
+index 5b09dca..8220f43 100644
+--- a/src/dataplane/token_cache.rs
++++ b/src/dataplane/token_cache.rs
+@@ -200,16 +200,43 @@ pub fn put(base_dir: &Path, scope: &str, resource: &str, token: &str, expires_in
+     persist(base_dir);
+ }
+ 
+-/// Drop one entry. Called when the proxy rejects the token despite the cache
+-/// claiming it was valid: the entry is wrong, not merely stale.
+-pub fn invalidate(base_dir: &Path, scope: &str, resource: &str) {
+-    let key = key_for(scope, resource);
+-    let removed = match cache().write() {
+-        Ok(mut w) => w.entries.remove(&key).is_some(),
+-        Err(_) => false,
+-    };
+-    if removed {
+-        tracing::info!("invalidated cached token for scope {} resource {}", scope, resource);
++/// Drop entries that hold a token the proxy has just rejected.
++///
++/// Both the exact `(scope, resource)` entry and the wildcard one are checked,
++/// because `get` falls back to the wildcard: removing only the exact key would
++/// leave the rejected token reachable, and the next CONNECT would replay it and
++/// draw the same 407. That is a loop the cache would otherwise *cause*.
++///
++/// The wildcard entry is shared by every resource, so it is only removed when
++/// it actually holds the rejected token. A `rejected` of `None` means the caller
++/// could not tell which token was sent; then the exact key goes regardless (it
++/// is scoped to this resource anyway) and the wildcard is left alone, since
++/// guessing here would throw away a good token for every other host.
++pub fn invalidate(base_dir: &Path, scope: &str, resource: &str, rejected: Option<&str>) {
++    let mut removed = Vec::new();
++    if let Ok(mut w) = cache().write() {
++        let exact = key_for(scope, resource);
++        if w.entries.remove(&exact).is_some() {
++            removed.push(exact);
++        }
++        let wildcard = key_for(scope, "");
++        let hit = match (rejected, w.entries.get(&wildcard)) {
++            (Some(bad), Some(entry)) => entry.access_token == bad,
++            // No idea which token was rejected: a wildcard entry is only
++            // suspect if there is no exact entry to blame instead.
++            (None, Some(_)) => removed.is_empty(),
++            _ => false,
++        };
++        if hit && w.entries.remove(&wildcard).is_some() {
++            removed.push(wildcard);
++        }
++    }
++    if !removed.is_empty() {
++        tracing::info!(
++            "invalidated cached token for {} (entries: {})",
++            resource,
++            removed.join(", ")
++        );
+         persist(base_dir);
+     }
+ }
+@@ -311,7 +338,7 @@ mod tests {
+         let scope = "inv-scope";
+         put(&dir, scope, "keep:1", "tok-keep", 3600);
+         put(&dir, scope, "drop:1", "tok-drop", 3600);
+-        invalidate(&dir, scope, "drop:1");
++        invalidate(&dir, scope, "drop:1", Some("tok-drop"));
+         assert!(get(scope, "drop:1").is_none(), "invalidated entry must be gone");
+         assert_eq!(
+             get(scope, "keep:1").as_deref(),
+@@ -320,6 +347,43 @@ mod tests {
+         );
+     }
+ 
++    /// The bug this guards: `get` falls back to the wildcard entry, so removing
++    /// only the exact key leaves the rejected token reachable and the next
++    /// CONNECT replays it into the same 407. The cache would then be *causing*
++    /// the loop it exists to break.
++    #[test]
++    fn invalidating_removes_the_wildcard_that_holds_the_rejected_token() {
++        let dir = temp_dir("invalidate-wildcard-hit");
++        let scope = "inv-wc-hit";
++        put(&dir, scope, "", "tok-bad", 3600);
++        // A request for some host finds it through the wildcard fallback.
++        assert_eq!(get(scope, "host:22").as_deref(), Some("tok-bad"));
++
++        invalidate(&dir, scope, "host:22", Some("tok-bad"));
++        assert!(
++            get(scope, "host:22").is_none(),
++            "the rejected token must not survive behind the wildcard"
++        );
++    }
++
++    /// The wildcard is shared, so it must only be dropped when it actually
++    /// holds the rejected token. A different token there is still good and
++    /// throwing it away would force a needless re-auth for every host.
++    #[test]
++    fn invalidating_spares_a_wildcard_holding_a_different_token() {
++        let dir = temp_dir("invalidate-wildcard-spare");
++        let scope = "inv-wc-spare";
++        put(&dir, scope, "", "tok-good", 3600);
++        put(&dir, scope, "bad:22", "tok-bad", 3600);
++
++        invalidate(&dir, scope, "bad:22", Some("tok-bad"));
++        assert_eq!(
++            get(scope, "other:22").as_deref(),
++            Some("tok-good"),
++            "an unrelated token in the wildcard must not be collateral"
++        );
++    }
++
+     /// Entries must survive a restart, otherwise every new process starts with
+     /// a full browser authentication on its first CONNECT.
+     #[test]
+@@ -382,19 +446,19 @@ mod tests {
+         );
+     }
+ 
+-    /// Invalidating an exact key must not take the wildcard with it: a single
+-    /// rejected host must not force a re-auth for every other host.
++    /// Invalidating an exact key must not take an unrelated wildcard with it: a
++    /// single rejected host must not force a re-auth for every other host.
+     #[test]
+-    fn invalidating_an_exact_entry_leaves_the_wildcard() {
++    fn invalidating_an_exact_entry_leaves_an_unrelated_wildcard() {
+         let dir = temp_dir("invalidate-wildcard");
+         let scope = "inv-wc-scope";
+         put(&dir, scope, "", "tok-wildcard", 3600);
+         put(&dir, scope, "rejected:443", "tok-bad", 3600);
+-        invalidate(&dir, scope, "rejected:443");
++        invalidate(&dir, scope, "rejected:443", Some("tok-bad"));
+         assert_eq!(
+             get(scope, "rejected:443").as_deref(),
+             Some("tok-wildcard"),
+-            "the rejected host should fall back, not go dark"
++            "the rejected host should fall back to the still-valid wildcard"
+         );
+     }
+ }
