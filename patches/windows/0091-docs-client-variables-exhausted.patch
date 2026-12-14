@@ -1,0 +1,182 @@
+From 304add6b2cfba92df3d65fc012973124a7b1fbeb Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 14 Dec 2026 15:24:07 +0800
+Subject: [PATCH] docs: record the afternoons A/B round, where every
+ client-side variable ran out
+
+The dhaEnrollInit DPoP error was a cookie-name mistake, not a protocol
+one. With that fixed the ledgers are coherent and still rejected -- and
+so is the identifier set the CA itself issued a certificate for. Adds
+the certificate-store cross-check and the official client ledger that
+closes the three-way binding, and retracts the 'align the ledgers'
+action item that this round disproved.
+---
+ docs/official-client-acme-reverse.md | 125 +++++++++++++++++++++++++--
+ 1 file changed, 118 insertions(+), 7 deletions(-)
+
+diff --git a/docs/official-client-acme-reverse.md b/docs/official-client-acme-reverse.md
+index 3b01297..aa28b29 100644
+--- a/docs/official-client-acme-reverse.md
++++ b/docs/official-client-acme-reverse.md
+@@ -20,15 +20,20 @@
+ 
+ ### 0.1 2026-12-14 收敛后的状态
+ 
+-三轮实测把 `rejectedIdentifier` 收敛到一句话：**CA 拒绝的是「出示的证书/账本，与它自己记录的设备，对不上」，而不是请求里的任何字段。**
++四轮实测把 `rejectedIdentifier` 收敛到一句话：**CA 拒绝的是「出示的证书/账本，与它自己记录的设备，对不上」，而不是请求里的任何字段。**
++
++注意这句话的含义在 2026-12-14 下午被**再次收紧**：不是「我们出示的账本不对」，而是**「客户端侧不存在能改对的账本」**。见 §5.7。
+ 
+ 已经被排除的「请求侧」因素（全部实测）：
+ 
+-- `x-zta-enrollment-id` 的三个候选值（`ztna_device_id` / DR GUID / 字面量）—— 返回一致
++- `x-zta-enrollment-id` 的全部候选值（`ztna_device_id` / DR GUID / 字面量）—— 返回一致
+ - challenge 分支（`ztna-renew` / `ztna-jwt`）—— 两条都拒
+-- 订单里的 identifiers —— 即使**全部换成服务端自己签发的 6 个值**，仍被拒（§5.6.2）
++- 订单里的 identifiers —— 即使**全部换成服务端自己签发的值**，仍被拒（§5.6.2）
++- 订单里的 identifiers —— 即使**换成 CA 已真实签发过的那一组**（`d817dd` 组），仍被拒（§5.7.2 D 组）
++- challenge DPoP 的 `body_hash` 有无 —— 逐字节相同（§5.7.2 B 组）
++- DPoP 签名密钥 —— `dha_dpop_key.pem` 与证书 TPM 私钥**都试过**，都拒（§5.7.5）
+ 
+-因此下一步不再是调请求，而是**把本机的身份账本对齐**。当前已知的断点（§5.6.4）：`enrollment.json` 的设备 ID 是 `d817dd`，`done_jwt` 是 `eb9460`，且 `enrollment.json` 引用的证书 thumbprint 已不在磁盘上。
++**§5.6.4 里「下一步把本机身份账本对齐」这一行动项已被证伪并撤回**：账本对齐后（全新 `done_jwt`、`deviceid` 与 DHA 账本自洽、`dha_pub_key_hash` 与本地密钥精确匹配），仍然 `rejectedIdentifier`。原因见 §5.7.6 —— 剩下的候选全在服务端，客户端无法修。
+ 
+ ---
+ 
+@@ -436,9 +441,9 @@ let ath = access_token.map(|tok| {
+ |---|---|---|---|
+ | H1 | ACME 的 `x-zta-enrollment-id` 应为 `ztna_device_id` 而非 `module_device_id` | **证伪**（但代码缺陷为真，已修） | 两个值各跑一次，均 `rejectedIdentifier`；`--challenge-type ztna-jwt` 亦被拒。见 §5.6.1 |
+ | H2 | `dha_pub_key_hash` 绑定的不是 DPoP/CSR 密钥 | **证伪** | `identity-check` 四个 thumbprint 全表：`dha_pub_key_hash` 与 `dha_dpop_key.pem` 精确相等，`enroll_pub_key_hash` 与 `dpop_key.pem` 精确相等。见 §5.6.3 |
+-| H3 | 两本账在服务端指向不同设备 | **仍成立，且已定位到本机哪两本账** | 本机存在两个配置目录，各自的 `done_jwt` 指向不同设备。见 §5.6.4 |
++| H3 | 两本账在服务端指向不同设备 | **曾成立，已失效** | 本机曾存在两个配置目录。2026-12-14 下午完成重注册（§5.7.1）后账本已自洽，仍被拒 —— 对齐账本**不能**解决问题 |
+ 
+-**已验证无关**（不要重复做）：`x-zta-enrollment-id` 的值、`identifier` 内容与字段序、时钟偏移、`htu` 是否带 `:443`、请求形态（`application/jose+json`）、`dha_pub_key_hash` 与本地 DPoP jkt 是否一致、改 `certificate_expiration_time` 触发官方续期、ACME 层 DPoP proof 的构造（已字节级对齐官方）、**订单里的 identifiers 全部取自服务端自己签发的值**（§5.6.2）。
++**已验证无关**（不要重复做）：`x-zta-enrollment-id` 的值、`identifier` 内容与字段序、时钟偏移、`htu` 是否带 `:443`、请求形态（`application/jose+json`）、`dha_pub_key_hash` 与本地 DPoP jkt 是否一致、改 `certificate_expiration_time` 触发官方续期、ACME 层 DPoP proof 的构造（已字节级对齐官方）、**订单里的 identifiers 全部取自服务端自己签发的值**（§5.6.2）、**订单 identifiers 用 CA 已签发过的那一组**（§5.7.2）、**challenge 的 `body_hash` 有无**（§5.7.2）、**DPoP 改用证书 TPM 私钥**（§5.7.5）、**认证 cookie 类型**（§5.7.1）。
+ 
+ ### 5.6 2026-12-14 的两轮实测
+ 
+@@ -506,6 +511,103 @@ RFC 7638 thumbprint，全部由 `identity-check` 直接打印：
+ 
+ > **一条方法论教训**：上一轮曾把 AppData 的 `done_jwt` 与 ProgramData 的证书、密钥混着比，得出「`done_jwt` 绑了已被替换的旧密钥」——**该结论作废**。跨目录比对不是比对。`identity-check` 现在会在表头打印它实际读的是哪个目录。
+ 
++### 5.7 2026-12-14 下午：客户端变量全部试尽，CA 侧仍无解
++
++这一轮把「客户端还能改什么」这个问题彻底问穷了。结论先写：**在客户端侧，我们没有任何未试的变量了。**
++
++#### 5.7.1 `dhaEnrollInit` 的 `error in DPOP processing` 已解决
++
++长期卡住的报错根因是**用错了 cookie**：`AUTHCODE_SSO_JWT`（`login.ztna.sse.cisco.com` 的授权码流转 cookie）不是 `dha-init` 要的凭据，正确名字是 `elb-sso-jwt`（`src/commands/enrollment.rs:217` 的交互提示原文）。用 `AutoCookieCapture`（`src/control/browser.rs:190`，CDP `Network.getAllCookies`）抓到正确 cookie 后：
++
++```
++DHA Registration      : OK (ZTNA Device ID: 1000000028ebd2e1)
++Duo Device Registration: OK (direct)
++DHA Enrollment Done   : OK (done-jwt saved, exp 1h)
++```
++
++一步过。**这个报错与 DPoP 构造无关，是凭据类型错误。**
++
++顺带修掉一个真缺陷：抓到的 token 原本只在 `register_device` 成功后才落盘（原 `enrollment.rs` 第 309 行），而 `check_identity_coherence` 在其之前 bail，导致一个「只能靠真人过 SSO 换、60 分钟过期」的一次性资产被丢弃，逼操作者重登才能到达同一个拒绝。已改为解出即写。
++
++修复后重跑，done JWT 全新签发，`originid` 从 `686527584` 变为 `686543585`，`dhaid` 换为 `0bab7cc13bf04d3d838b214343dbdf6a` —— 服务端确实按新身份重签了。
++
++#### 5.7.2 五组 A/B：客户端变量逐一排除
++
++全部使用当轮新鲜签发的 `done_jwt`（`ztna_device_id = 1000000028ebd2e1`）：
++
++| # | 变量 | 取值 | 结果 |
++|---|---|---|---|
++| A | challenge DPoP 的 `body_hash` | 不带 | `rejectedIdentifier` |
++| B | 同上 | 带（`{}` 的 SHA-256，RFC 9449 §4.2） | **逐字节相同** |
++| C | `x-zta-enrollment-id` | 服务端签发的 device id | `rejectedIdentifier` |
++| D | 订单 6 个 identifier | **来自那张真实签发成功的证书** | `rejectedIdentifier` |
++| E | 响应头 | 全量 dump | 仅 CloudFront/API Gateway 常规头，无诊断信息 |
++
++D 组的价值最高：`d817dd` / `c14b1bea…` / `685250525` 这一组是 CA 在 2026-12-06 **亲自签发过证书**的组合（`official_leaf.pem`，SHA1 `ed2633…`），照抄进订单仍然被拒。**这把「identifier 值不对」这个假设彻底钉死。**
++
++E 组说明服务端不打算告诉我们原因：`x-amzn-requestid` 可追溯，但响应体只有一句 `The server will not issue certificates for the identifier`。
++
++#### 5.7.3 证书库交叉验证（原假设 ③）
++
++`LocalMachine\MY` 里只有一张 ZTNA 证书：
++
++| 字段 | 值 |
++|---|---|
++| Subject | `CN=urn:cisco:sse:ztna:deviceid:1000000028d817dd` |
++| SHA1 | `a2491960e93263816259c3c46eadf4ea54ecce20` |
++| 有效期 | 2026-12-07 10:50 → 2027-01-11 10:50 |
++| 密钥 | **TPM**（`Microsoft Platform Crypto Provider`，容器 `942bacd46d9aafeba20c69f3050fbbc7558e327c`，私钥不可导出） |
++| SAN | `dhaid:c14b1bea…` / `deviceid:d817dd` / `originid:685250525` |
++
++而 `enrollment.json` 里的 `cert_thumbprint = bde4ab36…` **在证书库和磁盘上都不存在**，是一个幽灵值。真实存在的只有 `ed2633…`（磁盘 `official_leaf.pem`）与 `a2491960…`（证书库，两者是同一张证书：`ed2633…` 就是 `A2491960…` 的小写无分隔形式）。
++
++**结论：证书侧没有问题，问题是这把证书属于 `d817dd` 这条记录，而 ACME 账本是 `ebd2e1`。**
++
++#### 5.7.4 官方客户端的账本（关键对照）
++
++`C:\ProgramData\Cisco\Cisco Secure Client\ZTA\enrollments\enrollment.json`：
++
++```json
++"duo_device_id":     "c14b1bea9e5e456491556049ddb7c036",
++"ztna_device_id":    "1000000028d817dd",
++"client_cert_alias": "942bacd46d9aafeba20c69f3050fbbc7558e327c",
++"certificate_state": "Ok",
++"last_renewal_attempt_time": "0",
++"enrollment_time":   "1796973946",   // 2026-12-11 15:25:46
++```
++
++三点：
++
++1. 官方的 `duo_device_id` 与那张证书的 `dhaid` **完全一致**（`c14b1bea…`），`ztna_device_id` 与证书 `deviceid` **完全一致**（`d817dd`）。官方自身的三元组是闭合的。
++2. `last_renewal_attempt_time = 0` —— **官方从未续期过**。它的成功样本只有 2026-12-06 那一次首签。
++3. `csc_zta_agent` 进程当前在运行，但没有留下 ACME 日志。
++
++**因此「抓官方续期包对照」这条路短期内走不通**：证书 2027-01-11 到期，官方按常规会在到期前 7~14 天才尝试续期。要等，或者人为改 `certificate_expiration_time` 诱发（该实验已做，未触发续期）。
++
++#### 5.7.5 续期路径的实测反证
++
++用真证书的 **TPM 私钥**签 `ztna-renew` challenge、SAN 用证书原值、`x-zta-enrollment-id` 用 `d817dd`：
++
++```
++[warn] certificate SANs disagree with the server's device record
++DPoP signer: CNG container "942bacd4…" (official cert key)
++→ 400 rejectedIdentifier
++```
++
++这是**唯一一次使用了官方同一把私钥**的尝试，同样被拒。至此，DPoP 密钥、identifier、challenge 类型、`body_hash`、`x-zta-enrollment-id` 五条线全部排除。
++
++#### 5.7.6 收敛结论
++
++客户端可调变量已穷尽。剩下的可能性只剩服务端状态：
++
++| 候选 | 依据 | 如何验证 |
++|---|---|---|
++| S1 租户内 `ebd2e1` 等孤儿设备记录污染了 CA 的可签发集合 | 租户已有 7 条记录：`e58cc7`/`ea1d26`/`ea5b9c`/`e96861`/`e99f6f`/`eb9460`/`d817dd` | 租户控制台清理后重试 |
++| S2 CA 的设备记录只在特定流程后生成，`dhaEnrollDone` 不等于建账 | `authz_done` 恒为 `false`；D 组「照抄已签发成功的组合」仍被拒 | 需要一个成功样本对照（待官方续期） |
++| S3 该租户/该用户被限制签发新证书 | 官方账本仍 `certificate_state=Ok`，说明老证书有效 | 用另一台机器同账号 enroll |
++
++**三者都不是客户端能修的。** 建议按 S1 → S3 → S2 的顺序验证：S1 成本最低且逻辑上最可疑（孤儿记录 + CA 按 key 查表失败）。
++
+ ### 5.5 续期路径值得对齐的点
+ 
+ `docs/uninstall-identity-sop.md` 里"真实续期从未成功验证"这个遗留缺口，排查方向如下。注意前两条已经落地，保留在此是为了记录**为什么**当初要改。
+@@ -584,7 +686,16 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
+ | **本机存在两个配置目录且各自成账** | 两目录逐文件比对 + `ZTA_CONFIG_DIR` 分别跑 `identity-check` | **高** |
+ | **`enrollment.json` 引用的证书已不在磁盘** | `cert_thumbprint=bde4ab36…` vs `official_leaf.pem` SHA1 `ed2633…` | **高** |
+ | **上一轮「done_jwt 绑了已被替换的旧密钥」** | 跨目录比对产生的伪结论 | **已作废**（§5.6.4） |
+-| `rejectedIdentifier` 的**最终**触发条件 | 已收敛到「证书/账本设备 ID 不一致」这一族，尚未定到单一字段 | **未确定**（H3，§5.4） |
++| **`dhaEnrollInit` 的 DPOP 报错源于 cookie 类型错误** | 换 `elb-sso-jwt` 后一步通过（§5.7.1） | **高**（实测，可复现） |
++| **账本对齐后仍被拒** | 全新 done JWT + `deviceid` 自洽 + key hash 精确匹配，仍 `rejectedIdentifier` | **高**（实测） |
++| **用 CA 已签发过的 identifier 组仍被拒** | `d817dd`/`c14b1bea`/`685250525` 照抄进订单（§5.7.2 D 组） | **高**（实测） |
++| **`body_hash` 有无不影响裁决** | 两跑返回逐字节相同（§5.7.2 B 组） | **高**（实测） |
++| **证书 TPM 私钥签 challenge 也被拒** | `acme-renew`，CNG 容器 `942bacd4…`（§5.7.5） | **高**（实测） |
++| **`enrollment.json` 的 `cert_thumbprint` 是幽灵值** | 证书库 + 磁盘全扫无 `bde4ab36…`；实际两张是同一张证书（§5.7.3） | **高**（可复核） |
++| **官方账本三元组闭合** | `duo_device_id`/`ztna_device_id`/`client_cert_alias` 与证书逐项一致（§5.7.4） | **高**（官方 JSON 原文） |
++| **官方从未续期过** | 官方 `enrollment.json` 的 `last_renewal_attempt_time = 0` | **高**（原文） |
++| **§5.6.4「下一步对齐账本」行动项** | 已被 §5.7 实测证伪 | **已撤回** |
++| `rejectedIdentifier` 的**最终**触发条件 | 客户端变量已穷尽，候选全部在服务端（S1/S2/S3） | **未确定**（§5.7.6） |
+ 
+ ---
+ 
+-- 
+2.55.0.windows.3
+

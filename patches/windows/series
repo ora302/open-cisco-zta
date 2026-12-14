@@ -86,3 +86,5 @@
 0087-dha-init-response-body.patch
 0088-keep-sso-token-on-bail.patch
 0089-acme-ab-switches.patch
+0090-acme-refusal-headers.patch
+0091-docs-client-variables-exhausted.patch

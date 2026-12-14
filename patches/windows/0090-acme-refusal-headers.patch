@@ -1,0 +1,41 @@
+From 9c598eb0b827ec91cf67a55753879dfa4b5bff8b Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 14 Dec 2026 15:23:22 +0800
+Subject: [PATCH] feat: dump response headers when the ACME challenge is
+ refused
+
+The problem document is one sentence; anything naming the identifier
+that tripped it would be in a header. On this CA there is none (plain
+CloudFront/API Gateway), but the failure path should not discard them.
+---
+ src/crypto/acme.rs | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/crypto/acme.rs b/src/crypto/acme.rs
+index a1c7784..8edfcc1 100644
+--- a/src/crypto/acme.rs
++++ b/src/crypto/acme.rs
+@@ -446,11 +446,19 @@ impl AcmeClient {
+         ];
+ 
+         let payload: &[u8] = body_bytes;
+-        let (status, _headers, text) = self
++        let (status, resp_headers, text) = self
+             .send_jws(chall_url, new_nonce_url, payload, &extra_headers)
+             .await?;
+ 
+         if !status.is_success() {
++            // The ACME problem document is one terse sentence. Any server-side
++            // hint about *which* identifier tripped it will be in a header, so
++            // dump them on the failure path rather than discarding them.
++            for (name, value) in resp_headers.iter() {
++                if let Ok(v) = value.to_str() {
++                    println!("  [resp header] {}: {}", name, v);
++                }
++            }
+             if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(text.trim()) {
+                 if let Ok(s) = String::from_utf8(raw) {
+                     println!("  [ACME problem] {}", s);
+-- 
+2.55.0.windows.3
+
