@@ -79,3 +79,4 @@
 0080-http-proxy-extra-ca.patch
 0081-identity-check-command.patch
 0082-docs-zword-feasibility-and-three-ids.patch
+0083-acme-enrollment-id-from-dha-ledger.patch
