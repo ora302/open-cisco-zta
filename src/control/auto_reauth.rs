@@ -42,6 +42,12 @@ const IDLE_POLL: Duration = Duration::from_secs(3600);
 /// Default lead time before `exp` to trigger a refresh.
 const EXPIRY_MARGIN_DEFAULT: Duration = Duration::from_secs(5 * 60);
 
+/// Browser legs a single 407 flow may spend before it must stop and wait for a
+/// human. Matches the official client's "reauth not allowed" rule: one attempt
+/// per flow. A second attempt after a successful exchange cannot succeed,
+/// because the exchange succeeded and the proxy still said no.
+const MAX_ATTEMPTS_PER_FLOW: u32 = 1;
+
 fn notify() -> &'static tokio::sync::Notify {
     static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
     NOTIFY.get_or_init(tokio::sync::Notify::new)
@@ -64,6 +70,10 @@ pub(crate) struct ReauthGate {
     failures: u32,
     next_allowed: Option<Instant>,
     next_proactive: Option<Instant>,
+    /// Attempts made since the last 407 burst started. Reset by `on_success`;
+    /// **not** reset by `note_demand`, so a fresh 407 arriving while a flow is
+    /// already in progress cannot buy the flow another attempt.
+    attempts_this_flow: u32,
 }
 
 impl ReauthGate {
@@ -112,6 +122,7 @@ impl ReauthGate {
             self.next_proactive = None;
         }
         self.demand = true;
+        self.attempts_this_flow = self.attempts_this_flow.saturating_add(1);
         proactive
     }
 
@@ -120,6 +131,7 @@ impl ReauthGate {
     pub(crate) fn on_success(&mut self, now: Instant) {
         self.demand = false;
         self.failures = 0;
+        self.attempts_this_flow = 0;
         self.next_allowed = Some(now + BASE_INTERVAL);
     }
 
@@ -144,6 +156,24 @@ impl ReauthGate {
 
     pub(crate) fn failures(&self) -> u32 {
         self.failures
+    }
+
+    /// Attempts spent on the current flow.
+    pub(crate) fn attempts_this_flow(&self) -> u32 {
+        self.attempts_this_flow
+    }
+
+    /// True when this flow has used up its attempts and must not start another
+    /// browser leg on its own.
+    ///
+    /// The official client enforces exactly this via the log line `browser
+    /// authentication already done for this flow, reauth not allowed`. The
+    /// guard matters because a 407 that survives a successful exchange means
+    /// the *server* is refusing the session -- re-running SSO cannot fix that,
+    /// it only burns a browser window per retry. Backoff alone is not enough:
+    /// it bounds the rate but still retries forever.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.attempts_this_flow >= MAX_ATTEMPTS_PER_FLOW
     }
 }
 
@@ -299,6 +329,24 @@ pub fn spawn(
                 _ = tokio::time::sleep(wait) => {}
             }
             if !gate.ready(Instant::now()) {
+                continue;
+            }
+            // One browser leg per flow. A 407 that survives a *successful*
+            // exchange means the server is refusing the session, and running
+            // SSO again cannot change that -- it only spends a browser window
+            // and a user's patience every backoff interval. Park the gate
+            // instead, so the caller fails fast with a clear error and a human
+            // has to look. `note_demand` cannot un-park it; only a successful
+            // attempt (`on_success`) resets the counter, and none can run.
+            if gate.exhausted() {
+                tracing::error!(
+                    "auto re-auth gave up for this flow after {} attempt(s): the proxy keeps \
+                     rejecting freshly exchanged tokens, so a browser login cannot fix it. \
+                     This needs a human: check the console session for this device, then \
+                     run `open-cisco-zta auth` by hand.",
+                    gate.attempts_this_flow()
+                );
+                tokio::time::sleep(IDLE_POLL).await;
                 continue;
             }
 
@@ -920,5 +968,67 @@ mod tests {
         // Demand survives, so it will retry on its own.
         assert_eq!(gate.wait(now), BACKOFF_START);
         assert!(gate.ready(now + BACKOFF_START));
+    }
+
+    /// The official client's rule, from the log line `browser authentication
+    /// already done for this flow, reauth not allowed`: one browser leg per
+    /// flow. A second leg after a successful exchange cannot change the
+    /// server's answer, so allowing it only burns a login window per backoff.
+    #[test]
+    fn a_flow_gets_exactly_one_attempt() {
+        let now = at(0);
+        let mut gate = ReauthGate::default();
+        assert!(!gate.exhausted(), "a fresh gate must allow an attempt");
+        assert_eq!(gate.attempts_this_flow(), 0);
+
+        gate.note_demand();
+        gate.begin_attempt(now);
+        gate.on_failure(now);
+        assert_eq!(gate.attempts_this_flow(), 1);
+        assert!(gate.exhausted(), "the flow must be spent after one attempt");
+    }
+
+    /// A second 407 arriving while the flow is already in progress must not buy
+    /// it another attempt -- that is the whole point of the guard. Requests
+    /// keep failing while the supervisor works, so this happens constantly.
+    #[test]
+    fn fresh_demand_cannot_revive_an_exhausted_flow() {
+        let now = at(0);
+        let mut gate = ReauthGate::default();
+        gate.note_demand();
+        gate.begin_attempt(now);
+        gate.on_failure(now);
+
+        for _ in 0..5 {
+            gate.note_demand();
+        }
+        assert_eq!(gate.attempts_this_flow(), 1);
+        assert!(gate.exhausted(), "repeated demand must not reset the counter");
+    }
+
+    /// Only a real success reopens the gate. `on_success` is called once the
+    /// probe confirms the proxy accepts the token, so a later expiry is a
+    /// genuinely new flow and deserves its own attempt.
+    #[test]
+    fn success_resets_the_flow_for_the_next_expiry() {
+        let now = at(0);
+        let mut gate = ReauthGate::default();
+        gate.note_demand();
+        gate.begin_attempt(now);
+        gate.on_success(now);
+        assert_eq!(gate.attempts_this_flow(), 0);
+        assert!(!gate.exhausted(), "a new flow must be allowed an attempt");
+    }
+
+    /// A proactive refresh counts against the same budget: it is still a
+    /// browser leg, and the flow it belongs to is still the same flow.
+    #[test]
+    fn a_proactive_attempt_also_spends_the_budget() {
+        let now = at(0);
+        let mut gate = ReauthGate::default();
+        gate.schedule_proactive(now, Duration::ZERO);
+        assert!(gate.begin_attempt(now), "should be reported as proactive");
+        assert_eq!(gate.attempts_this_flow(), 1);
+        assert!(gate.exhausted());
     }
 }

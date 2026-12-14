@@ -248,7 +248,7 @@ pub async fn exchange_auth_code(
     tokenurl_path: &str,
     redirect_uri: &str,
     enrollment_id: &str,
-) -> Result<String> {
+) -> Result<TokenGrant> {
     use std::time::Duration;
 
     const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -427,7 +427,7 @@ pub async fn exchange_auth_code(
         tracing::info!("token response fields: {}", keys.join(","));
     }
     let grant = TokenGrant::parse(&json)?;
-    Ok(grant.access_token)
+    Ok(grant)
 }
 
 /// A token-endpoint response, parsed with the same field discipline the official
@@ -442,7 +442,7 @@ pub async fn exchange_auth_code(
 ///   `(scope, resource)` and answers most 407s from that cache instead of
 ///   running a browser leg. Dropping the field makes that impossible.
 #[derive(Debug, Clone)]
-pub(crate) struct TokenGrant {
+pub struct TokenGrant {
     pub access_token: String,
     pub token_type: String,
     /// Lifetime in seconds, from `expires_in`.
@@ -453,7 +453,7 @@ pub(crate) struct TokenGrant {
 impl TokenGrant {
     /// Parse and validate a token response body that has already been decoded
     /// from JSON. Split out from the network path so the rules are testable.
-    pub(crate) fn parse(json: &serde_json::Value) -> Result<Self> {
+    pub fn parse(json: &serde_json::Value) -> Result<Self> {
         let access_token = json
             .get("access_token")
             .and_then(|v| v.as_str())

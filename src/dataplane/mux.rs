@@ -46,6 +46,11 @@ const H2_RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// or upstream ZTA connector gateway errors (`502` / `503` / `504`).
 const H2_MAX_CONNECT_ATTEMPTS: usize = 3;
 
+/// The realm scope this deployment's proxy asks for, as observed in
+/// `proxy_auth_challenge.txt` (`scope=sse-zta-sso-reauth`). Cache lookups are
+/// keyed on it plus the CONNECT authority; see `token_cache`.
+const CACHED_SCOPE: &str = "sse-zta-sso-reauth";
+
 /// Per-attempt timeout. The final attempt gets the full configured timeout; earlier attempts
 /// fail fast and consume the retry budget.
 fn connect_attempt_timeout(
@@ -779,6 +784,25 @@ impl Http2MuxTransport {
         let mut headers = HeaderMap::new();
         self.flow_provider.append_headers(&flow_info, &mut headers);
         crate::dataplane::proxy_auth::apply(&mut headers);
+        // Prefer a token the cache holds for this exact `(scope, resource)`.
+        //
+        // This mirrors the official client's `actionCacheLookup`. It matters on
+        // replay: after a 407 the supervisor may still be mid-exchange, and a
+        // cached token for *this* resource is both fresher than the global one
+        // and known to have been minted for this realm. Because
+        // `handle_challenge` invalidates a rejected entry, a hit here is never
+        // the token the proxy just refused -- if it were, it would have been
+        // dropped already.
+        //
+        // The scope is always `sse-zta-sso-reauth` on this deployment, and the
+        // resource is the CONNECT authority, which is what makes entries
+        // distinct.
+        if let Some(tok) = crate::dataplane::token_cache::get(CACHED_SCOPE, authority) {
+            if let Ok(v) = http::HeaderValue::from_str(&format!("Bearer {tok}")) {
+                headers.insert(http::header::PROXY_AUTHORIZATION, v);
+                tracing::debug!("token cache hit for {} (cached token)", authority);
+            }
+        }
         // Echo proxy-issued cookies (e.g. `posture-cookie`) back to the proxy,
         // mirroring the official client's HttpCookieStore behavior.
         if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.cookie_key) {

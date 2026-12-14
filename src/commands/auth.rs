@@ -27,7 +27,7 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
                 .load_enrollment()
                 .map(|e| e.ztna_device_id)
                 .unwrap_or_default();
-            let access = proxy_auth::exchange_auth_code(
+            let grant = proxy_auth::exchange_auth_code(
                 code,
                 &host,
                 &path,
@@ -39,8 +39,39 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
                 },
             )
             .await?;
-            tracing::info!("[+] Exchange succeeded, session token ({} chars)", access.len());
-            access
+            tracing::info!(
+                "[+] Exchange succeeded, session token ({} chars, expires_in={}s, scope={})",
+                grant.access_token.len(),
+                grant.expires_in,
+                if grant.scope.is_empty() { "<none>" } else { &grant.scope }
+            );
+            // Seed the cache the official client fills at `SaveTokenResponse_a`.
+            // Without this the cache is never populated and every 407 still
+            // costs a browser leg.
+            //
+            // The exchange does not say which CONNECT this token was for, so
+            // there is no resource to key on. Rather than invent one, the entry
+            // goes under the wildcard resource (`scope|*`): a request that knows
+            // its authority looks up its own exact key first and only falls back
+            // to the wildcard, while a request that does not know can still use
+            // the token. Writing it under some arbitrary authority would hand
+            // host A's credential to host B.
+            let scope = if grant.scope.is_empty() {
+                // Every challenge on this deployment carries the same scope;
+                // `scope_from_challenge` is the authority on it, but the raw
+                // token file is all we have here.
+                "sse-zta-sso-reauth"
+            } else {
+                &grant.scope
+            };
+            open_cisco_zta::dataplane::token_cache::put(
+                &dir,
+                scope,
+                "",
+                &grant.access_token,
+                grant.expires_in,
+            );
+            grant.access_token
         } else {
             token
         }

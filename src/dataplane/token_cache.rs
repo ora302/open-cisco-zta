@@ -148,15 +148,28 @@ fn persist(base_dir: &Path) {
 
 /// Look up a still-valid token. Expired entries are treated as absent, so a
 /// caller never has to reason about expiry itself.
+///
+/// A resource-specific entry wins; failing that, the wildcard resource entry
+/// written by the token exchange is used. That fallback exists because the
+/// exchange knows the scope but never learns which CONNECT the token was for,
+/// so its entry cannot be keyed on an authority.
 pub fn get(scope: &str, resource: &str) -> Option<String> {
-    let key = key_for(scope, resource);
     let now = now_epoch();
     let guard = cache().read().ok()?;
-    let entry = guard.entries.get(&key)?;
-    if entry.expires_at <= now.saturating_add(EXPIRY_MARGIN_SECS) {
-        return None;
+    let live = |key: &String| -> Option<String> {
+        let entry = guard.entries.get(key)?;
+        if entry.expires_at <= now.saturating_add(EXPIRY_MARGIN_SECS) {
+            return None;
+        }
+        Some(entry.access_token.clone())
+    };
+    if let Some(tok) = live(&key_for(scope, resource)) {
+        return Some(tok);
     }
-    Some(entry.access_token.clone())
+    if !resource.is_empty() {
+        return live(&key_for(scope, ""));
+    }
+    None
 }
 
 /// Store a freshly minted token. `expires_in` is the lifetime the token
@@ -334,5 +347,54 @@ mod tests {
         fs::write(dir.join(CACHE_FILE), b"{not json").expect("write");
         init(&dir);
         assert_eq!(len(), cache().read().unwrap().entries.len());
+    }
+
+    /// The token exchange knows the scope but never learns which CONNECT the
+    /// token was for, so it stores under the wildcard resource. A request that
+    /// knows its authority must still find that token -- otherwise the cache is
+    /// written but never read, and 407 handling is unchanged.
+    #[test]
+    fn a_wildcard_entry_serves_a_resource_specific_lookup() {
+        let dir = temp_dir("wildcard");
+        let scope = "wildcard-scope";
+        put(&dir, scope, "", "tok-wildcard", 3600);
+        assert_eq!(get(scope, "any.example:443").as_deref(), Some("tok-wildcard"));
+    }
+
+    /// An entry for a *different* resource must not leak. This is the failure
+    /// that makes wildcards dangerous: host A's credential must never be used
+    /// to reach host B.
+    #[test]
+    fn an_exact_entry_beats_the_wildcard_for_its_own_resource() {
+        let dir = temp_dir("exact-wins");
+        let scope = "exact-scope";
+        put(&dir, scope, "", "tok-wildcard", 3600);
+        put(&dir, scope, "a.example:443", "tok-a", 3600);
+        assert_eq!(
+            get(scope, "a.example:443").as_deref(),
+            Some("tok-a"),
+            "the exact entry must win for its own resource"
+        );
+        assert_eq!(
+            get(scope, "b.example:443").as_deref(),
+            Some("tok-wildcard"),
+            "another host falls back to the wildcard, not to a's token"
+        );
+    }
+
+    /// Invalidating an exact key must not take the wildcard with it: a single
+    /// rejected host must not force a re-auth for every other host.
+    #[test]
+    fn invalidating_an_exact_entry_leaves_the_wildcard() {
+        let dir = temp_dir("invalidate-wildcard");
+        let scope = "inv-wc-scope";
+        put(&dir, scope, "", "tok-wildcard", 3600);
+        put(&dir, scope, "rejected:443", "tok-bad", 3600);
+        invalidate(&dir, scope, "rejected:443");
+        assert_eq!(
+            get(scope, "rejected:443").as_deref(),
+            Some("tok-wildcard"),
+            "the rejected host should fall back, not go dark"
+        );
     }
 }
