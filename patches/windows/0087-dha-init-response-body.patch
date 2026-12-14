@@ -1,0 +1,42 @@
+From a452abc2674dd79cc2c0f096152704fe342a6ffc Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 14 Dec 2026 15:01:20 +0800
+Subject: [PATCH] fix: show the DHA init response body, not just its size
+
+A 74-byte refusal saying which DPoP check failed is more useful than
+a byte count, and the current message stops short of it.
+---
+ src/control/enroll.rs | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index bfc0281..4aa59a7 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -548,14 +548,19 @@ impl EnrollmentService {
+             } else {
+                 ""
+             };
++            // The body is short and carries the actual reason; printing only the
++            // byte count makes a diagnosable refusal look opaque.
+             tracing::error!(
+-                "DHA init failed (HTTP {}, {} bytes)",
++                "DHA init failed (HTTP {}, {} bytes): {}",
+                 status.as_u16(),
+-                text.len()
++                text.len(),
++                text.chars().take(400).collect::<String>()
+             );
+             bail!(
+-                "DHA registration rejected (HTTP {}, x-request-id: {request_id}){category}",
+-                status.as_u16()
++                "DHA registration rejected (HTTP {}, x-request-id: {request_id}){category}\n\
++                 response body: {}",
++                status.as_u16(),
++                text.chars().take(400).collect::<String>()
+             );
+         }
+ 
+-- 
+2.55.0.windows.3
+

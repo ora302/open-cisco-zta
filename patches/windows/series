@@ -83,3 +83,4 @@
 0084-acme-renew-san-map-override.patch
 0085-identity-check-all-key-facts.patch
 0086-docs-rejectedidentifier-convergence.patch
+0087-dha-init-response-body.patch
