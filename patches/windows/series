@@ -95,3 +95,4 @@
 0096-auto-reauth-session-clock-and-probe.patch
 0097-token-grant-validation.patch
 0098-token-cache.patch
+0099-invalidate-rejected-token.patch
