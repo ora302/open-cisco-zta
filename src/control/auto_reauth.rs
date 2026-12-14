@@ -272,7 +272,15 @@ pub(crate) fn order_candidates(explorer: &[u32], active: &[u32], console: u32) -
 
 /// Start the supervisor task. Call once from `run`, after
 /// `proxy_auth::init`, so a 407 raised before this point is still queued.
-pub fn spawn(base_dir: PathBuf) {
+///
+/// `probe` is a live authority the mux can CONNECT to; it is how a refresh
+/// gets verified rather than merely assumed. `None` disables verification and
+/// restores the old behaviour of trusting the child's exit code -- which is
+/// what let a dead token be recorded as a success.
+pub fn spawn(
+    base_dir: PathBuf,
+    probe: Option<(std::sync::Arc<crate::dataplane::steering::MuxSet>, String)>,
+) {
     if disabled_by_env() {
         tracing::info!("auto re-auth disabled by ZTA_AUTO_REAUTH");
         return;
@@ -310,19 +318,41 @@ pub fn spawn(base_dir: PathBuf) {
             }
             match run_once(&base_dir).await {
                 Ok(()) => {
+                    // The child wrote a fresh token. Do not trust that: exchange
+                    // success only means the IdP accepted the code. Ask the
+                    // proxy whether it will actually use the result.
+                    let live = match probe.as_ref() {
+                        Some((mux, authority)) => session_is_live(mux, authority).await,
+                        None => true,
+                    };
+                    if !live {
+                        // Treated as a failure on purpose. Scheduling the next
+                        // attempt off a token the proxy rejects is exactly how
+                        // the session died unnoticed for a whole day: every
+                        // attempt "succeeded", every schedule pointed at `exp`
+                        // a year out, and nothing ever retried in time.
+                        gate.on_failure(Instant::now());
+                        tracing::warn!(
+                            "auto re-auth attempt {} exchanged a token the proxy still \
+                             rejects; next try in {:?}",
+                            gate.failures(),
+                            gate.wait(Instant::now())
+                        );
+                        continue;
+                    }
                     // The child wrote a fresh token; re-arm from the session clock.
                     gate.on_success(Instant::now());
                     match scheduled_delay(&base_dir, margin) {
                         Some(delay) => {
                             gate.schedule_proactive(Instant::now(), delay);
                             tracing::info!(
-                                "auto re-auth finished; proxy token reloaded, next refresh in {:?} (session-age-based){}",
+                                "auto re-auth finished; proxy token reloaded and verified, next refresh in {:?} (session-age-based){}",
                                 delay,
                                 if proactive { " (proactive)" } else { "" }
                             );
                         }
                         None => tracing::info!(
-                            "auto re-auth finished; proxy token reloaded, no session age or exp — refresh stays reactive"
+                            "auto re-auth finished; proxy token reloaded and verified, no session age or exp — refresh stays reactive"
                         ),
                     }
                 }
@@ -338,6 +368,28 @@ pub fn spawn(base_dir: PathBuf) {
             }
         }
     });
+}
+
+/// Prove the refreshed token actually works before declaring success.
+///
+/// The child exits 0 as soon as the code exchange returns 200, but a 200 only
+/// means the IdP handed back a token -- not that the proxy accepts it. On the
+/// outage this was written for, six consecutive "successful" exchanges each
+/// produced a token the proxy had already rejected, and the supervisor counted
+/// every one of them as a win.
+///
+/// So: open one real CONNECT through the mux using whatever token is now on
+/// disk. `Ok` means the session is alive. An error mentioning 407 means the
+/// exchange bought nothing and the attempt must be treated as failed, so
+/// backoff applies instead of a fresh (equally dead) schedule.
+async fn session_is_live(mux: &crate::dataplane::steering::MuxSet, authority: &str) -> bool {
+    match mux.default_mux().open_tcp_tunnel(authority, None).await {
+        Ok(_stream) => true,
+        Err(e) => {
+            tracing::warn!("auto re-auth probe {authority} failed: {e:#}");
+            false
+        }
+    }
 }
 
 async fn run_once(base_dir: &Path) -> anyhow::Result<()> {
@@ -853,5 +905,20 @@ mod tests {
         // Well past authn + 24h.
         let late = std::time::UNIX_EPOCH + Duration::from_secs(authn + 100_000);
         assert!(time_until_session_end(&token, late, Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn rejected_refresh_is_a_failure_not_a_success() {
+        // The gate-level contract behind the probe: a "successful" exchange
+        // that the proxy still rejects must go through on_failure, so backoff
+        // applies and nothing gets scheduled off a dead token.
+        let mut gate = ReauthGate::default();
+        gate.note_demand();
+        let now = at(0);
+        gate.on_failure(now);
+        assert_eq!(gate.failures(), 1);
+        // Demand survives, so it will retry on its own.
+        assert_eq!(gate.wait(now), BACKOFF_START);
+        assert!(gate.ready(now + BACKOFF_START));
     }
 }

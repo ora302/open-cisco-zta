@@ -149,9 +149,9 @@ pub(crate) async fn cmd_run(
     // automatically, so re-authentication after a 407 needs no manual command.
     super::auth::spawn_auth_watch(mgr);
 
-    // Zero-touch re-auth: on a 407, hand `reauth` to the interactive user
-    // session (the service itself runs in session 0 with no desktop).
-    open_cisco_zta::control::auto_reauth::spawn(mgr.base_dir().to_path_buf());
+    // Zero-touch re-auth is spawned further down, once the mux exists: the
+    // supervisor verifies each refresh with a real CONNECT, so it cannot be
+    // started before the thing it probes.
 
     // Spawn certificate expiry monitor: warns inside the renewal window and
     // (opt-in via ZTA_AUTO_RENEW=1) generates a renewal candidate. It never
@@ -340,6 +340,22 @@ pub(crate) async fn cmd_run(
     // Periodic posture-cookie keepalive: refreshes the server-side device-online
     // session even when no user traffic flows (independent of the official agent).
     open_cisco_zta::dataplane::keepalive::spawn(Arc::clone(&mux), router.keepalive_authority());
+
+    // Zero-touch re-auth: on a 407, hand `reauth` to the interactive user
+    // session (the service itself runs in session 0 with no desktop). Each
+    // refresh is then verified with one CONNECT through this mux, using the
+    // same authority the keepalive uses, so an exchange that returns 200 but
+    // produces a token the proxy rejects is counted as a failure instead of a
+    // success. See `control::auto_reauth` for why that distinction matters.
+    let probe_authority = std::env::var("ZTA_AUTO_REAUTH_PROBE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or_else(|| router.keepalive_authority());
+    open_cisco_zta::control::auto_reauth::spawn(
+        mgr.base_dir().to_path_buf(),
+        probe_authority.map(|a| (Arc::clone(&mux), a)),
+    );
     // Self-reported Duo SSE posture keepalive: builds and posts a fresh health
     // payload from locally collected host facts every ~5 min (the server's
     // replay window), signed by the device key the enrollment registered.
