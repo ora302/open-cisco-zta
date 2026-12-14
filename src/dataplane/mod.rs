@@ -18,6 +18,9 @@ pub mod router;
 pub mod socks5;
 pub mod steering;
 pub mod stream;
+/// Per-`(scope, resource)` proxy SSO token cache, mirroring the official
+/// client's `AccessTokenScope` store.
+pub mod token_cache;
 pub mod verdict_cache;
 
 pub use router::RouteMatcher;

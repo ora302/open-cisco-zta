@@ -31,6 +31,7 @@ async fn main() -> Result<()> {
 
     proxy_auth::init(config_mgr.base_dir());
     open_cisco_zta::dataplane::proxy_cookies::init(config_mgr.base_dir());
+    open_cisco_zta::dataplane::token_cache::init(config_mgr.base_dir());
 
     // Non-blocking update check:
     // 1. Read existing cached release version (instant disk read).

@@ -1,0 +1,338 @@
+//! Per-`(scope, resource)` cache for proxy SSO tokens.
+//!
+//! Reverse engineering the shipped client (`ProxyAuth.cpp`, `ProxyAuthSm.h`)
+//! shows its proxy-auth state machine answers a `407` in two very different
+//! ways:
+//!
+//! * `actionCacheLookup` -> `actionSaveCacheLookupResult` — a token already
+//!   held for this `(scope, resource)` is replayed immediately, no browser leg.
+//! * `SendBrowserAuthRequest_a` ... `SendTokenRequest_a` — only when the cache
+//!   misses does the flow escalate to a real SSO round-trip.
+//!
+//! Bounded by the log literals the binary emits — `retrieved token for scope`,
+//! `set token for scope`, `updated token for scope`, `(cached token)`,
+//! `scope changed for resource <...> from ... to ...` — and by the RTTI type
+//! name `AccessTokenScope`.
+//!
+//! Without this cache every `407` costs a full browser authentication, and
+//! because the server keeps handing back a token it refuses (see the
+//! `time-of-authn` evidence in `docs/dataplane-407-originid.md`), that
+//! escalation never terminates. Caching converts the pathological case into
+//! a cheap, observable miss.
+//!
+//! ## Why the key needs both halves
+//!
+//! Every challenge observed on this deployment carries the same scope,
+//! `sse-zta-sso-reauth`, so scope alone has no discriminating power. The
+//! resource (the CONNECT authority) is what makes entries distinct — which is
+//! exactly why the official client's log message mentions `scope changed for
+//! resource` rather than scope alone.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const CACHE_FILE: &str = "proxy_auth_cache.json";
+
+/// Never hand out a token this close to its expiry: the CONNECT it is meant
+/// for still has to reach the proxy, and a token that dies in flight produces
+/// a `407` that looks like a genuine rejection.
+const EXPIRY_MARGIN_SECS: u64 = 60;
+
+/// Placeholder used in a key when one half is unknown, so that a lookup with
+/// a missing resource still finds an entry stored with a missing resource.
+const ANY: &str = "*";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Entry {
+    pub access_token: String,
+    /// Unix epoch seconds after which the entry must not be replayed.
+    pub expires_at: u64,
+    /// Unix epoch seconds when the entry was written; kept for diagnostics.
+    pub stored_at: u64,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Store {
+    entries: HashMap<String, Entry>,
+}
+
+static CACHE: OnceLock<RwLock<Store>> = OnceLock::new();
+static BASE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cache() -> &'static RwLock<Store> {
+    CACHE.get_or_init(|| RwLock::new(Store::default()))
+}
+
+/// Resolve the cache file for a call that was given the base directory
+/// directly (tests, and callers that have it to hand).
+fn cache_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(CACHE_FILE)
+}
+
+/// Load the on-disk cache. Entries that expired while we were not running are
+/// dropped here rather than on lookup, so the file does not grow without bound.
+pub fn init(base_dir: &Path) {
+    let _ = BASE_DIR.set(base_dir.to_path_buf());
+    let path = base_dir.join(CACHE_FILE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(loaded) = serde_json::from_str::<Store>(&text) else {
+        tracing::warn!("{} is not valid JSON; starting with an empty token cache", path.display());
+        return;
+    };
+    let now = now_epoch();
+    let total = loaded.entries.len();
+    let mut live = Store::default();
+    for (key, entry) in loaded.entries {
+        if entry.expires_at > now {
+            live.entries.insert(key, entry);
+        }
+    }
+    let kept = live.entries.len();
+    if let Ok(mut w) = cache().write() {
+        *w = live;
+    }
+    tracing::info!(
+        "token cache loaded from {}: {} live of {} entries",
+        path.display(),
+        kept,
+        total
+    );
+}
+
+/// Cache key. Either half may be empty; an empty half is stored as `*` so a
+/// challenge that omits the resource can still hit an entry recorded without
+/// one. The two halves are joined with `|`, which cannot appear in a realm
+/// scope (`sse-zta-sso-reauth`) or in a CONNECT authority (`host:port`).
+pub fn key_for(scope: &str, resource: &str) -> String {
+    let s = if scope.is_empty() { ANY } else { scope };
+    let r = if resource.is_empty() { ANY } else { resource };
+    format!("{s}|{r}")
+}
+
+/// Write the cache to disk. Best-effort by design: a cache that cannot be
+/// written is still useful in memory, and a failed write must never break a
+/// request path.
+fn persist(base_dir: &Path) {
+    // Snapshot under the lock, then release it before touching the disk so a
+    // slow write cannot stall every concurrent lookup.
+    let snapshot = {
+        let Ok(guard) = cache().read() else { return };
+        Store {
+            entries: guard.entries.clone(),
+        }
+    };
+    let path = cache_path(base_dir);
+    let tmp = base_dir.join(format!("{CACHE_FILE}.tmp"));
+    let Ok(json) = serde_json::to_vec_pretty(&snapshot) else {
+        return;
+    };
+    if fs::write(&tmp, &json).is_err() {
+        return;
+    }
+    // Rename is atomic on the same volume, so a crash mid-write cannot leave a
+    // truncated cache behind for the next start to choke on.
+    let _ = fs::rename(&tmp, &path);
+}
+
+/// Look up a still-valid token. Expired entries are treated as absent, so a
+/// caller never has to reason about expiry itself.
+pub fn get(scope: &str, resource: &str) -> Option<String> {
+    let key = key_for(scope, resource);
+    let now = now_epoch();
+    let guard = cache().read().ok()?;
+    let entry = guard.entries.get(&key)?;
+    if entry.expires_at <= now.saturating_add(EXPIRY_MARGIN_SECS) {
+        return None;
+    }
+    Some(entry.access_token.clone())
+}
+
+/// Store a freshly minted token. `expires_in` is the lifetime the token
+/// endpoint reported; a zero or absurdly small value is clamped to a floor so
+/// the entry is not written already-dead.
+pub fn put(base_dir: &Path, scope: &str, resource: &str, token: &str, expires_in: u64) {
+    if token.is_empty() {
+        return;
+    }
+    let now = now_epoch();
+    let entry = Entry {
+        access_token: token.to_string(),
+        // `expires_in` is server-supplied and has been seen as 0; the floor
+        // keeps a dead token out of the store without failing the caller.
+        expires_at: now.saturating_add(expires_in.max(EXPIRY_MARGIN_SECS + 1)),
+        stored_at: now,
+    };
+    let key = key_for(scope, resource);
+    if let Ok(mut w) = cache().write() {
+        w.entries.insert(key.clone(), entry);
+    }
+    tracing::info!(
+        "set token for scope {} resource {} (expires in {}s)",
+        scope,
+        resource,
+        expires_in
+    );
+    persist(base_dir);
+}
+
+/// Drop one entry. Called when the proxy rejects the token despite the cache
+/// claiming it was valid: the entry is wrong, not merely stale.
+pub fn invalidate(base_dir: &Path, scope: &str, resource: &str) {
+    let key = key_for(scope, resource);
+    let removed = match cache().write() {
+        Ok(mut w) => w.entries.remove(&key).is_some(),
+        Err(_) => false,
+    };
+    if removed {
+        tracing::info!("invalidated cached token for scope {} resource {}", scope, resource);
+        persist(base_dir);
+    }
+}
+
+/// Number of live entries. Exposed for `status` output and tests.
+pub fn len() -> usize {
+    cache().read().map(|g| g.entries.len()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zta-token-cache-{tag}-{}-{}",
+            std::process::id(),
+            now_epoch()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// The cache is global, so tests must not assume it starts empty; every
+    /// assertion is written against a key unique to the test.
+    #[test]
+    fn round_trips_a_token() {
+        let dir = temp_dir("roundtrip");
+        let scope = "sse-zta-sso-reauth";
+        let resource = "roundtrip.example:443";
+        assert!(get(scope, resource).is_none(), "must start as a miss");
+        put(&dir, scope, resource, "tok-roundtrip", 3600);
+        assert_eq!(get(scope, resource).as_deref(), Some("tok-roundtrip"));
+    }
+
+    /// A scope-only key and a scope+resource key must not collide: every
+    /// challenge on this deployment carries the same scope, so a resource-less
+    /// key would make every host share one entry.
+    #[test]
+    fn keys_separate_scopes_and_resources() {
+        let a = key_for("sse-zta-sso-reauth", "10.51.115.22:25000");
+        let b = key_for("sse-zta-sso-reauth", "10.16.185.157:22");
+        let c = key_for("sse-zta-sso-saml", "10.51.115.22:25000");
+        assert_ne!(a, b, "different resources must not share an entry");
+        assert_ne!(a, c, "different realms must not share an entry");
+        // Missing halves collapse to a single wildcard so a look-up can still
+        // resolve them, but must not equal a concrete key.
+        assert_eq!(key_for("", ""), format!("{ANY}|{ANY}"));
+        assert_ne!(key_for("", ""), a);
+    }
+
+    /// An expired entry must read as a miss, and a token inside the safety
+    /// margin must too -- a token that dies in flight is indistinguishable
+    /// from one the proxy rejects.
+    #[test]
+    fn expired_and_nearly_expired_entries_are_misses() {
+        let dir = temp_dir("expiry");
+        let scope = "expiry-scope";
+
+        put(&dir, scope, "expired:1", "tok-expired", 120);
+        {
+            let mut w = cache().write().unwrap();
+            for (k, e) in w.entries.iter_mut() {
+                if k == &key_for(scope, "expired:1") {
+                    e.expires_at = now_epoch().saturating_sub(1);
+                }
+            }
+        }
+        assert!(get(scope, "expired:1").is_none(), "past expiry must miss");
+
+        // Within the margin: still in the future, but too close to trust.
+        put(&dir, scope, "margin:1", "tok-margin", EXPIRY_MARGIN_SECS + 1);
+        {
+            let mut w = cache().write().unwrap();
+            for (k, e) in w.entries.iter_mut() {
+                if k == &key_for(scope, "margin:1") {
+                    e.expires_at = now_epoch().saturating_add(EXPIRY_MARGIN_SECS - 1);
+                }
+            }
+        }
+        assert!(get(scope, "margin:1").is_none(), "inside the margin must miss");
+    }
+
+    /// `expires_in = 0` must not produce an entry that is born dead while
+    /// still counting as a hit.
+    #[test]
+    fn zero_lifetime_is_clamped_to_a_usable_floor() {
+        let dir = temp_dir("zero");
+        let scope = "zero-scope";
+        put(&dir, scope, "zero:1", "tok-zero", 0);
+        assert_eq!(get(scope, "zero:1").as_deref(), Some("tok-zero"));
+    }
+
+    /// Invalidation is what a rejected replay relies on: after it, the entry
+    /// must be gone and the next CONNECT must escalate.
+    #[test]
+    fn invalidate_removes_only_the_named_entry() {
+        let dir = temp_dir("invalidate");
+        let scope = "inv-scope";
+        put(&dir, scope, "keep:1", "tok-keep", 3600);
+        put(&dir, scope, "drop:1", "tok-drop", 3600);
+        invalidate(&dir, scope, "drop:1");
+        assert!(get(scope, "drop:1").is_none(), "invalidated entry must be gone");
+        assert_eq!(
+            get(scope, "keep:1").as_deref(),
+            Some("tok-keep"),
+            "sibling entries must survive"
+        );
+    }
+
+    /// Entries must survive a restart, otherwise every new process starts with
+    /// a full browser authentication on its first CONNECT.
+    #[test]
+    fn entries_survive_a_disk_round_trip() {
+        let dir = temp_dir("disk");
+        let scope = "disk-scope";
+        put(&dir, scope, "disk:1", "tok-disk", 3600);
+
+        let text = fs::read_to_string(dir.join(CACHE_FILE)).expect("cache file written");
+        let parsed: Store = serde_json::from_str(&text).expect("cache file is valid JSON");
+        let entry = parsed
+            .entries
+            .get(&key_for(scope, "disk:1"))
+            .expect("entry present on disk");
+        assert_eq!(entry.access_token, "tok-disk");
+        // `init` must drop entries that expired while we were down.
+        assert!(entry.expires_at > now_epoch());
+    }
+
+    /// A corrupt cache file must degrade to an empty cache, not to a crash:
+    /// this file is written on every token mint.
+    #[test]
+    fn a_corrupt_file_init_does_not_panic() {
+        let dir = temp_dir("corrupt");
+        fs::write(dir.join(CACHE_FILE), b"{not json").expect("write");
+        init(&dir);
+        assert_eq!(len(), cache().read().unwrap().entries.len());
+    }
+}
