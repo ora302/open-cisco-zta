@@ -1,0 +1,43 @@
+diff --git a/src/commands/acme.rs b/src/commands/acme.rs
+index 9c0853b..e712988 100644
+--- a/src/commands/acme.rs
++++ b/src/commands/acme.rs
+@@ -415,6 +415,38 @@ pub(crate) async fn cmd_acme_renew(
+     if san_map.is_empty() {
+         anyhow::bail!("leaf certificate has no urn:* SAN URIs — cannot build ZtnaUriList");
+     }
++
++    // The official client does not derive the renewal order's identifiers from
++    // the leaf it is renewing. ZtnaCertRenewalService reads the `identifiers`
++    // claim out of the JWT it was handed (`sub_535710`, key string
++    // "identifiers" at 0xe58914) and only falls back to the certificate's own
++    // SANs when that claim is missing. Those two sources can disagree — a leaf
++    // is a snapshot of the device record at issuance, the JWT is the live one —
++    // so make the JWT source selectable and show the diff.
++    if let Ok(path) = std::env::var("ZTA_SAN_MAP_FILE") {
++        let js = fs::read_to_string(&path)
++            .with_context(|| format!("failed to read ZTA_SAN_MAP_FILE {path}"))?;
++        let v: serde_json::Value = serde_json::from_str(&js)
++            .with_context(|| format!("ZTA_SAN_MAP_FILE {path} is not valid JSON"))?;
++        let obj = v
++            .as_object()
++            .with_context(|| format!("ZTA_SAN_MAP_FILE {path} must be a JSON object"))?;
++        if obj.is_empty() {
++            anyhow::bail!("ZTA_SAN_MAP_FILE {path} produced an empty SAN map");
++        }
++        for (k, val) in obj {
++            if let Some(sv) = val.as_str() {
++                let old = san_map.insert(k.clone(), sv.to_string());
++                match old {
++                    Some(prev) if prev != sv => {
++                        println!("  SAN override {k}: certificate {prev} -> file {sv}");
++                    }
++                    Some(_) => {}
++                    None => println!("  SAN override {k}: (absent) -> file {sv}"),
++                }
++            }
++        }
++    }
+     println!("  SAN map ({} entries): {:?}", san_map.len(), {
+         let mut keys: Vec<&String> = san_map.keys().collect();
+         keys.sort();
