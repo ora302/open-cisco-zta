@@ -404,12 +404,86 @@ pub async fn exchange_auth_code(
         keys.sort_unstable();
         tracing::info!("token response fields: {}", keys.join(","));
     }
-    let access = json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .context("Token endpoint response missing access_token")?
-        .to_string();
-    Ok(access)
+    let grant = TokenGrant::parse(&json)?;
+    Ok(grant.access_token)
+}
+
+/// A token-endpoint response, parsed with the same field discipline the official
+/// client applies in `ProxyAuth::parseTokenResponse`.
+///
+/// We used to read `access_token` and ignore everything else. That threw away
+/// two things that matter:
+///
+/// * `expires_in` — without it a token can only be treated as valid-until-407,
+///   which is exactly the loop this codebase kept falling into.
+/// * `scope` — the cache key. The official client stores tokens under
+///   `(scope, resource)` and answers most 407s from that cache instead of
+///   running a browser leg. Dropping the field makes that impossible.
+#[derive(Debug, Clone)]
+pub(crate) struct TokenGrant {
+    pub access_token: String,
+    pub token_type: String,
+    /// Lifetime in seconds, from `expires_in`.
+    pub expires_in: u64,
+    pub scope: String,
+}
+
+impl TokenGrant {
+    /// Parse and validate a token response body that has already been decoded
+    /// from JSON. Split out from the network path so the rules are testable.
+    pub(crate) fn parse(json: &serde_json::Value) -> Result<Self> {
+        let access_token = json
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .context("token endpoint returned no access_token")?
+            .to_string();
+
+        // The official client logs the type; some tenants answer `bearer` in
+        // lower case, so normalise rather than reject on case alone.
+        let token_type = json
+            .get("token_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Bearer")
+            .to_string();
+        if !token_type.eq_ignore_ascii_case("bearer") {
+            bail!("token endpoint returned token_type={token_type}, expected Bearer");
+        }
+
+        let expires_in = json
+            .get("expires_in")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .context("token response has no usable expires_in")?;
+        if expires_in == 0 {
+            // A zero-lifetime token is exactly the shape a confused server
+            // returns when it re-issues a session that has already ended.
+            // Refusing it here turns a silent 407 loop into one clear error.
+            bail!("token response has expires_in=0 (server issued a dead token)");
+        }
+
+        // Not fatal: an absent scope means "the default scope". The official
+        // client does treat an empty scope as an error, but it reads it from a
+        // response that always carries one; for us a missing field is more
+        // likely a tenant difference than a dead token.
+        let scope = json
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if scope.is_empty() {
+            tracing::warn!("token response carried no scope; callers fall back to the challenge scope");
+        }
+
+        Ok(Self {
+            access_token,
+            token_type,
+            expires_in,
+            scope,
+        })
+    }
 }
 
 /// Build the form body for a token request. Pure so the shape can be asserted
@@ -766,5 +840,97 @@ mod tests {
         )
         .await;
         assert!(!ok);
+    }
+
+    fn grant(json: &str) -> Result<TokenGrant> {
+        TokenGrant::parse(&serde_json::from_str(json).expect("valid json"))
+    }
+
+    /// The happy path: every field the official `parseTokenResponse` requires
+    /// must survive into `TokenGrant`, because `expires_in` and `scope` both
+    /// have downstream consumers (the session clock and the token cache).
+    #[test]
+    fn token_grant_reads_all_four_fields() {
+        let g = grant(
+            r#"{"access_token":"eyJhbGciOi.eyJzdWIiOi.sig","token_type":"Bearer",
+                "expires_in":3600,"scope":"sse-zta-sso-reauth"}"#,
+        )
+        .expect("a complete response must parse");
+        assert_eq!(g.access_token, "eyJhbGciOi.eyJzdWIiOi.sig");
+        assert_eq!(g.token_type, "Bearer");
+        assert_eq!(g.expires_in, 3600);
+        assert_eq!(g.scope, "sse-zta-sso-reauth");
+    }
+
+    /// A token response without a token is the single most common failure
+    /// shape: the endpoint answers `200` with an error document. It must not
+    /// slip through as an empty bearer.
+    #[test]
+    fn token_grant_rejects_missing_or_empty_access_token() {
+        let missing = grant(r#"{"token_type":"Bearer","expires_in":3600}"#);
+        assert!(missing.is_err(), "absent access_token must fail");
+
+        let empty = grant(r#"{"access_token":"","token_type":"Bearer","expires_in":3600}"#);
+        assert!(empty.is_err(), "empty access_token must fail");
+
+        let null = grant(r#"{"access_token":null,"token_type":"Bearer","expires_in":3600}"#);
+        assert!(null.is_err(), "null access_token must fail");
+    }
+
+    /// `expires_in=0` is what a confused server returns when it hands back a
+    /// session that has already ended. Accepting it means every later request
+    /// is born expired, and the caller cannot tell that apart from a token the
+    /// proxy simply dislikes — the exact ambiguity that produced the old
+    /// `next refresh in 31535699s` bug.
+    #[test]
+    fn token_grant_rejects_zero_lifetime() {
+        let zero = grant(r#"{"access_token":"t","token_type":"Bearer","expires_in":0}"#);
+        let err = zero.expect_err("expires_in=0 must be rejected");
+        assert!(
+            err.to_string().contains("dead token"),
+            "error should name the cause, got: {err}"
+        );
+    }
+
+    /// Some gateways send `expires_in` as a JSON string. Refusing it would
+    /// turn a perfectly good token into a hard failure, so accept both, but
+    /// still require the field to exist and to be a number.
+    #[test]
+    fn token_grant_accepts_stringy_expires_in_but_requires_it() {
+        let stringy = grant(r#"{"access_token":"t","expires_in":"1800"}"#)
+            .expect("string expires_in must be coerced");
+        assert_eq!(stringy.expires_in, 1800);
+
+        let absent = grant(r#"{"access_token":"t","token_type":"Bearer"}"#);
+        assert!(absent.is_err(), "absent expires_in must fail");
+
+        let junk = grant(r#"{"access_token":"t","expires_in":"soon"}"#);
+        assert!(junk.is_err(), "non-numeric expires_in must fail");
+    }
+
+    /// `token_type` is case-insensitive in practice; anything that is not
+    /// Bearer means the endpoint answered with the wrong kind of credential.
+    #[test]
+    fn token_grant_normalises_token_type_case_but_rejects_other_schemes() {
+        for ty in ["Bearer", "bearer", "BEARER"] {
+            let json = format!(r#"{{"access_token":"t","token_type":"{ty}","expires_in":60}}"#);
+            assert!(grant(&json).is_ok(), "token_type={ty} should be accepted");
+        }
+        let wrong = grant(r#"{"access_token":"t","token_type":"MAC","expires_in":60}"#);
+        let err = wrong.expect_err("non-Bearer token_type must be rejected");
+        assert!(
+            err.to_string().contains("MAC"),
+            "error should quote the offending type, got: {err}"
+        );
+    }
+
+    /// A missing scope is a tenant difference, not a dead token: it parses,
+    /// and leaves the scope empty so the caller can substitute the one from
+    /// the 407 challenge.
+    #[test]
+    fn token_grant_tolerates_a_missing_scope() {
+        let g = grant(r#"{"access_token":"t","token_type":"Bearer","expires_in":60}"#)
+            .expect("missing scope must not be fatal");
+        assert!(g.scope.is_empty());
     }
 }
