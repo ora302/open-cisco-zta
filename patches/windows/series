@@ -89,4 +89,4 @@
 0090-acme-refusal-headers.patch
 0091-docs-client-variables-exhausted.patch
 0092-docs-dha-insert-mechanism.patch
-patches/windows/0093-dha-init-unused-signer.patch
+0093-dha-init-unused-signer.patch
