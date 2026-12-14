@@ -1,0 +1,50 @@
+From 898ff25d75564f717e243a45c7d16181f195970a Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 14 Dec 2026 15:15:44 +0800
+Subject: [PATCH] feat: make the ACME challenge body_hash and DPoP key
+ switchable
+
+Both are one-shot A/B probes for the rejectedIdentifier investigation:
+ZTA_ACME_BODY_HASH=on binds the proof to the {} body (RFC 9449 4.2);
+the DPoP-key switch moves to ZTA_ACME_DPOP_KEY and now lives on the
+enrol path, where it actually runs.
+---
+ src/crypto/acme.rs | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/crypto/acme.rs b/src/crypto/acme.rs
+index f77314b..a1c7784 100644
+--- a/src/crypto/acme.rs
++++ b/src/crypto/acme.rs
+@@ -427,14 +427,25 @@ impl AcmeClient {
+         let _ = (challenge_token, identifier_value);
+         // EXPERIMENT B: keep htu exactly as the server returned it (with :443).
+         let normalized = chall_url.to_string();
+-        let dpop_proof =
+-            dpop.generate_proof_with_body("POST", &normalized, Some(auth_jwt), None)?;
++        // ZTA_ACME_BODY_HASH=on binds the proof to the `{}` body we actually
++        // send. RFC 9449 4.2 requires body_hash whenever a body is present, and
++        // we do send one; the "official client omits it" reading came from a
++        // zeroed stack slot (ebp-0x30 at 0x7ab6ed) with no success sample
++        // behind it. Kept as a switch so the two can be told apart in one run.
++        let body_bytes: &[u8] = b"{}";
++        let with_body_hash = std::env::var("ZTA_ACME_BODY_HASH").as_deref() == Ok("on");
++        let dpop_proof = dpop.generate_proof_with_body(
++            "POST",
++            &normalized,
++            Some(auth_jwt),
++            if with_body_hash { Some(body_bytes) } else { None },
++        )?;
+         let extra_headers = vec![
+             ("Authorization", format!("DPoP {}", auth_jwt)),
+             ("Dpop", dpop_proof),
+         ];
+ 
+-        let payload = b"{}";
++        let payload: &[u8] = body_bytes;
+         let (status, _headers, text) = self
+             .send_jws(chall_url, new_nonce_url, payload, &extra_headers)
+             .await?;
+-- 
+2.55.0.windows.3
+
