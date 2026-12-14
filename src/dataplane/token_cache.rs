@@ -200,16 +200,43 @@ pub fn put(base_dir: &Path, scope: &str, resource: &str, token: &str, expires_in
     persist(base_dir);
 }
 
-/// Drop one entry. Called when the proxy rejects the token despite the cache
-/// claiming it was valid: the entry is wrong, not merely stale.
-pub fn invalidate(base_dir: &Path, scope: &str, resource: &str) {
-    let key = key_for(scope, resource);
-    let removed = match cache().write() {
-        Ok(mut w) => w.entries.remove(&key).is_some(),
-        Err(_) => false,
-    };
-    if removed {
-        tracing::info!("invalidated cached token for scope {} resource {}", scope, resource);
+/// Drop entries that hold a token the proxy has just rejected.
+///
+/// Both the exact `(scope, resource)` entry and the wildcard one are checked,
+/// because `get` falls back to the wildcard: removing only the exact key would
+/// leave the rejected token reachable, and the next CONNECT would replay it and
+/// draw the same 407. That is a loop the cache would otherwise *cause*.
+///
+/// The wildcard entry is shared by every resource, so it is only removed when
+/// it actually holds the rejected token. A `rejected` of `None` means the caller
+/// could not tell which token was sent; then the exact key goes regardless (it
+/// is scoped to this resource anyway) and the wildcard is left alone, since
+/// guessing here would throw away a good token for every other host.
+pub fn invalidate(base_dir: &Path, scope: &str, resource: &str, rejected: Option<&str>) {
+    let mut removed = Vec::new();
+    if let Ok(mut w) = cache().write() {
+        let exact = key_for(scope, resource);
+        if w.entries.remove(&exact).is_some() {
+            removed.push(exact);
+        }
+        let wildcard = key_for(scope, "");
+        let hit = match (rejected, w.entries.get(&wildcard)) {
+            (Some(bad), Some(entry)) => entry.access_token == bad,
+            // No idea which token was rejected: a wildcard entry is only
+            // suspect if there is no exact entry to blame instead.
+            (None, Some(_)) => removed.is_empty(),
+            _ => false,
+        };
+        if hit && w.entries.remove(&wildcard).is_some() {
+            removed.push(wildcard);
+        }
+    }
+    if !removed.is_empty() {
+        tracing::info!(
+            "invalidated cached token for {} (entries: {})",
+            resource,
+            removed.join(", ")
+        );
         persist(base_dir);
     }
 }
@@ -311,12 +338,49 @@ mod tests {
         let scope = "inv-scope";
         put(&dir, scope, "keep:1", "tok-keep", 3600);
         put(&dir, scope, "drop:1", "tok-drop", 3600);
-        invalidate(&dir, scope, "drop:1");
+        invalidate(&dir, scope, "drop:1", Some("tok-drop"));
         assert!(get(scope, "drop:1").is_none(), "invalidated entry must be gone");
         assert_eq!(
             get(scope, "keep:1").as_deref(),
             Some("tok-keep"),
             "sibling entries must survive"
+        );
+    }
+
+    /// The bug this guards: `get` falls back to the wildcard entry, so removing
+    /// only the exact key leaves the rejected token reachable and the next
+    /// CONNECT replays it into the same 407. The cache would then be *causing*
+    /// the loop it exists to break.
+    #[test]
+    fn invalidating_removes_the_wildcard_that_holds_the_rejected_token() {
+        let dir = temp_dir("invalidate-wildcard-hit");
+        let scope = "inv-wc-hit";
+        put(&dir, scope, "", "tok-bad", 3600);
+        // A request for some host finds it through the wildcard fallback.
+        assert_eq!(get(scope, "host:22").as_deref(), Some("tok-bad"));
+
+        invalidate(&dir, scope, "host:22", Some("tok-bad"));
+        assert!(
+            get(scope, "host:22").is_none(),
+            "the rejected token must not survive behind the wildcard"
+        );
+    }
+
+    /// The wildcard is shared, so it must only be dropped when it actually
+    /// holds the rejected token. A different token there is still good and
+    /// throwing it away would force a needless re-auth for every host.
+    #[test]
+    fn invalidating_spares_a_wildcard_holding_a_different_token() {
+        let dir = temp_dir("invalidate-wildcard-spare");
+        let scope = "inv-wc-spare";
+        put(&dir, scope, "", "tok-good", 3600);
+        put(&dir, scope, "bad:22", "tok-bad", 3600);
+
+        invalidate(&dir, scope, "bad:22", Some("tok-bad"));
+        assert_eq!(
+            get(scope, "other:22").as_deref(),
+            Some("tok-good"),
+            "an unrelated token in the wildcard must not be collateral"
         );
     }
 
@@ -382,19 +446,19 @@ mod tests {
         );
     }
 
-    /// Invalidating an exact key must not take the wildcard with it: a single
-    /// rejected host must not force a re-auth for every other host.
+    /// Invalidating an exact key must not take an unrelated wildcard with it: a
+    /// single rejected host must not force a re-auth for every other host.
     #[test]
-    fn invalidating_an_exact_entry_leaves_the_wildcard() {
+    fn invalidating_an_exact_entry_leaves_an_unrelated_wildcard() {
         let dir = temp_dir("invalidate-wildcard");
         let scope = "inv-wc-scope";
         put(&dir, scope, "", "tok-wildcard", 3600);
         put(&dir, scope, "rejected:443", "tok-bad", 3600);
-        invalidate(&dir, scope, "rejected:443");
+        invalidate(&dir, scope, "rejected:443", Some("tok-bad"));
         assert_eq!(
             get(scope, "rejected:443").as_deref(),
             Some("tok-wildcard"),
-            "the rejected host should fall back, not go dark"
+            "the rejected host should fall back to the still-valid wildcard"
         );
     }
 }

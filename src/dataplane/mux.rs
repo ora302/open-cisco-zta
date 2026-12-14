@@ -800,7 +800,16 @@ impl Http2MuxTransport {
         if let Some(tok) = crate::dataplane::token_cache::get(CACHED_SCOPE, authority) {
             if let Ok(v) = http::HeaderValue::from_str(&format!("Bearer {tok}")) {
                 headers.insert(http::header::PROXY_AUTHORIZATION, v);
-                tracing::debug!("token cache hit for {} (cached token)", authority);
+                // `info`, not `debug`: whether the cache actually served a
+                // request is the single fact that tells an operator whether
+                // this whole mechanism is working. At `debug` it is invisible
+                // under the default `info` filter, which is how a stubbed-out
+                // lookup would look identical to a working one.
+                tracing::info!(
+                    "token cache hit for {} (cached token, {} chars)",
+                    authority,
+                    tok.len()
+                );
             }
         }
         // Echo proxy-issued cookies (e.g. `posture-cookie`) back to the proxy,
@@ -1007,7 +1016,11 @@ impl Http2MuxTransport {
                 // Capture the token the proxy just rejected before the
                 // supervisor overwrites it, then trigger re-auth.
                 let rejected = crate::dataplane::proxy_auth::current();
-                crate::dataplane::proxy_auth::handle_challenge(response.headers(), authority);
+                crate::dataplane::proxy_auth::handle_challenge(
+                    response.headers(),
+                    authority,
+                    rejected.as_deref(),
+                );
                 // Hold the user's request instead of failing it: wait for the
                 // supervisor to land a fresh token, then replay on the next
                 // attempt (the request closure rebuilds headers from the new

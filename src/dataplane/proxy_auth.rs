@@ -704,7 +704,11 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
 /// half of the token-cache key, so it must be passed in rather than guessed:
 /// the challenge only sometimes carries `resource=`, and two hosts behind the
 /// same scope must not invalidate each other's entries.
-pub fn handle_challenge(headers: &HeaderMap, authority: &str) {
+///
+/// `rejected` is the token the failed attempt actually carried. It is needed to
+/// decide whether the shared wildcard entry is implicated; see
+/// `token_cache::invalidate`.
+pub fn handle_challenge(headers: &HeaderMap, authority: &str, rejected: Option<&str>) {
     let mut challenge = String::new();
     for v in headers.get_all(http::header::PROXY_AUTHENTICATE) {
         if let Ok(s) = v.to_str() {
@@ -723,7 +727,7 @@ pub fn handle_challenge(headers: &HeaderMap, authority: &str) {
     if let Some(dir) = BASE_DIR.get() {
         if let Some(scope) = scope_from_challenge(&challenge) {
             let resource = resource_from_challenge(&challenge).unwrap_or(authority);
-            crate::dataplane::token_cache::invalidate(dir, scope, resource);
+            crate::dataplane::token_cache::invalidate(dir, scope, resource, rejected);
         }
     }
     // Persist the raw challenge too: it carries `tokenurl` and `callbackurl`
