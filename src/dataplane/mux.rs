@@ -222,9 +222,69 @@ fn mask_upn(raw: &str) -> String {
     format!("***{sep}{domain}")
 }
 
+/// Print every header a CONNECT attempt will send, one per line, with the
+/// bearer token reduced to a fingerprint.
+///
+/// The fingerprint is the point. When comparing against another client, the
+/// question is never "is the token the same string" -- it is "is it the same
+/// *token*", and the only safe way to ask that in a log is a hash. Length plus
+/// a short prefix lets a human spot an obviously different token at a glance
+/// (a JWT header, a different length); the hash lets two runs be matched
+/// exactly.
+///
+/// Enabled by `ZTA_DUMP_CONNECT_HEADERS`; off by default because it prints the
+/// full header set on every attempt.
+fn dump_connect_headers(proto_label: &str, authority: &str, request: &Request<()>) {
+    let sha = |s: &str| -> String {
+        // Small local SHA-256 so this diagnostic does not pull a dependency in.
+        // FNV-1a would be shorter but collisions matter here: two different
+        // tokens must never share a fingerprint.
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(s.as_bytes());
+        d.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    };
+    tracing::info!(
+        "CONNECT headers for {} {} ({} header(s)):",
+        proto_label,
+        authority,
+        request.headers().len()
+    );
+    // `:method` / `:authority` / `:scheme` are pseudo-headers the h2 crate
+    // derives from the request line, so they are not in `headers()`. Print them
+    // explicitly -- the official client may differ on any of them.
+    tracing::info!("  :method: {}", request.method());
+    tracing::info!("  :authority: {}", request.uri().authority().map(|a| a.to_string()).unwrap_or_else(|| "<none>".into()));
+    tracing::info!("  :path: {}", request.uri().path());
+    tracing::info!("  :scheme: {}", request.uri().scheme_str().unwrap_or("<none>"));
+    for (name, value) in request.headers() {
+        let key = name.as_str();
+        let raw = value.to_str().unwrap_or("<binary>");
+        match key {
+            // The one header this whole exercise is about: show its shape, not
+            // its contents.
+            "proxy-authorization" => {
+                let scheme = raw.split_whitespace().next().unwrap_or("<none>");
+                let token = raw.split_whitespace().nth(1).unwrap_or("");
+                tracing::info!(
+                    "  proxy-authorization: {scheme} <{} chars, {}...{}, sha256:{}, segments={}>",
+                    token.len(),
+                    &token[..token.len().min(12)],
+                    &token[token.len().saturating_sub(6)..],
+                    sha(token),
+                    token.split('.').count()
+                );
+            }
+            // Cookies can carry session bindings; name and size only.
+            "cookie" | "set-cookie" => {
+                tracing::info!("  {key}: <{} chars, {} pair(s)>", raw.len(), raw.split(';').count());
+            }
+            _ => tracing::info!("  {key}: {}", redact_secrets(raw)),
+        }
+    }
+}
+
 /// Format headers for logs without leaking credentials or session cookies.
-fn redacted_headers(headers: &HeaderMap) -> String {
-    headers
+fn redacted_headers(headers: &HeaderMap) -> String {    headers
         .iter()
         .map(|(name, value)| {
             if is_sensitive_header(name.as_str()) {
@@ -870,6 +930,17 @@ impl Http2MuxTransport {
             let has_more_attempts = attempt + 1 < H2_MAX_CONNECT_ATTEMPTS;
             let (conn_id, mut ready_client) = self.get_or_create_client().await?;
             let request = build_request()?;
+            // Diagnostic: dump the exact request headers this attempt will put
+            // on the wire. Sits between `build_request` and `send_request`, so
+            // `request` is fully assembled but not yet HPACK-encoded -- this is
+            // the last point where the headers are still plaintext.
+            //
+            // Exists to answer a question the official client's own logs cannot:
+            // its `flow_log` records response headers only, so there is no way
+            // to see what it sends. Ours we control, so we can print it.
+            if std::env::var("ZTA_DUMP_CONNECT_HEADERS").is_ok() {
+                dump_connect_headers(proto_label, authority, &request);
+            }
 
             let (response_future, send_stream) = match ready_client.send_request(request, false) {
                 Ok(pair) => pair,
