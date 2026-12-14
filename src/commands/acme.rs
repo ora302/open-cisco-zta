@@ -242,31 +242,24 @@ pub(crate) async fn cmd_acme(mgr: &ConfigManager, reg_sig_key: &str) -> Result<(
 
     println!("  Device: {} | ACME dir: {}", device_id, acme_dir_url);
 
-    // Enrollment GUID for x-zta-enrollment-id (DR JWT module_device_key).
+    // Enrollment id for `x-zta-enrollment-id`: the ZTNA device id from the
+    // DHA ledger, not the DR ledger's module_device_key GUID.
     let dr_jwt = fs::read_to_string(dir.join("dr_jwt.txt"))
         .context("Missing dr_jwt.txt: run `enroll` first")?
         .trim()
         .trim_matches('"')
         .to_string();
-    let enrollment_id_guid: String = {
-        let b64 = dr_jwt.split('.').nth(1).unwrap_or("");
-        let v: serde_json::Value =
-            serde_json::from_slice(&B64.decode(b64).unwrap_or_default()).unwrap_or_default();
-        v["module_device_key"]
-            .as_str()
-            .and_then(|s| s.split("::").next())
-            .unwrap_or(&device_id)
-            .to_string()
-    };
-    println!("  Enrollment ID: {}", enrollment_id_guid);
+    let module_device_id = module_device_id_from_dr_jwt(&dr_jwt).unwrap_or_default();
+    if !module_device_id.is_empty() {
+        println!("  DR module_device_id: {}", module_device_id);
+    }
 
-    // Which value goes into `x-zta-enrollment-id`. Historically this was the
-    // numeric device id; the ACME server binds authorizations to the DR-JWT
-    // `module_device_key` GUID, so make that selectable for experiments.
+    // Override hook kept for A/B experiments: the historical DR-GUID value and
+    // a literal value are both reachable without a rebuild.
     let xzta_enrollment_id = match std::env::var("ZTA_ACME_ENROLLMENT_ID").as_deref() {
         Ok("guid") => {
-            println!("  x-zta-enrollment-id: GUID {}", enrollment_id_guid);
-            enrollment_id_guid.clone()
+            println!("  x-zta-enrollment-id: DR GUID {} (experimental)", module_device_id);
+            module_device_id.clone()
         }
         Ok("device") | Ok("") | Err(_) => device_id.clone(),
         Ok(other) => {
@@ -446,9 +439,11 @@ pub(crate) async fn cmd_acme_renew(
     let enrollment_id = enrollment_id_override
         .map(|s| s.to_string())
         .or_else(|| {
-            fs::read_to_string(mgr.base_dir().join("dr_jwt.txt"))
+            // The ZTNA device id lives in the DHA ledger. Fall back to the
+            // leaf's own device id if done_jwt.txt is gone.
+            fs::read_to_string(mgr.base_dir().join("done_jwt.txt"))
                 .ok()
-                .and_then(|t| acme_enrollment_id_from_dr_jwt(&t))
+                .and_then(|t| acme_enrollment_id_from_done_jwt(&t))
         })
         .unwrap_or_else(|| device_id.clone());
 
@@ -529,10 +524,38 @@ pub(crate) async fn cmd_acme_install(
     Ok(())
 }
 
-/// Cisco's ACME server binds orders to the `module_device_key` GUID from the
-/// DR JWT (`x-zta-enrollment-id`), while the certificate CN/SANs use the
-/// numeric ztna device id. Passing the numeric id yields rejectedIdentifier.
-pub(crate) fn acme_enrollment_id_from_dr_jwt(jwt: &str) -> Option<String> {
+/// The ACME order id carried in `x-zta-enrollment-id`.
+///
+/// There are two devices in play and it matters which one you pick:
+///
+/// - `module_device_id` (the GUID part of `module_device_key`) is the **device
+///   registration** id. It lives in `dr_jwt.txt`, scope
+///   `sse.ztna.elb.dha.enroll.init:write`, and is what the DHA flow hands back
+///   to the DR service.
+/// - `ztna_device_id` is the **ZTNA device** id. It arrives in the DHA
+///   `dhaEnrollDone` response (`done_jwt.txt`, scope
+///   `sse.ztna.cert.enroll:write`), it is the value the certificate SAN
+///   `ztna:deviceid` carries, and it is what `device_id` means everywhere else
+///   in this crate.
+///
+/// These are never equal — see docs/official-client-acme-reverse.md
+/// §5.1.0.3.1, which tabulates both ledgers field by field. The enrollment id
+/// is therefore read from the DHA ledger, not the DR one. Reading the DR GUID
+/// here was the original behaviour and is kept reachable via
+/// `ZTA_ACME_ENROLLMENT_ID=guid` so the two can be compared without a rebuild.
+pub(crate) fn acme_enrollment_id_from_done_jwt(jwt: &str) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use base64::Engine as _;
+    let b64 = jwt.trim().trim_matches('"').split('.').nth(1)?;
+    let v: serde_json::Value = serde_json::from_slice(&B64.decode(b64).ok()?).ok()?;
+    v["ztna_device_id"].as_str().map(|s| s.to_string())
+}
+
+/// The device-registration GUID (`module_device_key` prefix) from the DR JWT.
+///
+/// This is NOT the ACME enrollment id; it exists so `enroll`/`acme-renew` can
+/// still emit it for comparison and for `ZTA_ACME_ENROLLMENT_ID=guid`.
+pub(crate) fn module_device_id_from_dr_jwt(jwt: &str) -> Option<String> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     use base64::Engine as _;
     let b64 = jwt.trim().trim_matches('"').split('.').nth(1)?;

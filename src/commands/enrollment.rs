@@ -298,7 +298,7 @@ pub(crate) async fn cmd_enroll(
     let dir = mgr.base_dir();
     open_cisco_zta::config::write_private(&dir.join("sso_jwt.txt"), raw_token.as_bytes())?;
     open_cisco_zta::config::write_private(&dir.join("dr_jwt.txt"), dr_jwt.as_bytes())?;
-    let acme_enrollment_id_pre = super::acme::acme_enrollment_id_from_dr_jwt(&dr_jwt).unwrap_or_default();
+    let module_device_id = super::acme::module_device_id_from_dr_jwt(&dr_jwt);
     let acme_auth_dr = dr_jwt.clone();
     open_cisco_zta::config::write_private(
         &dir.join("dpop_key.pem"),
@@ -504,8 +504,11 @@ pub(crate) async fn cmd_enroll(
             (dr_jwt, dev_reg_device_id, uid, None, None, map, dpop.clone())
         };
 
-    // The enrollment GUID from the DR JWT module_device_key — this is the
-    // identity the ACME server binds authorizations to (x-zta-enrollment-id).
+    // The ACME order id: the ZTNA device id from the DHA `dhaEnrollDone`
+    // ledger — the same value the certificate SAN `ztna:deviceid` carries.
+    // It is NOT the DR JWT's `module_device_key` GUID; the two are separate
+    // ids and differ on every machine. See
+    // docs/official-client-acme-reverse.md §5.1.0.3.1.
     let acme_dir_url = claims
         .acme_dir_url
         .as_deref()
@@ -546,12 +549,22 @@ pub(crate) async fn cmd_enroll(
 
     println!("\n[4/4] Setting up Client Credentials & Initial Sync...");
 
-    let acme_enrollment_id = if acme_enrollment_id_pre.is_empty() {
-        device_id.clone()
-    } else {
-        acme_enrollment_id_pre.clone()
+    // The ACME order id is the ZTNA device id — the same value that goes into
+    // the certificate SAN `ztna:deviceid` and that `device_id` holds. It comes
+    // from the DHA `dhaEnrollDone` response, so it can only be resolved here,
+    // after the DHA step; the DR JWT carries `module_device_id`, a different
+    // id from a different ledger (docs/official-client-acme-reverse.md
+    // §5.1.0.3.1). `ZTA_ACME_ENROLLMENT_ID=guid` restores the old behaviour
+    // for A/B comparison.
+    let acme_enrollment_id = match std::env::var("ZTA_ACME_ENROLLMENT_ID").as_deref() {
+        Ok("guid") => module_device_id.clone().unwrap_or_else(|| device_id.clone()),
+        Ok("") | Ok("device") | Err(_) => device_id.clone(),
+        Ok(other) => other.to_string(),
     };
     println!("  ACME enrollment id: {}", acme_enrollment_id);
+    if let Some(ref mdid) = module_device_id {
+        println!("  DR module_device_id: {} (not used for ACME)", mdid);
+    }
     let mut san_map = san_map;
     if let Ok(path) = std::env::var("ZTA_SAN_MAP_FILE") {
         let js = std::fs::read_to_string(&path)?;
