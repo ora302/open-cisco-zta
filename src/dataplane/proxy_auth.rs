@@ -130,9 +130,31 @@ fn challenge_field<'a>(challenge: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+/// The `scope=` value from a 407 challenge, e.g. `sse-zta-sso-reauth`.
+///
+/// This is one half of the token-cache key. It is deliberately *not* treated
+/// as optional: a challenge with no scope describes a realm we cannot cache
+/// against, and silently substituting a default would let two unrelated realms
+/// share an entry.
+pub fn scope_from_challenge(challenge: &str) -> Option<&str> {
+    challenge_field(challenge, "scope=")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+/// The `resource=` value from a 407 challenge, when the proxy supplies one.
+///
+/// Not every challenge observed on this deployment carries it, so callers must
+/// tolerate `None` and fall back to the CONNECT authority they were trying to
+/// reach.
+pub fn resource_from_challenge(challenge: &str) -> Option<&str> {
+    challenge_field(challenge, "resource=")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
 /// Turn the 407 challenge into a browser URL the user can open to log in.
-pub fn reauth_url_from_challenge(challenge: &str) -> Option<String> {
-    let raw = challenge_field(challenge, "authorizeurl=")?;
+pub fn reauth_url_from_challenge(challenge: &str) -> Option<String> {    let raw = challenge_field(challenge, "authorizeurl=")?;
     let raw = raw.trim();
     let base = if raw.starts_with("http") {
         raw.to_string()
@@ -677,11 +699,31 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
 }
 
 /// Log the SSO hint and persist the URL for the `auth` subcommand.
-pub fn handle_challenge(headers: &HeaderMap) {
+///
+/// `authority` is the CONNECT target that just drew the 407. It is the resource
+/// half of the token-cache key, so it must be passed in rather than guessed:
+/// the challenge only sometimes carries `resource=`, and two hosts behind the
+/// same scope must not invalidate each other's entries.
+pub fn handle_challenge(headers: &HeaderMap, authority: &str) {
     let mut challenge = String::new();
     for v in headers.get_all(http::header::PROXY_AUTHENTICATE) {
         if let Ok(s) = v.to_str() {
             challenge.push_str(s);
+        }
+    }
+    // A 407 means whatever token we sent was not accepted. If that token came
+    // out of the cache, the entry is *wrong*, not merely stale -- leaving it in
+    // would make every subsequent CONNECT replay the same rejected credential
+    // until it happened to expire. The official client reaches the same
+    // conclusion via `updated token for scope`: a rejected scope is refetched,
+    // never replayed.
+    //
+    // When the challenge names a resource, that wins over `authority`: the
+    // proxy is telling us which resource its scope applies to.
+    if let Some(dir) = BASE_DIR.get() {
+        if let Some(scope) = scope_from_challenge(&challenge) {
+            let resource = resource_from_challenge(&challenge).unwrap_or(authority);
+            crate::dataplane::token_cache::invalidate(dir, scope, resource);
         }
     }
     // Persist the raw challenge too: it carries `tokenurl` and `callbackurl`
@@ -932,5 +974,33 @@ mod tests {
         let g = grant(r#"{"access_token":"t","token_type":"Bearer","expires_in":60}"#)
             .expect("missing scope must not be fatal");
         assert!(g.scope.is_empty());
+    }
+
+    /// The live challenge from this deployment, trimmed. Both halves of the
+    /// cache key must come out intact: the realm (`sse-zta-sso-saml`) and the
+    /// scope (`sse-zta-sso-reauth`) are different fields and must not be
+    /// confused, which is easy to do when both are called "scope".
+    const LIVE_CHALLENGE: &str = "Bearer realm=sse-zta-sso-saml,scope=sse-zta-sso-reauth,\
+        authorizeurl=https://login.ztna.sse.cisco.com/authorize?upn=someone@example.com,\
+        tokenurl=client.ztna.sse.cisco.com/oauth2/v1/token,\
+        callbackurl=https://login.ztna.sse.cisco.com/callback,cookiename=AUTHCODE_SSO_JWT";
+
+    #[test]
+    fn scope_is_read_from_the_challenge_not_the_realm() {
+        assert_eq!(scope_from_challenge(LIVE_CHALLENGE), Some("sse-zta-sso-reauth"));
+        // A realm-only challenge is not cacheable: substituting a default would
+        // let two unrelated realms share one entry.
+        assert_eq!(scope_from_challenge("Bearer realm=sse-zta-sso-saml"), None);
+        assert_eq!(scope_from_challenge("Bearer realm=x,scope="), None);
+        assert_eq!(scope_from_challenge(""), None);
+    }
+
+    #[test]
+    fn resource_is_optional_in_the_challenge() {
+        // The live challenge carries no `resource=`; the caller must supply the
+        // CONNECT authority instead, so this must be a clean `None`.
+        assert_eq!(resource_from_challenge(LIVE_CHALLENGE), None);
+        let with = "Bearer realm=r,scope=s,resource=10.51.115.22:25000";
+        assert_eq!(resource_from_challenge(with), Some("10.51.115.22:25000"));
     }
 }

@@ -983,7 +983,7 @@ impl Http2MuxTransport {
                 // Capture the token the proxy just rejected before the
                 // supervisor overwrites it, then trigger re-auth.
                 let rejected = crate::dataplane::proxy_auth::current();
-                crate::dataplane::proxy_auth::handle_challenge(response.headers());
+                crate::dataplane::proxy_auth::handle_challenge(response.headers(), authority);
                 // Hold the user's request instead of failing it: wait for the
                 // supervisor to land a fresh token, then replay on the next
                 // attempt (the request closure rebuilds headers from the new
