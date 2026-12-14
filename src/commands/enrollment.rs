@@ -261,6 +261,17 @@ pub(crate) async fn cmd_enroll(
     println!("  Config Sync URL : {}", config_sync_url);
     println!("  OS Profile      : {}", os_profile);
 
+    // Persist the SSO token the instant we have it. It is a one-shot artefact:
+    // it could only be obtained by driving a real SSO login (or by hand-copying
+    // a cookie) and it expires within the hour. Anything below this line may
+    // bail -- the coherence check below routinely does -- and throwing the
+    // token away when that happens forces the operator to log in again just to
+    // reach the same refusal. Nothing security-relevant is decided by when this
+    // file is written: it is the same token that would land here on success.
+    let dir = mgr.base_dir();
+    open_cisco_zta::config::write_private(&dir.join("sso_jwt.txt"), raw_token.as_bytes())?;
+    println!("  SSO token       : saved to sso_jwt.txt");
+
     // Refuse to proceed on a stale identity *before* a fresh done JWT is minted
     // (an incoherent one would be silently overwritten, hiding the problem).
     check_identity_coherence(mgr)?;
@@ -294,9 +305,9 @@ pub(crate) async fn cmd_enroll(
         .context("Failed to complete device registration with Cisco Umbrella API")?;
     println!("  Device Registration: OK");
 
-    // Persist credentials so dhaEnrollInit can be re-run offline (txid experiments).
+    // The SSO token was already persisted further up (it must survive a bail);
+    // only the DR JWT is new here.
     let dir = mgr.base_dir();
-    open_cisco_zta::config::write_private(&dir.join("sso_jwt.txt"), raw_token.as_bytes())?;
     open_cisco_zta::config::write_private(&dir.join("dr_jwt.txt"), dr_jwt.as_bytes())?;
     let module_device_id = super::acme::module_device_id_from_dr_jwt(&dr_jwt);
     let acme_auth_dr = dr_jwt.clone();
@@ -584,13 +595,27 @@ pub(crate) async fn cmd_enroll(
         Ok("sso") => raw_token.clone(),
         _ => auth_jwt.clone(),
     };
+    // Which key signs the challenge DPoP proof. The default is the DHA keypair
+    // (its thumbprint is the `dha_pub_key_hash` the done JWT carries), but the
+    // same done JWT also names the enrolment key (`enroll_pub_key_hash`), and
+    // the CA may key its device record off either. ZTA_ACME_DPOP_KEY=enroll
+    // signs with dpop_key.pem instead, so one run tells the two apart.
+    let acme_dpop: std::borrow::Cow<'_, DpopSigner> =
+        match std::env::var("ZTA_ACME_DPOP_KEY").as_deref() {
+            Ok("enroll") => {
+                let pem = std::fs::read_to_string(mgr.base_dir().join("dpop_key.pem"))?;
+                println!("  challenge DPoP key: dpop_key.pem (enroll key, ZTA_ACME_DPOP_KEY)");
+                std::borrow::Cow::Owned(DpopSigner::from_pem(&pem)?)
+            }
+            _ => std::borrow::Cow::Borrowed(&auth_dpop),
+        };
     svc.issue_certificate(
         acme_dir_url,
         &device_id,
         &acme_enrollment_id,
         &san_map,
         &acme_auth_jwt,
-        &auth_dpop,
+        &acme_dpop,
         mgr.base_dir(),
     )
     .await
