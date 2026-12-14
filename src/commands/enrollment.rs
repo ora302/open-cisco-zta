@@ -1040,7 +1040,10 @@ pub(crate) async fn cmd_dha_init(
 
     let dha_reg_url = "https://enroll.ztna.sse.cisco.com/dhaEnrollInit";
     let svc = EnrollmentService::new();
-    let (dha_jwt, dha_claims, dha_dpop, jwt_type) = svc
+    // The signer the service hands back is the one it already used to mint the
+    // init JWT; nothing downstream re-signs with it, so the binding is dropped
+    // on purpose rather than kept alive to satisfy the tuple.
+    let (dha_jwt, dha_claims, _dha_dpop, jwt_type) = svc
         .register_dha_init_token(
             dha_reg_url,
             &sso_jwt,
