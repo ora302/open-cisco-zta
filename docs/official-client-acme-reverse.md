@@ -20,9 +20,9 @@
 
 ### 0.1 2026-12-14 收敛后的状态
 
-四轮实测把 `rejectedIdentifier` 收敛到一句话：**CA 拒绝的是「出示的证书/账本，与它自己记录的设备，对不上」，而不是请求里的任何字段。**
+**一句话结论（§5.8，2026-12-14 16:16 实证）**：`dhaEnrollInit` 的服务端语义是「每次调用 ⇒ 新建一条 ZTNA 设备记录」，不按 `dha_enroll_pubkey` 去重。多次重试使同一个 `enroll_pub_key_hash`（`z8Wee…`）下堆积了五条设备记录，CA 无法确定签发对象 → `rejectedIdentifier`。官方客户端只调一次 `enrollInit`，其 key 下只有一条记录，故能签发。
 
-注意这句话的含义在 2026-12-14 下午被**再次收紧**：不是「我们出示的账本不对」，而是**「客户端侧不存在能改对的账本」**。见 §5.7。
+**因此：停止在本机重复 `enroll`**，每次重试都在制造新的孤儿记录。唯一干净路径是租户侧清理后 **只 enroll 一次**。
 
 已经被排除的「请求侧」因素（全部实测）：
 
@@ -32,8 +32,11 @@
 - 订单里的 identifiers —— 即使**换成 CA 已真实签发过的那一组**（`d817dd` 组），仍被拒（§5.7.2 D 组）
 - challenge DPoP 的 `body_hash` 有无 —— 逐字节相同（§5.7.2 B 组）
 - DPoP 签名密钥 —— `dha_dpop_key.pem` 与证书 TPM 私钥**都试过**，都拒（§5.7.5）
+- ACME **账户密钥** —— `dpop_key.pem` / `dha_dpop_key.pem` 两个取值都试过，都拒（§5.8.5）
+- **TLS 栈差异** —— 推理排除：官方用 curl 8.19.0 + 静态 OpenSSL，本项目用 reqwest + rustls；但收到的是规范 `application/problem+json`，说明 TLS 与 HTTP 层已通过（§5.8.5）
+- **认证 cookie 类型** —— `elb-sso-jwt` 而非 `AUTHCODE_SSO_JWT`，修正后 `dhaEnrollInit` 一步通过（§5.7.1）
 
-**§5.6.4 里「下一步把本机身份账本对齐」这一行动项已被证伪并撤回**：账本对齐后（全新 `done_jwt`、`deviceid` 与 DHA 账本自洽、`dha_pub_key_hash` 与本地密钥精确匹配），仍然 `rejectedIdentifier`。原因见 §5.7.6 —— 剩下的候选全在服务端，客户端无法修。
+**§5.6.4 里「下一步把本机身份账本对齐」这一行动项已被证伪并撤回**：账本对齐后仍 `rejectedIdentifier`。原因见 §5.8 —— 对齐只让**新增的那一条**自洽，历史记录仍在。
 
 ---
 
@@ -602,11 +605,74 @@ DPoP signer: CNG container "942bacd4…" (official cert key)
 
 | 候选 | 依据 | 如何验证 |
 |---|---|---|
+| **S4 `dhaEnrollInit` 每次调用都新建一条设备记录，导致同一 `enroll_pub_key_hash` 下堆积多条，CA 无法确定签发对象** | 见 §5.8（本轮实证） | 清理后只 enroll **一次** |
 | S1 租户内 `ebd2e1` 等孤儿设备记录污染了 CA 的可签发集合 | 租户已有 7 条记录：`e58cc7`/`ea1d26`/`ea5b9c`/`e96861`/`e99f6f`/`eb9460`/`d817dd` | 租户控制台清理后重试 |
 | S2 CA 的设备记录只在特定流程后生成，`dhaEnrollDone` 不等于建账 | `authz_done` 恒为 `false`；D 组「照抄已签发成功的组合」仍被拒 | 需要一个成功样本对照（待官方续期） |
 | S3 该租户/该用户被限制签发新证书 | 官方账本仍 `certificate_state=Ok`，说明老证书有效 | 用另一台机器同账号 enroll |
 
 **三者都不是客户端能修的。** 建议按 S1 → S3 → S2 的顺序验证：S1 成本最低且逻辑上最可疑（孤儿记录 + CA 按 key 查表失败）。
+
+> **§5.8 已把 S1 与 S4 合并为同一成因，并给出机制证据。** S4 是 S1 的产生机制：孤儿记录不是历史遗留，而是**我们每次重试时自己造出来的**。
+
+### 5.8 机制：`dhaEnrollInit` 每次调用都新建一条设备记录（2026-12-14 16:16 实证）
+
+这是整条调查里第一个**能解释全部现象的单一机制**。
+
+#### 5.8.1 现象
+
+本轮 `enroll` 进入时，`enrollment.json` / `dr_jwt` / `done_jwt` 三者一致指向 `ebd2e1`，且 DHA 密钥明确复用：
+
+```
+Reusing existing DHA keypair from ...\dha_dpop_key.pem
+DHA Registration: OK (ZTNA Device ID: 1000000028ebe1ba)   ← 变了
+```
+
+公钥未变（`8BLbuf…`，日志 `Reusing existing DHA keypair`），**服务端仍返回了新的 `ztna_device_id`**，`dhaid` 与 `originid` 也同步换成新值。
+
+#### 5.8.2 同一 `enroll_pub_key_hash` 下的五条记录
+
+`enroll_pub_key_hash` 恒为 `z8Wee_FgTG3pa0qSSoK75xH5Xd5iciv5dOP6qObP960`（`dpop_key.pem` 自始至终未更换）：
+
+| 序 | `deviceid` | `dhaid` | `originid` | 出处 |
+|---|---|---|---|---|
+| 0 | `1000000028d817dd` | `c14b1bea…` | `685250525` | **官方**，唯一持有证书 |
+| 1 | `1000000028e96861` | `bfc85f28…` | `686385249` | done 2026-12-10 |
+| 2 | `1000000028eb9460` | `887d2e89…` | `686527584` | done 2026-12-14 早 |
+| 3 | `1000000028ebd2e1` | `0bab7cc1…` | `686543585` | done 2026-12-14 午 |
+| 4 | `1000000028ebe1ba` | `3293ffed…` | `686547386` | 2026-12-14 16:16 |
+
+`dhaid` 与 `originid` 都是**递增的全新值**，不是同一记录的字段更新 —— 所以服务端确实在 `INSERT` 而非 `UPSERT`。
+
+#### 5.8.3 与官方行为的对照
+
+官方账本（`C:\ProgramData\Cisco\Cisco Secure Client\ZTA\enrollments\enrollment.json`）：
+
+```
+"enrollment_time":            "1796973946"   // 2026-12-11 15:25，此后未变
+"last_renewal_attempt_time":  "0"
+"ztna_device_id":             "1000000028d817dd"
+```
+
+**官方只调用一次 `enrollInit`，此后完全依赖 done JWT 续期，从不重复注册。** 其 `enroll_pub_key_hash`（对应官方自己的 enroll key）下只有一条记录，且 deviceid / dhaid / cert alias 三元组闭合。
+
+#### 5.8.4 为什么这能解释 `rejectedIdentifier`
+
+CA 按 `enroll_pub_key_hash` 反查设备记录，命中五条，**无法确定该签给哪一条** → 拒绝。这一条同时解释了此前所有「不知道为什么」的观察：
+
+| 观察 | 旧解释 | §5.8 后的解释 |
+|---|---|---|
+| 用服务端签发的 identifier 仍被拒（§5.6.2） | 「CA 校验密钥↔设备绑定」 | 判定基准是 **key**，不是订单 identifier |
+| 用 CA 已签发过的 identifier 仍被拒（§5.7.2 D 组） | 同上 | 同上；订单 identifier 根本不参与 |
+| 账本对齐后仍被拒（§5.7） | 「服务端状态问题」 | 对齐只让新增那条自洽，旧四条仍在 |
+| 每轮实验都失败 | — | **每轮实验都多加一条记录** |
+
+#### 5.8.5 行动含义（重要）
+
+1. **停止在本机重复 `enroll`。** 每次重试都会新增一条孤儿记录，使 S4 恶化而非改善。
+2. 账户密钥线已在本轮排除：`ZTA_ACME_ACCOUNT_KEY=dpop_key.pem` 与 `=dha_dpop_key.pem` 各跑一次，均 `rejectedIdentifier`。
+3. TLS 栈差异（官方 curl 8.19.0 + 静态 OpenSSL，本项目 reqwest + rustls）**经推理排除**：收到的是规范 `application/problem+json`，说明 TLS 与 HTTP 层已通过，请求进入了 ACME 业务逻辑。
+4. 唯一干净的解法是**租户侧清理后只 enroll 一次**；控制台不可登录期间，本机侧无可行路径。
+
 
 ### 5.5 续期路径值得对齐的点
 
