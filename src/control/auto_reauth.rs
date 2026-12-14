@@ -25,6 +25,7 @@
 //!   with no readable `exp` leaves refresh purely reactive.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Spacing between two successful attempts, and the floor between attempts.
@@ -47,6 +48,10 @@ const EXPIRY_MARGIN_DEFAULT: Duration = Duration::from_secs(5 * 60);
 /// per flow. A second attempt after a successful exchange cannot succeed,
 /// because the exchange succeeded and the proxy still said no.
 const MAX_ATTEMPTS_PER_FLOW: u32 = 1;
+
+/// Written when a flow gives up, so the state outlives the process and is
+/// visible without reading the log. Removed by any successful re-auth.
+pub(crate) const EXHAUSTED_MARKER: &str = "proxy_reauth_gave_up.txt";
 
 fn notify() -> &'static tokio::sync::Notify {
     static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
@@ -177,10 +182,67 @@ impl ReauthGate {
     }
 }
 
+/// Set once the current flow has announced its give-up, so the message appears
+/// exactly once instead of every `IDLE_POLL` cycle.
+static ANNOUNCED: OnceLock<Mutex<bool>> = OnceLock::new();
+
+fn announcement() -> &'static Mutex<bool> {
+    ANNOUNCED.get_or_init(|| Mutex::new(false))
+}
+
+/// Re-arm the announcement for the next flow.
+fn reset_announcement() {
+    if let Ok(mut guard) = announcement().lock() {
+        *guard = false;
+    }
+}
+
+/// Announce that this flow has spent its attempt, and write the fact where a
+/// human will find it.
+///
+/// Called at most once per flow: the supervisor sleeps `IDLE_POLL` after this,
+/// so a naive `error!` would both repeat hourly and bury the first occurrence.
+/// The marker file is what makes the state visible without a running log
+/// reader -- `status` and the operator both have somewhere to look.
+fn announce_exhausted(base_dir: &Path, attempts: u32) {
+    let Ok(mut guard) = announcement().lock() else { return };
+    if *guard {
+        return;
+    }
+    *guard = true;
+    drop(guard);
+
+    tracing::error!(
+        "auto re-auth gave up for this flow after {attempts} attempt(s): the proxy keeps \
+         rejecting freshly exchanged tokens, so a browser login cannot fix it. This needs \
+         a human: check this device's session in the Cisco console, then run \
+         `open-cisco-zta auth` by hand to force a new SSO round-trip."
+    );
+    let marker = base_dir.join(EXHAUSTED_MARKER);
+    let body = format!(
+        "auto re-auth gave up after {attempts} attempt(s) at unix {}\n\
+         A browser login cannot fix this: the token endpoint issues a fresh token and the\n\
+         proxy still answers 407. Check the device's session in the Cisco console, then\n\
+         run `open-cisco-zta auth` by hand to force a new SSO round-trip.\n",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    );
+    let _ = std::fs::write(&marker, body);
+}
+
+/// Clear the give-up marker after a verified success, and re-arm the one-shot
+/// announcement so a *future* flow can report again. Without the re-arm the
+/// process would stay silent for its whole lifetime after the first give-up.
+fn clear_exhausted(base_dir: &Path) {
+    let _ = std::fs::remove_file(base_dir.join(EXHAUSTED_MARKER));
+    reset_announcement();
+}
+
 /// Lead time before `exp` at which to trigger a refresh, from
 /// `ZTA_REAUTH_MARGIN_MINS`. Unparseable values fall back to 5 minutes.
-fn expiry_margin() -> Duration {
-    match std::env::var("ZTA_REAUTH_MARGIN_MINS") {
+fn expiry_margin() -> Duration {    match std::env::var("ZTA_REAUTH_MARGIN_MINS") {
         Ok(v) => match v.trim().parse::<u64>() {
             Ok(mins) => Duration::from_secs(mins.saturating_mul(60)),
             Err(_) => EXPIRY_MARGIN_DEFAULT,
@@ -328,9 +390,6 @@ pub fn spawn(
                 _ = notify().notified() => gate.note_demand(),
                 _ = tokio::time::sleep(wait) => {}
             }
-            if !gate.ready(Instant::now()) {
-                continue;
-            }
             // One browser leg per flow. A 407 that survives a *successful*
             // exchange means the server is refusing the session, and running
             // SSO again cannot change that -- it only spends a browser window
@@ -338,15 +397,19 @@ pub fn spawn(
             // instead, so the caller fails fast with a clear error and a human
             // has to look. `note_demand` cannot un-park it; only a successful
             // attempt (`on_success`) resets the counter, and none can run.
+            //
+            // Checked before `ready()` on purpose: once the flow is spent,
+            // `next_allowed` still holds the backoff deadline, so `ready()`
+            // would stay false and this branch would not be reached until that
+            // deadline passed. Announcing the give-up immediately is the whole
+            // point -- an operator needs to know the client has stopped
+            // trying, not learn it fifteen minutes later.
             if gate.exhausted() {
-                tracing::error!(
-                    "auto re-auth gave up for this flow after {} attempt(s): the proxy keeps \
-                     rejecting freshly exchanged tokens, so a browser login cannot fix it. \
-                     This needs a human: check the console session for this device, then \
-                     run `open-cisco-zta auth` by hand.",
-                    gate.attempts_this_flow()
-                );
+                announce_exhausted(&base_dir, gate.attempts_this_flow());
                 tokio::time::sleep(IDLE_POLL).await;
+                continue;
+            }
+            if !gate.ready(Instant::now()) {
                 continue;
             }
 
@@ -390,6 +453,7 @@ pub fn spawn(
                     }
                     // The child wrote a fresh token; re-arm from the session clock.
                     gate.on_success(Instant::now());
+                    clear_exhausted(&base_dir);
                     match scheduled_delay(&base_dir, margin) {
                         Some(delay) => {
                             gate.schedule_proactive(Instant::now(), delay);
@@ -1030,5 +1094,40 @@ mod tests {
         assert!(gate.begin_attempt(now), "should be reported as proactive");
         assert_eq!(gate.attempts_this_flow(), 1);
         assert!(gate.exhausted());
+    }
+
+    /// Giving up must leave a trace on disk: the log scrolls, the operator is
+    /// not tailing it, and "the client stopped trying" is the one fact that
+    /// decides whether to keep waiting or to intervene by hand.
+    #[test]
+    fn giving_up_writes_a_marker_once_and_success_clears_it() {
+        let dir = std::env::temp_dir().join(format!("zta-exhausted-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let marker = dir.join(EXHAUSTED_MARKER);
+        let _ = std::fs::remove_file(&marker);
+        reset_announcement();
+
+        announce_exhausted(&dir, 1);
+        let first = std::fs::read_to_string(&marker).expect("marker written");
+        assert!(first.contains("gave up after 1 attempt"), "got: {first}");
+        assert!(first.contains("cannot fix this"), "must say a login will not help");
+
+        // A second call in the same flow must not rewrite it: the supervisor
+        // re-enters this branch every IDLE_POLL for as long as the flow is dead.
+        std::fs::remove_file(&marker).unwrap();
+        announce_exhausted(&dir, 1);
+        assert!(!marker.exists(), "the announcement must be one-shot per flow");
+
+        // A verified success clears both the marker and the one-shot flag, so
+        // the next genuine give-up is still reported. Note the marker is absent
+        // here (the previous line proved the second call was suppressed), so
+        // only the flag needs clearing before the next flow can speak.
+        clear_exhausted(&dir);
+        announce_exhausted(&dir, 1);
+        assert!(
+            marker.exists(),
+            "a later flow must be able to report again after a success"
+        );
+        let _ = std::fs::remove_file(&marker);
     }
 }
