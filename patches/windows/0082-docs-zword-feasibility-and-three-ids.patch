@@ -1,0 +1,111 @@
+diff --git a/docs/official-client-acme-reverse.md b/docs/official-client-acme-reverse.md
+index a638c88..7fbeadc 100644
+--- a/docs/official-client-acme-reverse.md
++++ b/docs/official-client-acme-reverse.md
+@@ -105,6 +105,23 @@ AcmeEnroller::HandleChallenge   @ 0x7aafe0
+   analysis_status: partial（unmodeled_insn 141，abi_assumed_calls 309）
+ ```
+ 
++### 3.0 两个入口的 vtable 归属（2026-12-14 修正）
++
++`AcmeEnroller` 的 vtable 在 `.rdata` `0xe88170`（构造点：`0x7ad526`，唯一）。两个入口的确切槽位：
++
++| vtable 槽 | 地址 | 函数 | 角色 |
++|---|---|---|---|
++| `0xe88170` | `0x7762f0` | RTTI 描述符 | — |
++| `0xe88184` | `0x7b5330` | — | — |
++| **`0xe8818c`** | **`0x7b0ff0`** | `AcmeEnroller::HandleRequestComplete` | HTTP 请求完成回调（拿到响应/错误） |
++| **`0xe881cc`** | **`0x7aafe0`** | `AcmeEnroller::HandleChallenge` | 被 `acme-client` 状态机回调，答 challenge |
++| `0xe881d4` | `0x7acfc0` | `AcmeEnroller::GetCSR` | 组 SAN、出 CSR |
++| `0xe881b0` | `0x7a82c0` | （SAN 校验，见下） | — |
++
++两个函数**都没有直接调用者**（全镜像 `call rel32` 扫描为空），都只被虚调用 —— 这与「由 `acme-client` 的 `RespondToChallengeHandler` 通过回调接口回调」一致。
++
++**此处修正一条此前的错误说法**：`rejectedIdentifier`（`0xe87d04`）在 `.text` 里**没有任何立即数引用**（`push 0xE87D04` 在 4.4 MB 的 `.text` 中为零命中），整个镜像里唯一一个持有该地址的 4 字节是 `0xe88128`，而它在 `.rdata` 里是数据而非代码。所以「`0x7b1a8d` 处比较 `rejectedIdentifier`」是**跳转表推断的产物，不是实证**。文件的后半段（`0xe87a28` 起的 `SetCertificate` / `HandleRequestComplete` 那组字符串）与 `0x7b0ff0` 并不对齐，说明 zword 在 `slot_2` / `slot_4` 的边界推断上有偏差 —— 这两棵反编译树的**字符串与地址是可信的，函数归属不可尽信**。
++
+ ### 3.1 三个阶段
+ 
+ ```
+@@ -362,6 +379,24 @@ let ath = access_token.map(|tok| {
+ 
+ **结论**：ACME 层我们与官方字节级同构。差异不在这一层。
+ 
++#### 5.1.0.3.1 三套设备 ID 的归属（2026-12-14，`dr_jwt` / `done_jwt` 逐字段比对）
++
++§5.1.0.2 说「JWT 由上游 DHA 流程注入」太笼统，掩盖了一个可查的结构事实：**这套链路上有三个互不相等的设备 ID 和一个会变的 origin id，它们分属两本不同的账。**
++
++| 字段 | `dr_jwt.txt`（Device Registration） | `done_jwt.txt`（dhaEnrollDone） |
++|---|---|---|
++| scope | `sse.ztna.elb.dha.enroll.init:write` | `sse.ztna.cert.enroll:write` |
++| 设备 ID 键 | `module_device_id` = `1000000028e99f6f` | `ztna_device_id` = `1000000028e96861` |
++| DHA id | —（`dhaid` 不在这本账里） | `urn:cisco:sse:dhaid` = `bfc85f28…`（`dhaid = duo_device_id`） |
++| origin | `identifiers.originId` = `686399343`（**数值**） | `urn:cisco:sse:ztna:originid` = `686385249`（**字符串**） |
++| 公钥绑定 | `enroll_pub_key_hash` | `dha_pub_key_hash` |
++
++实测同一轮里 `module_device_id ≠ ztna_device_id`（`e99f6f` vs `e96861`），`originId ≠ originid`（`686399343` vs `686385249`）。历史序列上 `originId` 每次 `enroll` 都换（`686385249` → `686399343` …），`ztna:originid` 也跟着换。
++
++因此 `enrollment.rs` 里把 `module_device_key` 的前半段当 ACME 的 `x-zta-enrollment-id`（`acme_enrollment_id_from_dr_jwt`）在语义上就是**拿错账本**：`module_device_id` 是设备注册账的编号，ACME 侧认的是 `ztna_device_id`。诱饵探测（§5.1.0.1 的零风险实验：把该头换成 `d817dd` 与 `eb9460`，服务端返回逐字节相同）证明它**不参与裁决**，所以这不是拒因 —— 但它意味着这行代码不该被当作「设备身份」来读。
++
++原样发包证明「ACME 层同构」，**不能**证明「两本账在服务端指向同一台设备」。后者是当前唯一没被排除的结构性差异，见 §5.4。
++
+ #### 5.1.0.4 误判记录（修订版）
+ 
+ 本议题错三次，第三次是在正确方向上用错误实验反证：
+@@ -379,7 +414,21 @@ let ath = access_token.map(|tok| {
+ 
+ `warn_on_identifier_drift` 仍然保留：它确实能发现证书与服务端记录不一致的情况（这在换设备或重注册后会发生），只是**它不是 `rejectedIdentifier` 的原因**，不要用它去解释这个错误。
+ 
+-### 5.2 续期路径值得对齐的点
++### 5.4 `rejectedIdentifier` 的剩余假设（2026-12-14 收敛版）
++
++已排除的见 §5.1 的排除表（9 类）与 §5.1.0.1 / §5.1.0.4。下面这三条是**没被排除、且能解释「order 通过、challenge 被拒」**的全部剩余可能，按可验证性排序：
++
++| # | 假设 | 为什么仍成立 | 怎么验证（零成本优先） |
++|---|---|---|---|
++| H1 | **ACME 的 `x-zta-enrollment-id` 应为 `ztna_device_id` 而非 `module_device_id`** | 诱饵实验只证明服务端**不因该值不同而改变裁决**，没证明取对值会不会让它**放行**；而 §5.1.0.3.1 已证这是两本账 | 改一行：`acme_enrollment_id` 直接用 `device_id`（`ztna_device_id`），跑一次 ACME |
++| H2 | **`dha_pub_key_hash` 绑定的不是 DPoP/CSR 密钥** | 我们此前只比对了 `dha_pub_key_hash` 与本地 DPoP jkt 相等，没比对它与**提交的 CSR 公钥**、与 `enroll_pub_key_hash` 的关系 | `identity-check` 里同时打印三者的 JWK thumbprint（`enroll_pub_key_hash` / `dha_pub_key_hash` / CSR pubkey / DPoP jkt），看是否 2:2 分裂 |
++| H3 | **两本账在服务端指向不同设备（设备注册账 vs ACME 设备账从未被关联）** | `originId` 每次换、`module_device_id ≠ ztna_device_id` 从未被解释；官方之所以自洽，是因为它一条链路只走一本账 | 需要一条能拿到「服务端认为我这几台设备是什么关系」的只读接口，或等 12-09 后官方自然续期时抓包对照 |
++
++**已验证无关**（不要重复做）：`x-zta-enrollment-id` 的值、`identifier` 内容与字段序、时钟偏移、`htu` 是否带 `:443`、请求形态（`application/jose+json`）、`dha_pub_key_hash` 与本地 DPoP jkt 是否一致、改 `certificate_expiration_time` 触发官方续期、ACME 层 DPoP proof 的构造（已字节级对齐官方）。
++
++> **H1 优先**：它是唯一「改一行就能验」的，且直接来自 §5.1.0.3.1 的结构发现。
++
++### 5.5 续期路径值得对齐的点
+ 
+ `docs/uninstall-identity-sop.md` 里"真实续期从未成功验证"这个遗留缺口，排查方向如下。注意前两条已经落地，保留在此是为了记录**为什么**当初要改。
+ 
+@@ -448,8 +497,33 @@ zword decompile    csc_zta_agent.exe 0x7b3550    # generateRenewalJwt
+ | iat 校验是否作用于 RENEW | 无直接证据 | **未确定** |
+ | 具体 JWT claims 字段名 | — | **未取得** |
+ | iat 校验的容差阈值 | 只有错误文案 | **未取得** |
++| **三套设备 ID 分属两本账** | `dr_jwt` / `done_jwt` 逐字段比对（§5.1.0.3.1） | **高**（JWT 原文可复核） |
++| **`x-zta-enrollment-id` 不参与裁决** | 换 `d817dd` / `eb9460` 返回逐字节相同 | **高**（实测） |
++| **`rejectedIdentifier` 在 `.text` 中无立即数引用** | 全 `.text` 4.4 MB `push imm32` 扫描为零命中 | **高**（可复算） |
++| 两本账在服务端是否指向同一设备 | 无接口可查 | **未确定**（H3，§5.4） |
++
++---
++
++## 7.1 关于「zword 分析不出来么」
++
++**能分析，但要分清它给你的是哪一类事实。** 2026-12-14 这轮实测的量化结果：
++
++| 函数 | 地址 | 状态 | 行数 | 未建模指令 | confidence.min | `abi_assumed_calls` | `live_unknown_values` |
++|---|---|---|---|---|---|---|---|
++| `HandleChallenge` | `0x7aafe0` | partial | 1693 | 125 | **low** | 309 | 335 |
++| `HandleRequestComplete` | `0x7b0ff0` | partial | 856 | 73 | **low** | 142 | 175 |
++| `generateRenewalJwt` 区 | `0x7b3550` | partial | 618 | 82 | **low** | 79 | 129 |
++| `GetCSR` | `0x7acfc0` | partial | 1950 | 236 | **low** | 357 | 530 |
++
++`partial` 只表示「部分指令未建模」，**不等于分析不出来**。真正的三个障碍及其绕行方式：
++
++1. **字符串常量被折叠成裸地址** —— 伪代码里是 `*(uint32_t*)(x - 4) = 0xe87d04`，读不出语义。绕行：自己按 PE 段表（`.rdata` va `0xd41000` / file_off 9696768）解出 va→offset，把地址还原成字符串。这一步直接产出了 §3.2 的完整字符串表。
++2. **调用参数被推断成 `?`** —— `sub_460740(v2, ?)` 这类，导致无法判断是在拼日志还是在做校验。绕行：用 `xrefs` 找字符串的**调用者**，再靠「日志函数必定出现在出错分支」这一模式反推控制流（本文件的阶段 A/B/C 划分就是这么得来的）。
++3. **i386 的 `thiscall` / 栈参数识别不稳，函数边界会错** —— 最典型的是 `slot_2` / `slot_4` 的归属：`0x7b0ff0` 被反编译出的后半段字符串（`SetCertificate` 那组）其实属于**另一个函数**。绕行：**永远用 vtable 和 `call rel32` 双重确认函数边界**（§3.0），不要相信 zword 给的函数名。
++
++所以正确用法是：**zword 负责「结构枚举」与「字符串/调用点定位」，结论要靠 vtable、xref、段表这些可以独立复算的产物交叉验证。** 这份文档里标「高」可信度的结论，全部属于后一类。
+ 
+-`HandleChallenge` 的 `analysis_status` 是 **partial**：1693 行中有 141 条指令未建模，335 个值未解析。所以上表标"中高"的项属于**语义可从字符串与调用结构推断，但未经动态验证**。
++`HandleChallenge` 的 `analysis_status` 是 **partial**：1693 行中有 125 条指令未建模，335 个值未解析。所以上表标"中高"的项属于**语义可从字符串与调用结构推断，但未经动态验证**。
+ 
+ **未做动态验证**（未在真实机器上运行官方客户端抓包）。若要确认 claims 字段与 payload 精确结构，需要在已安装官方客户端的机器上抓一次续期请求的完整报文。
+ 
