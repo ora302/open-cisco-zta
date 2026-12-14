@@ -1,0 +1,194 @@
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index 77e5e00..92165c8 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -638,18 +638,33 @@ fn recorded_client_generated_id(mgr: &ConfigManager) -> Option<String> {
+         .map(String::from)
+ }
+ 
++/// Which local keypair a claim is supposed to name.
++#[derive(Clone, Copy)]
++enum Local {
++    Dha,
++    Enroll,
++}
++
+ /// Every device identity this host records, plus what the local DHA key says
+ /// about itself. Collected once so the pre-flight check and `identity-check`
+ /// cannot drift apart.
+-struct IdentitySnapshot {
+-    state: Option<String>,
++struct IdentitySnapshot {    state: Option<String>,
+     dr: Option<String>,
+     done: Option<String>,
+     /// The done JWT's `dha_pub_key_hash` claim: the key the CA will hold us to.
+     done_key_hash: Option<String>,
++    /// The done JWT's `enroll_pub_key_hash` claim: the registration key.
++    done_enroll_key_hash: Option<String>,
++    /// The done JWT's full `identifiers` map — what the official client puts in
++    /// the ACME order (ZtnaCertRenewalService reads it from the JWT, not from
++    /// the leaf being renewed).
++    done_identifiers: Option<serde_json::Map<String, serde_json::Value>>,
+     /// RFC 7638 thumbprint of the key we would actually sign with.
+     local_key_jkt: Option<String>,
+     has_local_key: bool,
++    /// RFC 7638 thumbprint of `dpop_key.pem`, the device-registration key.
++    enroll_key_jkt: Option<String>,
++    has_enroll_key: bool,
+ }
+ 
+ impl IdentitySnapshot {
+@@ -663,6 +678,7 @@ impl IdentitySnapshot {
+                 .map(String::from)
+         };
+         let key_pem = fs::read_to_string(dir.join("dha_dpop_key.pem")).ok();
++        let enroll_pem = fs::read_to_string(dir.join("dpop_key.pem")).ok();
+         Self {
+             state: fs::read_to_string(dir.join("enrollment.json"))
+                 .ok()
+@@ -671,11 +687,24 @@ impl IdentitySnapshot {
+             dr: claim("dr_jwt.txt", "module_device_id"),
+             done: claim("done_jwt.txt", "ztna_device_id"),
+             done_key_hash: claim("done_jwt.txt", "dha_pub_key_hash"),
++            done_enroll_key_hash: claim("done_jwt.txt", "enroll_pub_key_hash"),
++            done_identifiers: fs::read_to_string(dir.join("done_jwt.txt"))
++                .ok()
++                .and_then(|t| jwt_payload(&t))
++                .and_then(|p| match p.get("identifiers") {
++                    Some(serde_json::Value::Object(m)) => Some(m.clone()),
++                    _ => None,
++                }),
+             local_key_jkt: key_pem
+                 .as_deref()
+                 .and_then(|p| DpopSigner::from_pem(p).ok())
+                 .map(|s| s.jkt()),
+             has_local_key: key_pem.is_some(),
++            enroll_key_jkt: enroll_pem
++                .as_deref()
++                .and_then(|p| DpopSigner::from_pem(p).ok())
++                .map(|s| s.jkt()),
++            has_enroll_key: enroll_pem.is_some(),
+         }
+     }
+ 
+@@ -706,6 +735,22 @@ impl IdentitySnapshot {
+         }
+     }
+ 
++    /// The done JWT's registration-key claim does not name `dpop_key.pem`.
++    ///
++    /// Checked separately from `key_mismatch` because the two keys are
++    /// independent: on this host the registration key stayed the same across
++    /// every ledger while the DHA key was replaced, so a check that only looks
++    /// at the bearer key reports one problem where there are two.
++    fn enroll_key_mismatch(&self) -> Option<(&str, &str)> {
++        match (
++            self.done_enroll_key_hash.as_deref(),
++            self.enroll_key_jkt.as_deref(),
++        ) {
++            (Some(claim), Some(local)) if claim != local => Some((claim, local)),
++            _ => None,
++        }
++    }
++
+     fn report(&self) {
+         let show = |v: &Option<String>| v.clone().unwrap_or_else(|| "<none>".to_string());
+         println!("  Identity on disk:");
+@@ -724,6 +769,68 @@ impl IdentitySnapshot {
+                 None => String::new(),
+             }
+         );
++
++        // The four key facts side by side. A mismatch here is what the CA acts
++        // on; comparing them pairwise in prose is what let the previous round
++        // miss that done_jwt was bound to a replaced key.
++        println!("\n  Keys (RFC 7638 thumbprints):");
++        println!(
++            "    {:<24} {:<50} {}",
++            "source", "thumbprint", "matches"
++        );
++        let rows: [(&str, Local, &Option<String>); 2] = [
++            (
++                "done_jwt dha_pub_key_hash",
++                Local::Dha,
++                &self.done_key_hash,
++            ),
++            (
++                "done_jwt enroll_pub_key_hash",
++                Local::Enroll,
++                &self.done_enroll_key_hash,
++            ),
++        ];
++        for (label, which, claimed) in rows {
++            let local = match which {
++                Local::Dha => &self.local_key_jkt,
++                Local::Enroll => &self.enroll_key_jkt,
++            };
++            let verdict = match (claimed.as_deref(), local.as_deref()) {
++                (Some(c), Some(l)) if c == l => "yes",
++                (Some(_), Some(_)) => "NO",
++                (Some(_), None) => "no local key",
++                (None, _) => "not claimed",
++            };
++            println!(
++                "    {:<24} {:<50} {}",
++                label,
++                claimed.clone().unwrap_or_else(|| "<none>".into()),
++                verdict
++            );
++        }
++        println!(
++            "    {:<24} {:<50} {}",
++            "dha_dpop_key.pem",
++            self.local_key_jkt.clone().unwrap_or_else(|| "<none>".into()),
++            if self.has_local_key { "" } else { "absent" }
++        );
++        println!(
++            "    {:<24} {:<50} {}",
++            "dpop_key.pem",
++            self.enroll_key_jkt.clone().unwrap_or_else(|| "<none>".into()),
++            if self.has_enroll_key { "" } else { "absent" }
++        );
++
++        if let Some(ref ids) = self.done_identifiers {
++            println!("\n  done_jwt identifiers (what the official client sends):");
++            let mut keys: Vec<&String> = ids.keys().collect();
++            keys.sort();
++            for k in keys {
++                if let Some(v) = ids[k].as_str() {
++                    println!("    {k:<34} {v}");
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -791,14 +898,28 @@ pub(crate) fn cmd_identity_check(mgr: &ConfigManager) -> Result<()> {
+     if let Some((claim, local)) = snap.key_mismatch() {
+         println!("\n  [X] bearer key: done_jwt.txt claims {claim}");
+         println!("                     local key is {local}");
++        println!("      The challenge answer is signed by the local key while the JWT");
++        println!("      names another, so the CA refuses with rejectedIdentifier.");
++        println!("      Fix: re-mint the done JWT (`dha-init` then `dha-done`).");
+         problems += 1;
+     } else if snap.done_key_hash.is_some() && snap.local_key_jkt.is_some() {
+         println!("  [OK] bearer key: done_jwt.txt names the local key");
+     }
++    if let Some((claim, local)) = snap.enroll_key_mismatch() {
++        println!("\n  [X] registration key: done_jwt.txt claims {claim}");
++        println!("                        dpop_key.pem is {local}");
++        problems += 1;
++    } else if snap.done_enroll_key_hash.is_some() && snap.enroll_key_jkt.is_some() {
++        println!("  [OK] registration key: done_jwt.txt names dpop_key.pem");
++    }
+     if snap.done_key_hash.is_some() && !snap.has_local_key {
+         println!("\n  [!] done_jwt.txt names a key but dha_dpop_key.pem is missing");
+         problems += 1;
+     }
++    if snap.done_enroll_key_hash.is_some() && !snap.has_enroll_key {
++        println!("\n  [!] done_jwt.txt names a key but dpop_key.pem is missing");
++        problems += 1;
++    }
+ 
+     if problems > 0 {
+         anyhow::bail!("{problems} identity inconsistency(ies) found");
