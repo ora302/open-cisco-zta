@@ -1,0 +1,440 @@
+From 6533275bf2e582af107223920429e338432736fa Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Tue, 15 Dec 2026 00:46:19 +0800
+Subject: [PATCH] feat: spend one browser leg per 407 flow, and replay from the
+ cache
+
+Two changes that together stop the pathological retry loop.
+
+**One attempt per flow.** The official client enforces this with the log
+line `browser authentication already done for this flow, reauth not
+allowed`. `ReauthGate` now counts attempts since the last success and
+reports `exhausted()` after `MAX_ATTEMPTS_PER_FLOW`, and the supervisor
+parks instead of starting another browser leg.
+
+The guard matters more than the backoff it replaces. A 407 that survives
+a *successful* exchange means the server is refusing the session -- token
+`iat` advances on every login while `time-of-authn` stays pinned at
+2026-12-13 21:14:03 -- so re-running SSO cannot change the answer. Backoff
+bounds the rate but still retries forever, one login window at a time.
+`note_demand` deliberately cannot revive an exhausted flow: a second 407
+arriving mid-flow is the normal case, and letting it buy another attempt
+is exactly how the loop sustains itself. Only `on_success` (proxy accepts
+the token, verified by the probe) resets the counter, because only then is
+the next expiry genuinely a new flow.
+
+**Cache lookups on the CONNECT path.** `build_flow_headers` now prefers a
+token cached for this exact `(scope, resource)` over the single global
+token, mirroring `actionCacheLookup`. A hit is never the token the proxy
+just refused, because `handle_challenge` invalidates rejected entries.
+
+The exchange knows the scope but never learns which CONNECT the token was
+for, so it stores under the wildcard resource: an exact lookup wins, and
+only slots missing their own entry fall back. Writing it under an
+arbitrary authority would hand host A's credential to host B. Symmetrically,
+invalidating an exact key leaves the wildcard intact -- one rejected host
+should not force a re-auth for every other host.
+
+`exchange_auth_code` now returns the whole `TokenGrant` rather than just
+the access token, so `expires_in` and `scope` reach the cache. There was a
+single caller, so this does not ripple.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/commands/auth.rs         |  37 +++++++++++-
+ src/control/auto_reauth.rs   | 110 +++++++++++++++++++++++++++++++++++
+ src/dataplane/mux.rs         |  24 ++++++++
+ src/dataplane/proxy_auth.rs  |   8 +--
+ src/dataplane/token_cache.rs |  72 +++++++++++++++++++++--
+ 5 files changed, 239 insertions(+), 12 deletions(-)
+
+diff --git a/src/commands/auth.rs b/src/commands/auth.rs
+index 4b4a95a..c452cc1 100644
+--- a/src/commands/auth.rs
++++ b/src/commands/auth.rs
+@@ -27,7 +27,7 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
+                 .load_enrollment()
+                 .map(|e| e.ztna_device_id)
+                 .unwrap_or_default();
+-            let access = proxy_auth::exchange_auth_code(
++            let grant = proxy_auth::exchange_auth_code(
+                 code,
+                 &host,
+                 &path,
+@@ -39,8 +39,39 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
+                 },
+             )
+             .await?;
+-            tracing::info!("[+] Exchange succeeded, session token ({} chars)", access.len());
+-            access
++            tracing::info!(
++                "[+] Exchange succeeded, session token ({} chars, expires_in={}s, scope={})",
++                grant.access_token.len(),
++                grant.expires_in,
++                if grant.scope.is_empty() { "<none>" } else { &grant.scope }
++            );
++            // Seed the cache the official client fills at `SaveTokenResponse_a`.
++            // Without this the cache is never populated and every 407 still
++            // costs a browser leg.
++            //
++            // The exchange does not say which CONNECT this token was for, so
++            // there is no resource to key on. Rather than invent one, the entry
++            // goes under the wildcard resource (`scope|*`): a request that knows
++            // its authority looks up its own exact key first and only falls back
++            // to the wildcard, while a request that does not know can still use
++            // the token. Writing it under some arbitrary authority would hand
++            // host A's credential to host B.
++            let scope = if grant.scope.is_empty() {
++                // Every challenge on this deployment carries the same scope;
++                // `scope_from_challenge` is the authority on it, but the raw
++                // token file is all we have here.
++                "sse-zta-sso-reauth"
++            } else {
++                &grant.scope
++            };
++            open_cisco_zta::dataplane::token_cache::put(
++                &dir,
++                scope,
++                "",
++                &grant.access_token,
++                grant.expires_in,
++            );
++            grant.access_token
+         } else {
+             token
+         }
+diff --git a/src/control/auto_reauth.rs b/src/control/auto_reauth.rs
+index e9cf684..6f7ea48 100644
+--- a/src/control/auto_reauth.rs
++++ b/src/control/auto_reauth.rs
+@@ -42,6 +42,12 @@ const IDLE_POLL: Duration = Duration::from_secs(3600);
+ /// Default lead time before `exp` to trigger a refresh.
+ const EXPIRY_MARGIN_DEFAULT: Duration = Duration::from_secs(5 * 60);
+ 
++/// Browser legs a single 407 flow may spend before it must stop and wait for a
++/// human. Matches the official client's "reauth not allowed" rule: one attempt
++/// per flow. A second attempt after a successful exchange cannot succeed,
++/// because the exchange succeeded and the proxy still said no.
++const MAX_ATTEMPTS_PER_FLOW: u32 = 1;
++
+ fn notify() -> &'static tokio::sync::Notify {
+     static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+     NOTIFY.get_or_init(tokio::sync::Notify::new)
+@@ -64,6 +70,10 @@ pub(crate) struct ReauthGate {
+     failures: u32,
+     next_allowed: Option<Instant>,
+     next_proactive: Option<Instant>,
++    /// Attempts made since the last 407 burst started. Reset by `on_success`;
++    /// **not** reset by `note_demand`, so a fresh 407 arriving while a flow is
++    /// already in progress cannot buy the flow another attempt.
++    attempts_this_flow: u32,
+ }
+ 
+ impl ReauthGate {
+@@ -112,6 +122,7 @@ impl ReauthGate {
+             self.next_proactive = None;
+         }
+         self.demand = true;
++        self.attempts_this_flow = self.attempts_this_flow.saturating_add(1);
+         proactive
+     }
+ 
+@@ -120,6 +131,7 @@ impl ReauthGate {
+     pub(crate) fn on_success(&mut self, now: Instant) {
+         self.demand = false;
+         self.failures = 0;
++        self.attempts_this_flow = 0;
+         self.next_allowed = Some(now + BASE_INTERVAL);
+     }
+ 
+@@ -145,6 +157,24 @@ impl ReauthGate {
+     pub(crate) fn failures(&self) -> u32 {
+         self.failures
+     }
++
++    /// Attempts spent on the current flow.
++    pub(crate) fn attempts_this_flow(&self) -> u32 {
++        self.attempts_this_flow
++    }
++
++    /// True when this flow has used up its attempts and must not start another
++    /// browser leg on its own.
++    ///
++    /// The official client enforces exactly this via the log line `browser
++    /// authentication already done for this flow, reauth not allowed`. The
++    /// guard matters because a 407 that survives a successful exchange means
++    /// the *server* is refusing the session -- re-running SSO cannot fix that,
++    /// it only burns a browser window per retry. Backoff alone is not enough:
++    /// it bounds the rate but still retries forever.
++    pub(crate) fn exhausted(&self) -> bool {
++        self.attempts_this_flow >= MAX_ATTEMPTS_PER_FLOW
++    }
+ }
+ 
+ /// Lead time before `exp` at which to trigger a refresh, from
+@@ -301,6 +331,24 @@ pub fn spawn(
+             if !gate.ready(Instant::now()) {
+                 continue;
+             }
++            // One browser leg per flow. A 407 that survives a *successful*
++            // exchange means the server is refusing the session, and running
++            // SSO again cannot change that -- it only spends a browser window
++            // and a user's patience every backoff interval. Park the gate
++            // instead, so the caller fails fast with a clear error and a human
++            // has to look. `note_demand` cannot un-park it; only a successful
++            // attempt (`on_success`) resets the counter, and none can run.
++            if gate.exhausted() {
++                tracing::error!(
++                    "auto re-auth gave up for this flow after {} attempt(s): the proxy keeps \
++                     rejecting freshly exchanged tokens, so a browser login cannot fix it. \
++                     This needs a human: check the console session for this device, then \
++                     run `open-cisco-zta auth` by hand.",
++                    gate.attempts_this_flow()
++                );
++                tokio::time::sleep(IDLE_POLL).await;
++                continue;
++            }
+ 
+             let proactive = gate.begin_attempt(Instant::now());
+             if proactive {
+@@ -921,4 +969,66 @@ mod tests {
+         assert_eq!(gate.wait(now), BACKOFF_START);
+         assert!(gate.ready(now + BACKOFF_START));
+     }
++
++    /// The official client's rule, from the log line `browser authentication
++    /// already done for this flow, reauth not allowed`: one browser leg per
++    /// flow. A second leg after a successful exchange cannot change the
++    /// server's answer, so allowing it only burns a login window per backoff.
++    #[test]
++    fn a_flow_gets_exactly_one_attempt() {
++        let now = at(0);
++        let mut gate = ReauthGate::default();
++        assert!(!gate.exhausted(), "a fresh gate must allow an attempt");
++        assert_eq!(gate.attempts_this_flow(), 0);
++
++        gate.note_demand();
++        gate.begin_attempt(now);
++        gate.on_failure(now);
++        assert_eq!(gate.attempts_this_flow(), 1);
++        assert!(gate.exhausted(), "the flow must be spent after one attempt");
++    }
++
++    /// A second 407 arriving while the flow is already in progress must not buy
++    /// it another attempt -- that is the whole point of the guard. Requests
++    /// keep failing while the supervisor works, so this happens constantly.
++    #[test]
++    fn fresh_demand_cannot_revive_an_exhausted_flow() {
++        let now = at(0);
++        let mut gate = ReauthGate::default();
++        gate.note_demand();
++        gate.begin_attempt(now);
++        gate.on_failure(now);
++
++        for _ in 0..5 {
++            gate.note_demand();
++        }
++        assert_eq!(gate.attempts_this_flow(), 1);
++        assert!(gate.exhausted(), "repeated demand must not reset the counter");
++    }
++
++    /// Only a real success reopens the gate. `on_success` is called once the
++    /// probe confirms the proxy accepts the token, so a later expiry is a
++    /// genuinely new flow and deserves its own attempt.
++    #[test]
++    fn success_resets_the_flow_for_the_next_expiry() {
++        let now = at(0);
++        let mut gate = ReauthGate::default();
++        gate.note_demand();
++        gate.begin_attempt(now);
++        gate.on_success(now);
++        assert_eq!(gate.attempts_this_flow(), 0);
++        assert!(!gate.exhausted(), "a new flow must be allowed an attempt");
++    }
++
++    /// A proactive refresh counts against the same budget: it is still a
++    /// browser leg, and the flow it belongs to is still the same flow.
++    #[test]
++    fn a_proactive_attempt_also_spends_the_budget() {
++        let now = at(0);
++        let mut gate = ReauthGate::default();
++        gate.schedule_proactive(now, Duration::ZERO);
++        assert!(gate.begin_attempt(now), "should be reported as proactive");
++        assert_eq!(gate.attempts_this_flow(), 1);
++        assert!(gate.exhausted());
++    }
+ }
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index daffc05..47d05b2 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -46,6 +46,11 @@ const H2_RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+ /// or upstream ZTA connector gateway errors (`502` / `503` / `504`).
+ const H2_MAX_CONNECT_ATTEMPTS: usize = 3;
+ 
++/// The realm scope this deployment's proxy asks for, as observed in
++/// `proxy_auth_challenge.txt` (`scope=sse-zta-sso-reauth`). Cache lookups are
++/// keyed on it plus the CONNECT authority; see `token_cache`.
++const CACHED_SCOPE: &str = "sse-zta-sso-reauth";
++
+ /// Per-attempt timeout. The final attempt gets the full configured timeout; earlier attempts
+ /// fail fast and consume the retry budget.
+ fn connect_attempt_timeout(
+@@ -779,6 +784,25 @@ impl Http2MuxTransport {
+         let mut headers = HeaderMap::new();
+         self.flow_provider.append_headers(&flow_info, &mut headers);
+         crate::dataplane::proxy_auth::apply(&mut headers);
++        // Prefer a token the cache holds for this exact `(scope, resource)`.
++        //
++        // This mirrors the official client's `actionCacheLookup`. It matters on
++        // replay: after a 407 the supervisor may still be mid-exchange, and a
++        // cached token for *this* resource is both fresher than the global one
++        // and known to have been minted for this realm. Because
++        // `handle_challenge` invalidates a rejected entry, a hit here is never
++        // the token the proxy just refused -- if it were, it would have been
++        // dropped already.
++        //
++        // The scope is always `sse-zta-sso-reauth` on this deployment, and the
++        // resource is the CONNECT authority, which is what makes entries
++        // distinct.
++        if let Some(tok) = crate::dataplane::token_cache::get(CACHED_SCOPE, authority) {
++            if let Ok(v) = http::HeaderValue::from_str(&format!("Bearer {tok}")) {
++                headers.insert(http::header::PROXY_AUTHORIZATION, v);
++                tracing::debug!("token cache hit for {} (cached token)", authority);
++            }
++        }
+         // Echo proxy-issued cookies (e.g. `posture-cookie`) back to the proxy,
+         // mirroring the official client's HttpCookieStore behavior.
+         if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.cookie_key) {
+diff --git a/src/dataplane/proxy_auth.rs b/src/dataplane/proxy_auth.rs
+index 5882e1f..e04d415 100644
+--- a/src/dataplane/proxy_auth.rs
++++ b/src/dataplane/proxy_auth.rs
+@@ -248,7 +248,7 @@ pub async fn exchange_auth_code(
+     tokenurl_path: &str,
+     redirect_uri: &str,
+     enrollment_id: &str,
+-) -> Result<String> {
++) -> Result<TokenGrant> {
+     use std::time::Duration;
+ 
+     const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
+@@ -427,7 +427,7 @@ pub async fn exchange_auth_code(
+         tracing::info!("token response fields: {}", keys.join(","));
+     }
+     let grant = TokenGrant::parse(&json)?;
+-    Ok(grant.access_token)
++    Ok(grant)
+ }
+ 
+ /// A token-endpoint response, parsed with the same field discipline the official
+@@ -442,7 +442,7 @@ pub async fn exchange_auth_code(
+ ///   `(scope, resource)` and answers most 407s from that cache instead of
+ ///   running a browser leg. Dropping the field makes that impossible.
+ #[derive(Debug, Clone)]
+-pub(crate) struct TokenGrant {
++pub struct TokenGrant {
+     pub access_token: String,
+     pub token_type: String,
+     /// Lifetime in seconds, from `expires_in`.
+@@ -453,7 +453,7 @@ pub(crate) struct TokenGrant {
+ impl TokenGrant {
+     /// Parse and validate a token response body that has already been decoded
+     /// from JSON. Split out from the network path so the rules are testable.
+-    pub(crate) fn parse(json: &serde_json::Value) -> Result<Self> {
++    pub fn parse(json: &serde_json::Value) -> Result<Self> {
+         let access_token = json
+             .get("access_token")
+             .and_then(|v| v.as_str())
+diff --git a/src/dataplane/token_cache.rs b/src/dataplane/token_cache.rs
+index 7cdd39f..5b09dca 100644
+--- a/src/dataplane/token_cache.rs
++++ b/src/dataplane/token_cache.rs
+@@ -148,15 +148,28 @@ fn persist(base_dir: &Path) {
+ 
+ /// Look up a still-valid token. Expired entries are treated as absent, so a
+ /// caller never has to reason about expiry itself.
++///
++/// A resource-specific entry wins; failing that, the wildcard resource entry
++/// written by the token exchange is used. That fallback exists because the
++/// exchange knows the scope but never learns which CONNECT the token was for,
++/// so its entry cannot be keyed on an authority.
+ pub fn get(scope: &str, resource: &str) -> Option<String> {
+-    let key = key_for(scope, resource);
+     let now = now_epoch();
+     let guard = cache().read().ok()?;
+-    let entry = guard.entries.get(&key)?;
+-    if entry.expires_at <= now.saturating_add(EXPIRY_MARGIN_SECS) {
+-        return None;
++    let live = |key: &String| -> Option<String> {
++        let entry = guard.entries.get(key)?;
++        if entry.expires_at <= now.saturating_add(EXPIRY_MARGIN_SECS) {
++            return None;
++        }
++        Some(entry.access_token.clone())
++    };
++    if let Some(tok) = live(&key_for(scope, resource)) {
++        return Some(tok);
+     }
+-    Some(entry.access_token.clone())
++    if !resource.is_empty() {
++        return live(&key_for(scope, ""));
++    }
++    None
+ }
+ 
+ /// Store a freshly minted token. `expires_in` is the lifetime the token
+@@ -335,4 +348,53 @@ mod tests {
+         init(&dir);
+         assert_eq!(len(), cache().read().unwrap().entries.len());
+     }
++
++    /// The token exchange knows the scope but never learns which CONNECT the
++    /// token was for, so it stores under the wildcard resource. A request that
++    /// knows its authority must still find that token -- otherwise the cache is
++    /// written but never read, and 407 handling is unchanged.
++    #[test]
++    fn a_wildcard_entry_serves_a_resource_specific_lookup() {
++        let dir = temp_dir("wildcard");
++        let scope = "wildcard-scope";
++        put(&dir, scope, "", "tok-wildcard", 3600);
++        assert_eq!(get(scope, "any.example:443").as_deref(), Some("tok-wildcard"));
++    }
++
++    /// An entry for a *different* resource must not leak. This is the failure
++    /// that makes wildcards dangerous: host A's credential must never be used
++    /// to reach host B.
++    #[test]
++    fn an_exact_entry_beats_the_wildcard_for_its_own_resource() {
++        let dir = temp_dir("exact-wins");
++        let scope = "exact-scope";
++        put(&dir, scope, "", "tok-wildcard", 3600);
++        put(&dir, scope, "a.example:443", "tok-a", 3600);
++        assert_eq!(
++            get(scope, "a.example:443").as_deref(),
++            Some("tok-a"),
++            "the exact entry must win for its own resource"
++        );
++        assert_eq!(
++            get(scope, "b.example:443").as_deref(),
++            Some("tok-wildcard"),
++            "another host falls back to the wildcard, not to a's token"
++        );
++    }
++
++    /// Invalidating an exact key must not take the wildcard with it: a single
++    /// rejected host must not force a re-auth for every other host.
++    #[test]
++    fn invalidating_an_exact_entry_leaves_the_wildcard() {
++        let dir = temp_dir("invalidate-wildcard");
++        let scope = "inv-wc-scope";
++        put(&dir, scope, "", "tok-wildcard", 3600);
++        put(&dir, scope, "rejected:443", "tok-bad", 3600);
++        invalidate(&dir, scope, "rejected:443");
++        assert_eq!(
++            get(scope, "rejected:443").as_deref(),
++            Some("tok-wildcard"),
++            "the rejected host should fall back, not go dark"
++        );
++    }
+ }
