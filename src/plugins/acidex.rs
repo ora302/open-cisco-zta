@@ -171,6 +171,163 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
+/// The hardware triple Windows reports: `(vendor, model, serial)`.
+///
+/// These used to be hardcoded to `("Microsoft Corporation", "Surface Laptop",
+/// "0123456789")` on the Windows path -- placeholder values, while the Linux
+/// path read the real ones out of `/sys/class/dmi/id/`. Reporting a Surface
+/// Laptop from an HP desktop is the kind of mismatch a service can reasonably
+/// refuse, and `0123456789` is not a serial number any OEM issues.
+///
+/// Three sources, most reliable first, because no single one is complete on
+/// Windows:
+///
+/// 1. `Win32_BIOS` via WMI -- the only place that reliably carries
+///    `SerialNumber`. `Win32_ComputerSystem` and `Win32_BaseBoard` are queried
+///    in the same call so model and vendor come from the same snapshot.
+/// 2. `HKLM\HARDWARE\DESCRIPTION\System\BIOS` -- populated from SMBIOS by the
+///    kernel, no subprocess needed, but `SystemSerialNumber` is frequently
+///    blank (it is on this machine).
+/// 3. Generic fallbacks, so the field is never empty.
+///
+/// Kept `#[allow(dead_code)]`-free on purpose: this is the live path.
+#[cfg(target_os = "windows")]
+fn detect_windows_hardware() -> (String, String, String) {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW: the service runs in session 0, and a stray console
+    // window would flash in the interactive session.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut vendor = String::new();
+    let mut model = String::new();
+    let mut serial = String::new();
+
+    // 1. WMI. One query, three fields, so they cannot disagree with each other.
+    // The PowerShell prints one value per line, in a fixed order, using a
+    // sentinel for an empty value so line positions stay meaningful.
+    let ps = "$ErrorActionPreference='SilentlyContinue'; \
+              $b=Get-CimInstance Win32_BIOS; \
+              $c=Get-CimInstance Win32_ComputerSystem; \
+              $d=Get-CimInstance Win32_BaseBoard; \
+              $v=@($b.Manufacturer,$c.Manufacturer,$d.Manufacturer) | Where-Object {$_} | Select-Object -First 1; \
+              $m=@($c.Model,$d.Product,$b.Version)                 | Where-Object {$_} | Select-Object -First 1; \
+              $s=@($b.SerialNumber,$d.SerialNumber)                | Where-Object {$_} | Select-Object -First 1; \
+              Write-Output \"V=$v\"; Write-Output \"M=$m\"; Write-Output \"S=$s\"";
+    if let Ok(out) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(v) = line.strip_prefix("V=") {
+                    if plausible(v) {
+                        vendor = v.to_string();
+                    }
+                } else if let Some(v) = line.strip_prefix("M=") {
+                    if plausible(v) {
+                        model = v.to_string();
+                    }
+                } else if let Some(v) = line.strip_prefix("S=") {
+                    if plausible(v) {
+                        serial = v.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Registry mirror, for whatever WMI did not supply.
+    if vendor.is_empty() || model.is_empty() || serial.is_empty() {
+        let reg = |name: &str| -> Option<String> {
+            let out = std::process::Command::new("reg")
+                .args([
+                    "query",
+                    r"HKLM\HARDWARE\DESCRIPTION\System\BIOS",
+                    "/v",
+                    name,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                // `    SystemManufacturer    REG_SZ    HP`
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some(name) {
+                    if parts.next() == Some("REG_SZ") {
+                        let rest: String = parts.collect::<Vec<_>>().join(" ");
+                        if plausible(&rest) {
+                            return Some(rest);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        if vendor.is_empty() {
+            vendor = reg("SystemManufacturer")
+                .or_else(|| reg("BaseBoardManufacturer"))
+                .unwrap_or_default();
+        }
+        if model.is_empty() {
+            model = reg("SystemProductName")
+                .or_else(|| reg("BaseBoardProduct"))
+                .unwrap_or_default();
+        }
+        if serial.is_empty() {
+            serial = reg("SystemSerialNumber")
+                .or_else(|| reg("BaseBoardSerialNumber"))
+                .unwrap_or_default();
+        }
+    }
+
+    if vendor.is_empty() {
+        vendor = "Generic".to_string();
+    }
+    if model.is_empty() {
+        model = "Workstation".to_string();
+    }
+    if serial.is_empty() {
+        // Better an honest absence marker than a fake serial: a made-up value
+        // looks like real data and can be matched against the wrong record.
+        serial = "Unknown".to_string();
+    }
+    (vendor, model, serial)
+}
+
+/// Reject placeholder strings some OEMs actually write into SMBIOS
+/// (`To be filled by O.E.M.`, `Default string`, `None`, the literal fake
+/// serial we used to emit). Accepting them would put us back where we started.
+#[cfg(target_os = "windows")]
+fn plausible(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() < 2 {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    const JUNK: &[&str] = &[
+        "to be filled by o.e.m.",
+        "to be filled by oem",
+        "default string",
+        "none",
+        "unknown",
+        "not specified",
+        "not applicable",
+        "n/a",
+        "system serial number",
+        "0123456789",
+        "123456789",
+        "0",
+    ];
+    !JUNK.iter().any(|j| lower == *j)
+}
+
 fn detect_macos_arch() -> &'static str {
     #[cfg(target_arch = "aarch64")]
     {
@@ -309,6 +466,12 @@ impl AcidexPayload {
                 }
             }
             OsProfile::Windows => {
+                // Real SMBIOS values, not placeholders. Reporting a Surface
+                // Laptop and serial `0123456789` from an HP desktop is a
+                // mismatch a service can legitimately reject; the Linux path
+                // has always read these for real.
+                let (hardware_vendor, hardware_model, hardware_serial) =
+                    detect_windows_hardware();
                 Self {
                     status: OriginStatus {
                         origin_type_name: "ztna_client".to_string(),
@@ -328,9 +491,9 @@ impl AcidexPayload {
                         },
                         system: SystemDetail {
                             hostname,
-                            hardware_vendor: "Microsoft Corporation".to_string(),
-                            hardware_model: "Surface Laptop".to_string(),
-                            hardware_serial: "0123456789".to_string(),
+                            hardware_vendor,
+                            hardware_model,
+                            hardware_serial,
                             udid,
                         },
                     },
@@ -457,6 +620,54 @@ mod tests {
             payload.acidex.client.global_udid,
             payload.acidex.system.udid.replace('-', "").to_uppercase()
         );
+    }
+
+    /// Placeholder strings in SMBIOS are common enough that some firmware
+    /// writes them verbatim. Accepting one would put a value on the wire that
+    /// looks like real data but identifies nothing -- which is exactly the
+    /// state the hardcoded `0123456789` left us in.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn placeholder_hardware_values_are_rejected() {
+        for junk in [
+            "0123456789",
+            "123456789",
+            "To be filled by O.E.M.",
+            "to be filled by oem",
+            "Default string",
+            "None",
+            "Unknown",
+            "System Serial Number",
+            "N/A",
+            "",
+            " ",
+            "0",
+        ] {
+            assert!(!plausible(junk), "should be rejected: {junk:?}");
+        }
+        for real in ["HP", "4CE8312NJ8", "HP ProDesk 480 G4 PCI MT", "846E"] {
+            assert!(plausible(real), "should be accepted: {real:?}");
+        }
+    }
+
+    /// The Windows payload must not carry the old placeholders. Guards against
+    /// someone reintroducing a literal in the profile body.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_profile_reports_real_hardware() {
+        let payload = AcidexPayload::with_profile(OsProfile::Windows);
+        assert_ne!(
+            payload.acidex.system.hardware_serial, "0123456789",
+            "the fake serial must not come back"
+        );
+        assert_ne!(
+            payload.acidex.system.hardware_model, "Surface Laptop",
+            "the fake model must not come back"
+        );
+        assert_ne!(payload.acidex.system.hardware_vendor, "Microsoft Corporation");
+        assert!(!payload.acidex.system.hardware_serial.is_empty());
+        assert!(!payload.acidex.system.hardware_model.is_empty());
+        assert!(!payload.acidex.system.hardware_vendor.is_empty());
     }
 }
 
