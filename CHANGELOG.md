@@ -76,15 +76,49 @@ AFTER : time-of-authn 12-15 15:44:41   iat 12-15 15:45:50   gap 69s     → 200 
 
 这是 `2026-12-14 13:40:57` 以来的首次成功连接。
 
+#### 慢速档 407 被 `END_STREAM` 打回 `400 Bad Request`
+
+（commit `4a1b714`，patch `0118`）
+
+**症状**：
+
+```
+2026-12-15T07:47:44Z  WARN  407 slow phase: attempt 1 for 10.51.114.12:25000
+                            returned 400 Bad Request; ending the slow phase
+```
+
+主重试循环跑了几百次 CONNECT 从未出现 400，只有慢速档出现，且每次都停在
+`attempt 1`。
+
+**根因**：`persist_through_407` 是全仓唯一一处 `send_request(request, true)`。
+第二个参数是 `end_of_stream`，`true` 会让 h2 在 HEADERS 帧上打 `END_STREAM`，
+语义上等于「这个请求没有 body，后面也不会有任何东西」。而 `CONNECT` 的隧道
+**本身就是那个 stream** —— 把 `END_STREAM` 打在它的 HEADERS 上，代理只能回
+`400 Bad Request`。
+
+慢速档对非 200/非 407 的处理是「代理已经表态，立刻结束」，
+于是 180 秒的恢复窗口被一个布尔值变成了 0 秒。
+
+**为什么之前没抓到**：这是全仓唯一的 `true`。主循环（`mux.rs:1239`）、
+测试、以及 `7f3b2f5`/`245a3fb` 全部历史版本都是 `false`。引入它的是
+`963a8bc` 新写的慢速档。而侦察 158 秒停顿（`flow_log` ids 256→312）那次
+实际是第 4 次**快速**重试就拿到 200，根本没走进慢速档。
+
+**验证**：不去断言调用参数，而是让 h2 服务端断言收到的请求
+`RecvStream` 尚未 end-of-stream。canary 反证 —— 把测试改回 `true` 立刻失败
+（`left: Some(true)` / `right: Some(false)`），确认测试钉的是线上行为。
+
 ### Added
 
 - `BrowserSession::current_cookie_value()`（`src/control/cdp.rs`）：
   读取 profile 中 cookie 的当前值，供 `wait_for_cookie` 作为跳过种子。
 - `token_cache::reload_from_disk()`（`src/dataplane/token_cache.rs`）：
   重新读取磁盘缓存并替换进程内副本，打通跨进程的 token 同步。
-- 回归测试 × 2：
+- 回归测试 × 3：
   - `a_stale_cookie_is_matched_by_its_whole_value`
   - `reload_picks_up_a_token_written_by_another_process`
+  - `a_tunnel_connect_keeps_the_stream_open` —— 用 h2 服务端断言 CONNECT
+    的请求流未带 `END_STREAM`，而不是断言调用参数
 
 ### Changed
 
@@ -96,8 +130,9 @@ AFTER : time-of-authn 12-15 15:44:41   iat 12-15 15:45:50   gap 69s     → 200 
 
 | 项目 | 结果 |
 |---|---|
-| `cargo test` | **207 + 17 全部通过，零失败** |
-| `patches/windows/replay.sh v0.2.4` | `applied: 115, failed: [], tree: identical (115 files)` |
+| `cargo test` | **208 + 17 全部通过，零失败** |
+| `patches/windows/replay.sh v0.2.4` | `applied: 117, failed: [], tree: identical (116 files)` |
+| 部署后实测 15 个目标 | **15/15 `REP=0`**，含曾 400 的 `10.51.114.12:25000`（0.4s） |
 
 ---
 
@@ -157,12 +192,43 @@ token 缓存不跨进程失效这类问题，**在单进程测试里永远测不
 
 单看一个字段「有没有变化」往往不够；要看它**相对谁**变化。
 
+### 5. 一个布尔值的代价，取决于它在哪条路径上
+
+慢速档的 400 只是把 `false` 写成了 `true`。它之所以能潜伏，是因为
+它长在一条**平时不走的路径**上：侦察时那次 158 秒停顿，实际是第 4 次
+快速重试就拿到了 200，慢速档根本没被执行。
+
+同一个参数在主循环里写对了三百次，也不能保证它在慢速档里是对的 ——
+**没被覆盖的路径等于没被检查过**。所以修完之后，测试不去断言调用参数，
+而是让 h2 服务端断言线上行为（请求流是否带 `END_STREAM`），
+并用一次 canary（改回 `true` 看它是否失败）证明这个测试真的会报警。
+
+### 6. `replay.sh` 比对的是 HEAD，不是工作区
+
+本轮第一次跑 `replay.sh v0.2.4` 得到：
+
+```
+tree: DIFFERS
+-dc28c8bd... CHANGELOG.md
+```
+
+（`-` 是 HEAD，`+` 是 replay。）
+
+第一反应是「patch 链有问题」，实际是 `CHANGELOG.md` 通过自己的 `docs:`
+提交直接入库、从未进入任何 patch，而 replay 只从 `v0.2.4` tag 出发按
+`series` 应用 patch。一个 HEAD 里有、但没有 patch 能产出的文件，
+正是这个检查要抓的东西。
+
+规矩：**先提交，再验证**。改动还在工作区时，replay 一定报 `DIFFERS`，
+与 patch 排序无关。
+
 ---
 
 ## 相关文档
 
 - `work/20261215-connect-header-compare/TOKEN-ALL-REJECTED.md` — 完整证据链
 - `work/20261215-connect-header-compare/FLOWLOG-VERDICT.md` — 官方客户端 407 行为分析
+- `work/20261215-connect-header-compare/SLOW-407-400-FIXED.md` — 慢速档 400 的根因与验证
 - `work/20261215-connect-header-compare/IT-ACTION-LIST.md` — 需 IT 配合的授权清单
 
 ## 已知遗留
@@ -170,3 +236,5 @@ token 缓存不跨进程失效这类问题，**在单进程测试里永远测不
 - `acsfwa-dev.intra.excelcom.co.id:443` 仍返回 `403`（`alert_code` 由 1013 变为 1014，
   `verdict_cache_interval` 由 30s 变为 300s）。这是账号缺少应用授权，
   与本次 407 修复无关，已列入 IT 清单。
+- `verdict_cache_scope` 三档语义尚未落地（2601=300s/global、1013=30s/process、
+  1014=300s/process）。当前缓存策略只会多问服务端几次，不会误放行。
