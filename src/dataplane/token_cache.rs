@@ -83,6 +83,22 @@ fn cache_path(base_dir: &Path) -> PathBuf {
 /// dropped here rather than on lookup, so the file does not grow without bound.
 pub fn init(base_dir: &Path) {
     let _ = BASE_DIR.set(base_dir.to_path_buf());
+    load_from_disk(base_dir);
+}
+
+/// Re-read the on-disk cache, replacing what this process holds in memory.
+///
+/// `reauth` runs as its own process: it exchanges the SSO cookie and writes the
+/// result through `put`, which lands on disk but in *its* address space. A
+/// long-running proxy would keep serving whatever it loaded at startup, so a
+/// successful re-auth would look like it did nothing until the service
+/// restarted. Calling this when the token file's mtime changes keeps the two
+/// processes in step.
+pub fn reload_from_disk(base_dir: &Path) {
+    load_from_disk(base_dir);
+}
+
+fn load_from_disk(base_dir: &Path) {
     let path = base_dir.join(CACHE_FILE);
     let Ok(text) = fs::read_to_string(&path) else {
         return;
@@ -265,6 +281,47 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    /// A token written by another process has to become visible here.
+    ///
+    /// `reauth` runs as its own process and calls `put`, which persists to
+    /// disk. This process loaded the cache at startup and would otherwise keep
+    /// serving the old entry forever -- the exact failure that left a freshly
+    /// authenticated token unused while every CONNECT still drew a 407.
+    #[test]
+    fn reload_picks_up_a_token_written_by_another_process() {
+        let dir = temp_dir("reload");
+        let scope = "sse-zta-sso-reauth";
+        let resource = "reload.example:443";
+        put(&dir, scope, resource, "tok-old", 3600);
+        assert_eq!(get(scope, resource).as_deref(), Some("tok-old"));
+
+        // Simulate the other process: persist a store holding the new token
+        // without touching this process's in-memory copy.
+        let mut store = Store::default();
+        store.entries.insert(
+            key_for(scope, resource),
+            Entry {
+                access_token: "tok-new".to_string(),
+                expires_at: now_epoch() + 3600,
+                stored_at: now_epoch(),
+            },
+        );
+        let json = serde_json::to_vec(&store).unwrap();
+        fs::write(dir.join(CACHE_FILE), json).unwrap();
+
+        assert_eq!(
+            get(scope, resource).as_deref(),
+            Some("tok-old"),
+            "without a reload the stale entry must still be served"
+        );
+        reload_from_disk(&dir);
+        assert_eq!(
+            get(scope, resource).as_deref(),
+            Some("tok-new"),
+            "reload must adopt what the other process wrote"
+        );
     }
 
     /// The cache is global, so tests must not assume it starts empty; every

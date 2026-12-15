@@ -101,11 +101,35 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
 pub(crate) fn spawn_auth_watch(mgr: &ConfigManager) {
     let dir = mgr.base_dir().to_path_buf();
     let inbox = dir.join("proxy_auth_token_inbox.txt");
+    let token_path = dir.join(proxy_auth::TOKEN_FILE);
     let last_sig = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let last_token_mtime = std::sync::Arc::new(std::sync::Mutex::new(
+        std::fs::metadata(&token_path).and_then(|m| m.modified()).ok(),
+    ));
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
         loop {
             interval.tick().await;
+            // `reauth` is a separate process: it writes the new token and the
+            // token cache, but this process still holds the old entries in
+            // memory. Watching the token file's mtime is enough to notice and
+            // pull the new cache in, so a successful re-auth takes effect
+            // without restarting the proxy.
+            if let Ok(mtime) = std::fs::metadata(&token_path).and_then(|m| m.modified()) {
+                let changed = {
+                    let mut guard = last_token_mtime.lock().unwrap();
+                    let changed = guard.as_ref() != Some(&mtime);
+                    if changed {
+                        *guard = Some(mtime);
+                    }
+                    changed
+                };
+                if changed {
+                    open_cisco_zta::dataplane::token_cache::reload_from_disk(&dir);
+                    proxy_auth::reload_from_disk();
+                    tracing::info!("auth-watch: {} changed on disk; token cache reloaded", proxy_auth::TOKEN_FILE);
+                }
+            }
             let Ok(raw) = std::fs::read_to_string(&inbox) else { continue };
             let content = raw.trim();
             if content.is_empty() {
