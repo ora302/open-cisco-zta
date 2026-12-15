@@ -1,0 +1,52 @@
+From 498bd591797d3f50956b8ede5c2a9cc286cd4632 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Tue, 15 Dec 2026 11:47:31 +0800
+Subject: [PATCH] fix(dataplane): stop sending a hardcoded
+ network-fingerprints-matched=false
+
+This header used to be sent as a literal "false" on every CONNECT. That
+is not a neutral default -- it affirmatively tells the proxy the network
+fingerprint does not match, which is a different claim from having no
+opinion about it.
+
+Neither side has fingerprint data to match against. The official
+enrollment's ztnaConfig has no network_fingerprints key at all, and ours
+deserialises to None (ztna_config.json carries null). So the "false" was
+never derived from anything; it was a placeholder of the same family as
+the hardcoded Surface Laptop hardware triple removed in 0105.
+
+A false here can plausibly cost us the tunnel the official client is
+granted, and omitting the header lets the proxy fall back to its own
+evaluation instead of deferring to a value we invented. Restore it only
+alongside real fingerprint comparison, i.e. when
+ZtnaConfig::network_fingerprints is Some(_).
+---
+ src/plugins/mod.rs | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/plugins/mod.rs b/src/plugins/mod.rs
+index 9e018c4..d551e2c 100644
+--- a/src/plugins/mod.rs
++++ b/src/plugins/mod.rs
+@@ -75,6 +75,20 @@ impl FlowMetadataProvider for DefaultAcidexProvider {
+         if let Some(ip) = local_private_ip() {
+             insert_str("x-acidex-network-private-ip", &ip);
+         }
+-        insert_str("x-zta-network-fingerprints-matched", "false");
++        // `x-zta-network-fingerprints-matched` used to be sent as a hardcoded
++        // "false". That is not a neutral default: it *affirmatively* tells the
++        // proxy the network fingerprint does not match, which is a different
++        // claim from having no opinion.
++        //
++        // Neither side actually has fingerprint data to match against -- the
++        // official enrollment's `ztnaConfig` has no `network_fingerprints` key
++        // at all, and ours deserialises to `None` -- so "false" was never
++        // derived from anything. A `false` here can plausibly cost us the same
++        // tunnel the official client is granted, and omitting the header lets
++        // the proxy fall back to its own evaluation instead of deferring to a
++        // value we made up.
++        //
++        // Restore this only alongside real fingerprint comparison, i.e. when
++        // `config::schema::ZtnaConfig::network_fingerprints` is `Some(_)`.
+     }
+ }

@@ -102,3 +102,6 @@
 0103-replay-hold-300s.patch
 0104-dump-connect-headers.patch
 0105-real-smbios-hardware.patch
+0106-dump-challenge.patch
+0107-no-hardcoded-fingerprint-false.patch
+0108-win-build-env.patch
