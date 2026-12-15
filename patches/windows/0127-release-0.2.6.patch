@@ -1,0 +1,51 @@
+From 3ca906ff326048756e208ae98cecad447708056a Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Tue, 15 Dec 2026 22:15:10 +0800
+Subject: [PATCH] chore(release): bump version to v0.2.6
+
+---
+ Cargo.lock              | 2 +-
+ Cargo.toml              | 2 +-
+ packaging/arch/PKGBUILD | 2 +-
+ 3 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 3594c60..4004cfc 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1121,7 +1121,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+ 
+ [[package]]
+ name = "open-cisco-zta"
+-version = "0.2.5"
++version = "0.2.6"
+ dependencies = [
+  "anyhow",
+  "base64 0.22.1",
+diff --git a/Cargo.toml b/Cargo.toml
+index c5200e1..6947c36 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "open-cisco-zta"
+-version = "0.2.5"
++version = "0.2.6"
+ edition = "2021"
+ authors = ["LittleCrabby"]
+ description = "High-performance alternative client for Cisco Secure Access ZTNA"
+diff --git a/packaging/arch/PKGBUILD b/packaging/arch/PKGBUILD
+index 06e3e0f..43d3eef 100644
+--- a/packaging/arch/PKGBUILD
++++ b/packaging/arch/PKGBUILD
+@@ -1,6 +1,6 @@
+ # Maintainer: LittleCrabby
+ pkgname=open-cisco-zta
+-pkgver=0.2.5
++pkgver=0.2.6
+ pkgrel=1
+ pkgdesc="High-performance alternative client for Cisco Secure Access ZTNA"
+ arch=('x86_64')
+-- 
+2.55.0.windows.3
+
