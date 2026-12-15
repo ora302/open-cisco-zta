@@ -96,6 +96,54 @@ fn retry_407_backoff(seen: usize) -> Duration {
     H2_407_BACKOFF.saturating_mul(1u32 << shift)
 }
 
+/// After the fast retries are exhausted, how long to keep re-offering the
+/// *same* credential before concluding the credential is the problem.
+///
+/// This is the second, much slower recovery path the official client exhibits,
+/// and it is the one the fast-retry loop cannot cover. `flow_log` ids 256 -> 312:
+///
+/// ```text
+/// id=256  11:31:03.929  407  10.51.115.22:25000  src=53505  (t=246ms)
+/// id=312  11:32:36.529  200  10.51.115.22:25000  src=53505  (t=438ms)
+/// ```
+///
+/// Same `src_port` (53505), same `request_id` (`b5ec9b90-a112-4b03-908f-c062d76931cf`),
+/// same trace-id (`18e30842a7117b1920bd1b8a0c3a8f7f`), **158 seconds** apart,
+/// and `upload=547 / download=1453` on the success. Nothing about the
+/// credential changed in between -- this was a `407` held open until the
+/// proxy's session context came back, not a 407 awaiting a re-login.
+///
+/// So a `407` has two possible resolutions: milliseconds (the common case) or
+/// minutes (when the session context itself is being rebuilt). Bailing after
+/// 2.76s of fast retries abandons the second kind; holding for
+/// `ZTA_REPLAY_HOLD_SECS` *while waiting for a token to change* never
+/// resolves it either, because there is no token change coming. The slow path
+/// has to retry the same credential on a timer, which is what this constant
+/// sizes.
+const H2_407_SLOW_WINDOW: Duration = Duration::from_secs(180);
+
+/// Interval between attempts inside `H2_407_SLOW_WINDOW`.
+///
+/// Deliberately not a tight loop: the proxy is telling us "not yet", and each
+/// attempt costs a CONNECT round-trip plus a stream. Every 5s over the
+/// 180s window is 36 extra attempts, which is cheap next to a 158s stall and
+/// far denser than the official client needs (it needed exactly one).
+const H2_407_SLOW_INTERVAL: Duration = Duration::from_secs(5);
+
+/// `H2_407_SLOW_WINDOW`, overridable with `ZTA_407_SLOW_SECS`. A `0` disables
+/// the slow phase entirely, restoring "fail after the fast retries" for an
+/// operator who would rather see the error immediately.
+fn slow_407_timeout() -> Duration {
+    match std::env::var("ZTA_407_SLOW_SECS") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => H2_407_SLOW_WINDOW,
+        },
+        Err(_) => H2_407_SLOW_WINDOW,
+    }
+}
+
+
 /// The realm scope this deployment's proxy asks for, as observed in
 /// `proxy_auth_challenge.txt` (`scope=sse-zta-sso-reauth`). Cache lookups are
 /// keyed on it plus the CONNECT authority; see `token_cache`.
@@ -1013,6 +1061,120 @@ impl Http2MuxTransport {
         (host_str, port_num, headers)
     }
 
+    /// The slow half of `407` recovery: keep re-offering the *same* credential
+    /// on a wall-clock timer until the proxy stops saying `407`, or the window
+    /// closes.
+    ///
+    /// This exists because the `flow_log` shows two distinct recovery speeds
+    /// for the identical request (same `request_id`, same `src_port`, same
+    /// trace-id):
+    ///
+    /// * **121-540ms** -- ids 505->506, 525->526, 575->576, 496->497, 628->629.
+    ///   The fast retry loop in `open_h2_stream` covers these.
+    /// * **158s** -- id 256 -> 312 on `10.51.115.22:25000`, `src_port=53505`,
+    ///   `request_id=b5ec9b90-…`, `upload=547 / download=1453`.
+    ///
+    /// The second one is why "wait for the token to change" was the wrong
+    /// mechanism: no token changed. The proxy simply accepted the same
+    /// credential 158 seconds later, once its own session context had been
+    /// rebuilt. Waiting for a *refresh* can only time out in that scenario;
+    /// waiting for *acceptance* is what actually converges.
+    ///
+    /// Returns `Ok(Some(tunnel))` the moment an attempt succeeds, `Ok(None)`
+    /// when the window closes with the proxy still refusing, and `Err` only on
+    /// a hard local failure (e.g. the request could not be rebuilt).
+    async fn persist_through_407<F>(
+        &self,
+        authority: &str,
+        build_request: &F,
+    ) -> Result<Option<H2TunnelStream>>
+    where
+        F: Fn() -> Result<Request<()>>,
+    {
+        let window = slow_407_timeout();
+        if window.is_zero() {
+            return Ok(None);
+        }
+        let deadline = tokio::time::Instant::now() + window;
+        let (conn_id, mut ready_client) = match self.get_or_create_client().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    "could not re-establish the H2 mux connection for the 407 slow phase on {}: {e:#}",
+                    authority
+                );
+                return Ok(None);
+            }
+        };
+        // `conn_id` is only used for the log line below; keep the binding
+        // explicit so a future refactor cannot silently drop the context.
+        let _ = conn_id;
+
+        let mut attempt_no = 0usize;
+        while tokio::time::Instant::now() + H2_407_SLOW_INTERVAL < deadline {
+            tokio::time::sleep(H2_407_SLOW_INTERVAL).await;
+            attempt_no += 1;
+            // Rebuild from the current token each time: a *different* flow may
+            // have refreshed it while we waited, and the whole point is to send
+            // the newest credential we hold.
+            let request = match build_request() {
+                Ok(r) => r,
+                Err(e) => return Err(e),
+            };
+            let (response_future, send_stream) = match ready_client.send_request(request, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(
+                        "407 slow phase: could not send attempt {attempt_no} for {authority}: {e:?}"
+                    );
+                    continue;
+                }
+            };
+            let response = match tokio::time::timeout(H2_RETRY_CONNECT_TIMEOUT, response_future).await
+            {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        "407 slow phase: attempt {attempt_no} for {authority} failed: {e:?}"
+                    );
+                    drop(send_stream);
+                    continue;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "407 slow phase: attempt {attempt_no} for {authority} timed out"
+                    );
+                    drop(send_stream);
+                    continue;
+                }
+            };
+            let status = response.status();
+            if status == http::StatusCode::OK {
+                let (_, recv_stream) = response.into_parts();
+                crate::dataplane::verdict_cache::invalidate(authority);
+                return Ok(Some(H2TunnelStream::new(send_stream, recv_stream)));
+            }
+            if status != http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                // Not a 407 any more -- the proxy has made up its mind some
+                // other way. Hand the decision back to the caller rather than
+                // burning the rest of the window: a `403` here is a policy
+                // verdict and will not become a `200`.
+                tracing::warn!(
+                    "407 slow phase: attempt {attempt_no} for {authority} returned {status}; \
+                     ending the slow phase"
+                );
+                drop(send_stream);
+                return Ok(None);
+            }
+            drop(send_stream);
+            tracing::info!(
+                "407 slow phase: attempt {attempt_no} for {authority} still 407 ({}s elapsed)",
+                window.saturating_sub(deadline.saturating_duration_since(tokio::time::Instant::now())).as_secs()
+            );
+        }
+        Ok(None)
+    }
+
     async fn open_h2_stream<F>(
         &self,
         authority: &str,
@@ -1225,16 +1387,28 @@ impl Http2MuxTransport {
                 );
             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
                 // A `407` here is a retry hint, not an authentication failure --
-                // see `H2_407_MAX_RETRIES` for the `flowlog.db` evidence. The
-                // short version: the official client answers 16 steady-state
-                // `407`s with a `200` on the *same* `src_port` in 121-540ms,
-                // with no token re-minted and no browser leg. Retrying the
-                // same credential is the correct move, and it is what lets a
-                // burst of 55 concurrent `407`s converge instead of all timing
-                // out.
+                // see `H2_407_MAX_RETRIES` / `H2_407_SLOW_WINDOW` for the
+                // `flow_log` evidence. The short version: the official client
+                // resolves a `407` with a `200` on the *same* `src_port` and the
+                // *same* `request_id`, either in 121-540ms (ids 505/525/575/
+                // 496/628) or after 158s (id 256 -> 312). Both are recoveries
+                // of the same credential, so both are worth chasing before we
+                // tell anyone their login is broken.
+                //
+                // Recovery therefore has two speeds and one precondition:
+                //
+                //   fast  <= H2_407_MAX_RETRIES tries, 120..960ms apart
+                //   slow  <= H2_407_SLOW_WINDOW, one try every H2_407_SLOW_INTERVAL
+                //
+                // The slow phase used to be `hold_until_refreshed`, which only
+                // makes progress if the *token* changes. In the 256 -> 312 case
+                // no token ever changed -- the same credential simply started
+                // being accepted 158s later -- so waiting for a refresh would
+                // have been a 300s no-op. Waiting and refreshing are different
+                // things; only now are they separate code paths.
                 h2_407_seen += 1;
+                drop(send_stream);
                 if h2_407_seen <= H2_407_MAX_RETRIES {
-                    drop(send_stream);
                     let backoff = retry_407_backoff(h2_407_seen);
                     // Do NOT touch the token: no cache invalidation, no
                     // `handle_challenge`, no `reauth_url.txt`, no `auto_reauth`
@@ -1252,24 +1426,49 @@ impl Http2MuxTransport {
                     tokio::time::sleep(backoff).await;
                     continue;
                 }
-                // Only after `H2_407_MAX_RETRIES` consecutive `407`s on the
-                // same authority do we treat it as the real thing. Even then
-                // the token is only invalidated, not re-minted: the supervisor
-                // decides whether a browser leg is warranted.
+                // Slow phase: keep offering the same credential on a timer.
+                // Still no token surgery -- if the credential were the problem
+                // the proxy would have said `403` with a `zta_details` verdict
+                // (that is what all 226 of its refusals look like).
+                //
+                // Implemented as an explicit send loop rather than `continue`
+                // so it neither consumes nor depends on the `attempt` budget:
+                // its bound is wall-clock (`H2_407_SLOW_WINDOW`), and its
+                // progress is "the proxy stopped saying 407", not "we tried N
+                // times".
+                match self
+                    .persist_through_407(authority, &build_request)
+                    .await
+                {
+                    Ok(Some(tunnel)) => {
+                        tracing::info!(
+                            "session context recovered after a persistent 407; {} for {} is up",
+                            proto_label,
+                            authority
+                        );
+                        return Ok(tunnel);
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Err(e),
+                }
+                // Genuinely persistent. *Now* it is fair to say the credential
+                // is suspect: record the challenge so `auto_reauth` can decide
+                // whether a browser leg is warranted, and let it hold further
+                // only if a refresh is actually expected.
                 let rejected = crate::dataplane::proxy_auth::current();
                 crate::dataplane::proxy_auth::handle_challenge(
                     response.headers(),
                     authority,
                     rejected.as_deref(),
                 );
-                if crate::control::auto_reauth::enabled() && has_more_attempts {
+                if crate::control::auto_reauth::enabled() {
                     let hold = replay_hold_timeout();
                     if !hold.is_zero() {
                         tracing::warn!(
-                            "HTTP/2 {} for {} still 407 after {} retries; holding up to {:?} for a refreshed token",
+                            "HTTP/2 {} for {} still 407 after {:?} of retries; holding up to {:?} for a refreshed token",
                             proto_label,
                             authority,
-                            H2_407_MAX_RETRIES,
+                            slow_407_timeout(),
                             hold
                         );
                         if crate::dataplane::proxy_auth::hold_until_refreshed(rejected, hold).await {
@@ -1289,10 +1488,10 @@ impl Http2MuxTransport {
                     }
                 }
                 bail!(
-                    "HTTP/2 {} proxy authentication required (407) for {} after {} retries",
+                    "HTTP/2 {} proxy authentication required (407) for {} after {:?}",
                     proto_label,
                     authority,
-                    H2_407_MAX_RETRIES
+                    slow_407_timeout()
                 );
             } else {
                 bail!(
@@ -1481,6 +1680,28 @@ mod tests {
         assert!(second > Duration::from_millis(120));
         assert!(third > second);
         assert!(late <= Duration::from_millis(960));
+    }
+
+    /// The slow phase has to outlast the 158s stall in `flow_log` ids
+    /// 256 -> 312. Anything shorter abandons exactly the case it exists for.
+    #[test]
+    fn the_slow_407_window_covers_the_observed_158s_stall() {
+        assert!(
+            H2_407_SLOW_WINDOW > Duration::from_secs(158),
+            "slow 407 window must outlast the 256->312 stall, got {:?}",
+            H2_407_SLOW_WINDOW
+        );
+    }
+
+    /// Polling must be sparse enough to be cheap and dense enough to notice
+    /// recovery promptly: at least one attempt inside the observed window, and
+    /// no more than a few dozen over the whole hold.
+    #[test]
+    fn the_slow_407_poll_interval_is_neither_a_hot_loop_nor_a_stall() {
+        assert!(H2_407_SLOW_INTERVAL >= Duration::from_secs(1));
+        let attempts = H2_407_SLOW_WINDOW.as_secs() / H2_407_SLOW_INTERVAL.as_secs();
+        assert!(attempts >= 10, "too few slow-phase attempts: {attempts}");
+        assert!(attempts <= 60, "slow phase would hammer the proxy: {attempts}");
     }
 
     #[tokio::test]
