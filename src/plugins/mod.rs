@@ -75,6 +75,20 @@ impl FlowMetadataProvider for DefaultAcidexProvider {
         if let Some(ip) = local_private_ip() {
             insert_str("x-acidex-network-private-ip", &ip);
         }
-        insert_str("x-zta-network-fingerprints-matched", "false");
+        // `x-zta-network-fingerprints-matched` used to be sent as a hardcoded
+        // "false". That is not a neutral default: it *affirmatively* tells the
+        // proxy the network fingerprint does not match, which is a different
+        // claim from having no opinion.
+        //
+        // Neither side actually has fingerprint data to match against -- the
+        // official enrollment's `ztnaConfig` has no `network_fingerprints` key
+        // at all, and ours deserialises to `None` -- so "false" was never
+        // derived from anything. A `false` here can plausibly cost us the same
+        // tunnel the official client is granted, and omitting the header lets
+        // the proxy fall back to its own evaluation instead of deferring to a
+        // value we made up.
+        //
+        // Restore this only alongside real fingerprint comparison, i.e. when
+        // `config::schema::ZtnaConfig::network_fingerprints` is `Some(_)`.
     }
 }
