@@ -123,6 +123,50 @@ pub(crate) fn is_sensitive_header(name: &str) -> bool {
         .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
 }
 
+/// Replace every `zta_details="<base64>"` argument with the decoded JSON.
+///
+/// Returns `None` when there is no such argument, so the caller falls through
+/// to the generic redactor. A blob that fails to decode as JSON is left to be
+/// redacted normally -- an unrecognised shape is the one case where masking is
+/// the right answer, since a JWE would still be a credential.
+fn redact_zta_details(input: &str) -> Option<String> {
+    use base64::Engine as _;
+
+    const MARK: &str = "zta_details=\"";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut found = false;
+
+    while let Some(pos) = rest.find(MARK) {
+        let after = &rest[pos + MARK.len()..];
+        let Some(end) = after.find('"') else { break };
+        let blob = &after[..end];
+
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(blob)
+            .ok()
+            .or_else(|| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(blob.trim_end_matches('='))
+                    .ok()
+            })
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+
+        out.push_str(&rest[..pos]);
+        match decoded {
+            Some(json) => {
+                out.push_str("zta_details=");
+                out.push_str(&json.to_string());
+                found = true;
+            }
+            None => out.push_str(MARK),
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    if found { Some(out) } else { None }
+}
+
 /// Mask JWT and Bearer values inside arbitrary text (response bodies, header
 /// values that are not on the sensitive list, debug payloads).
 pub(crate) fn redact_secrets(input: &str) -> String {
@@ -131,6 +175,25 @@ pub(crate) fn redact_secrets(input: &str) -> String {
             .as_bytes()
             .windows(needle.len())
             .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    }
+
+    // `proxy-status: error="…";zta_details="<base64>"` is the one blob that
+    // *must* survive redaction. It is not a credential: it is the proxy's
+    // actual policy verdict, base64 of plain JSON --
+    //
+    //   {"alert_category":4,"alert_code":2601,"message":"Access Denied",
+    //    "long_message":"Access to this application using this protocol is
+    //    not allowed. …","verdict_cache_interval":300,"verdict_cache_scope":"global"}
+    //
+    // -- confirmed by dumping the same header out of the official agent's
+    // heap. It *looks* like a JWT (starts with `eyJ`) purely because the JSON
+    // begins `{"`, so the generic JWT rule below was masking the single most
+    // informative field in the whole response. Decoding it first turns
+    // "compliance_issue" from a category name into an answer.
+    if find_ci(input, "zta_details").is_some() {
+        if let Some(out) = redact_zta_details(input) {
+            return out;
+        }
     }
 
     let mut out = String::with_capacity(input.len());
@@ -1401,6 +1464,36 @@ mod tests {
         assert!(out.contains("dpop: <redacted>"), "{out}");
         assert!(out.contains("x-request-id: abc-123"), "{out}");
         assert!(!out.contains("eyJ"), "credential leaked: {out}");
+    }
+
+    /// The bug this guards: `zta_details` is base64 of JSON, so it starts
+    /// `eyJ` exactly like a JWT. The generic JWT rule was masking the proxy's
+    /// actual verdict -- the only field that says *why* access was denied --
+    /// because it happened to look like a credential.
+    #[test]
+    fn redact_secrets_decodes_zta_details_instead_of_masking_it() {
+        use base64::Engine as _;
+        let verdict = r#"{"alert_category":4,"alert_code":2601,"message":"Access Denied","long_message":"Access to this application using this protocol is not allowed.","verdict_cache_interval":300,"verdict_cache_scope":"global"}"#;
+        let blob = base64::engine::general_purpose::STANDARD.encode(verdict);
+        assert!(blob.starts_with("eyJ"), "precondition: the blob looks like a JWT");
+        let header = format!("error=\"destination_protocol_prohibited\";zta_details=\"{blob}\"");
+
+        let out = redact_secrets(&header);
+        assert!(!out.contains(&blob), "raw blob should be gone: {out}");
+        assert!(!out.contains("<redacted-jwt>"), "verdict was masked: {out}");
+        assert!(out.contains("\"alert_code\":2601"), "code lost: {out}");
+        assert!(out.contains("destination_protocol_prohibited"), "class lost: {out}");
+    }
+
+    /// An unparseable blob is the one case where masking must still win: a JWE
+    /// in that position would be a real credential.
+    #[test]
+    fn redact_secrets_still_masks_an_undecodable_zta_details() {
+        let jwt = ["ey", "Jh", "bGciOi", ".", "w", ".", "y"].concat();
+        let header = format!("zta_details=\"{jwt}\"");
+        let out = redact_secrets(&header);
+        assert!(!out.contains(&jwt), "undecodable blob leaked: {out}");
+        assert!(out.contains("<redacted-jwt>"), "{out}");
     }
 
     #[test]
