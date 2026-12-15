@@ -113,3 +113,5 @@
 0114-407-slow-recovery.patch
 0115-ignore-stale-authcode.patch
 0116-reload-token-cache.patch
+0117-changelog.patch
+0118-connect-keeps-stream-open.patch
