@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased] — 2026-12-15
+## [0.2.5] — 2026-12-15
 
 ### Fixed
 
@@ -124,6 +124,13 @@ AFTER : time-of-authn 12-15 15:44:41   iat 12-15 15:45:50   gap 69s     → 200 
 
 ### Changed
 
+- **407 的语义从「认证失败」改为「重试提示」**（commit `245a3fb`，patch `0113`）。
+  这是本轮最面向用户的行为变更：先前每次 407 都会走 `handle_challenge`，
+  弹出浏览器、要求重新登录 —— 而官方客户端在同样场景下**不重认证**，
+  只是在同一 `src_port` 上重发。
+  现在 407 先免费重试 5 次（120/240/480/960/960ms），
+  只有持续不收敛才进入慢速档、最后才考虑刷新凭证。
+  观测依据：官方 16 次稳态 407 全部在 121–540ms 内以同端口 200 解决。
 - `wait_for_cookie` 与 `read_cookie_from_target` 增加 `skip` 参数；
   `read_cookie_from_target` 额外接收 `stale_seen` 用于一次性告警，
   避免每秒轮询刷屏。
