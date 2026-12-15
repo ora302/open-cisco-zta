@@ -1,0 +1,79 @@
+From d71adf88da95026abba91b339176c26214be7f0a Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Tue, 15 Dec 2026 22:12:22 +0800
+Subject: [PATCH] docs: add the 0.2.6 section
+
+Records the flaky-test fix and the TPM probe. Both are test-only, so the
+section says so up front -- a reader checking whether 0.2.6 changes
+behaviour should not have to diff the tree to find out it does not.
+
+The flaky entry keeps the three-runs-three-answers symptom, because that
+is what makes it recognisable. "Sometimes fails" is easy to shrug off;
+"a different test each run" points straight at shared state.
+---
+ CHANGELOG.md | 49 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index f397786..0c9cafc 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
+ 
+ ---
+ 
++## [0.2.6] — 2026-12-15
++
++只有测试改动，没有产品代码变更，二进制行为与 `0.2.5` 一致。
++
++### Fixed
++
++#### `cargo test` 是 flaky 的
++
++**症状**：连续跑三次，三次结果不同——第一次
++`round_trips_a_token` 和 `dha_http_initialization_response_enters_the_staged_flow`
++失败，第二次换成 `invalidating_spares_a_wildcard_holding_a_different_token`，
++第三次全绿。
++
++**根因**：`token_cache` 的 `CACHE` 是进程级 `OnceLock<RwLock<Store>>`，
++而 `init` / `reload_from_disk` 用 `*w = live` **整体替换**它。这在生产环境是
++正确的（只有一个 `BASE_DIR`），但 `cargo test` 下 13 个用例并行跑 13 个不同
++临时目录，一个用例的 reload 会把另一个用例正在断言的条目清空。
++
++模块原本就知道缓存是全局的——`round_trips_a_token` 的注释写着
++"tests must not assume it starts empty"——但唯一 key 挡不住整体替换。
++
++**修法**：测试模块加共享 `Mutex`，让 13 个用例串行。产品代码未改。
++
++**验证**：连跑 5 次，每次 `209 passed, 0 failed, 1 ignored`。
++
++### Added
++
++- `the_real_duo_key_signs`（`src/crypto/tpm_sign.rs`，带 `#[ignore]`）：
++  用本机真实 Duo 密钥 blob 走 TPM 实签。断言三件事——blob 必须是
++  96/88 字节（Duo 磁盘契约）、输出必须是 68–72 字节的 DER SEQUENCE、
++  两次签名必须不同（ECDSA 随机数不得复用，否则泄露私钥）。
++
++  用途是回答"`duosign.exe` 能否删"：五个 Cisco/Duo 服务全停、
++  `Duo Desktop` 进程结束后实测仍能在 0.6–0.8s 内签出。
++
++  手动运行：
++  ```
++  cargo test --lib the_real_duo_key_signs -- --ignored --nocapture
++  ```
++
++### Verified
++
++| 项目 | 结果 |
++|---|---|
++| `cargo test` 连跑 5 次 | **209 passed, 0 failed, 1 ignored**（每次一致） |
++| `patches/windows/replay.sh v0.2.4` | `applied: 124, failed: [], tree: identical (116 files)` |
++
++---
++
+ ## [0.2.5] — 2026-12-15
+ 
+ ### Fixed
+-- 
+2.55.0.windows.3
+
