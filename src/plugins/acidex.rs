@@ -171,6 +171,100 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
+/// The OS pair Windows reports: `(name, version)`.
+///
+/// Same mistake as the hardware triple, one field over: these were literal
+/// `"Windows 11 Pro"` / `"10.0.22631"` regardless of the machine. The version
+/// is the part that matters -- tenants gate on build number for patch
+/// compliance, and `10.0.22631` (23H2) is a different, older build than the
+/// `10.0.26100` (24H2) this host actually runs.
+///
+/// `Win32_OperatingSystem.Version` is the honest source; the registry
+/// `CurrentBuildNumber` is the fallback for the rare case WMI is unavailable
+/// (a service starting before the WMI service is up). `CurrentVersion` is
+/// deliberately not used: on Windows 11 it still says `6.3`, which is the
+/// compatibility shim, not the OS.
+#[cfg(target_os = "windows")]
+fn detect_windows_os() -> (String, String) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // Windows PowerShell 5.1 writes its console output in the *OEM* code page,
+    // so a non-English `Caption` arrives as GBK -- `Microsoft Windows 11 IoT
+    // <企业版> LTSC` -- and `HeaderValue::from_str` then rejects the whole
+    // header as non-UTF-8 (observed as `x-acidex-os-name: <binary>`). Forcing
+    // UTF-8 on the child is the only fix that does not need a code-page table
+    // in this crate.
+    let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+              $ErrorActionPreference='SilentlyContinue'; \
+              $o=Get-CimInstance Win32_OperatingSystem; \
+              Write-Output \"N=$($o.Caption)\"; Write-Output \"V=$($o.Version)\"";
+    let mut name = String::new();
+    let mut version = String::new();
+    if let Ok(out) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let line = line.trim();
+                if let Some(v) = line.strip_prefix("N=") {
+                    if !v.is_empty() {
+                        name = v.to_string();
+                    }
+                } else if let Some(v) = line.strip_prefix("V=") {
+                    if !v.is_empty() {
+                        version = v.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    if name.is_empty() || version.is_empty() {
+        let reg = |path: &str, key: &str| -> Option<String> {
+            let out = std::process::Command::new("reg")
+                .args(["query", path, "/v", key])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some(key) && parts.next() == Some("REG_SZ") {
+                    let rest: String = parts.collect::<Vec<_>>().join(" ");
+                    if !rest.is_empty() {
+                        return Some(rest);
+                    }
+                }
+            }
+            None
+        };
+        const CV: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        if name.is_empty() {
+            // `ProductName` lies on Windows 11 (it still reads "Windows 10"),
+            // so only use it to fill a gap, never to correct a real caption.
+            name = reg(CV, "ProductName").unwrap_or_else(|| "Windows".to_string());
+        }
+        if version.is_empty() {
+            let build = reg(CV, "CurrentBuildNumber");
+            let major = reg(CV, "CurrentMajorVersionNumber").unwrap_or_else(|| "10".to_string());
+            let minor = reg(CV, "CurrentMinorVersionNumber").unwrap_or_else(|| "0".to_string());
+            version = match build {
+                Some(b) => format!("{major}.{minor}.{b}"),
+                None => "10.0".to_string(),
+            };
+        }
+    }
+
+    tracing::info!("OS: name={name:?} version={version:?}");
+    (name, version)
+}
+
 /// The hardware triple Windows reports: `(vendor, model, serial)`.
 ///
 /// These used to be hardcoded to `("Microsoft Corporation", "Surface Laptop",
@@ -192,8 +286,7 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 ///
 /// Kept `#[allow(dead_code)]`-free on purpose: this is the live path.
 #[cfg(target_os = "windows")]
-fn detect_windows_hardware() -> (String, String, String) {
-    use std::os::windows::process::CommandExt;
+fn detect_windows_hardware() -> (String, String, String) {    use std::os::windows::process::CommandExt;
     // CREATE_NO_WINDOW: the service runs in session 0, and a stray console
     // window would flash in the interactive session.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -205,7 +298,19 @@ fn detect_windows_hardware() -> (String, String, String) {
     // 1. WMI. One query, three fields, so they cannot disagree with each other.
     // The PowerShell prints one value per line, in a fixed order, using a
     // sentinel for an empty value so line positions stay meaningful.
-    let ps = "$ErrorActionPreference='SilentlyContinue'; \
+    //
+    // Note the `2>$null`: without it the child's PowerShell banner and any
+    // startup noise land on stderr, which is harmless, but redirected stdout
+    // from a *failing* profile load has been seen to carry the "cannot be
+    // loaded because running scripts is disabled on this system" message
+    // *before* the values. That text contains no `V=`/`M=`/`S=` prefix so the
+    // parser ignores it either way -- this is defence in depth, not the fix.
+    // Same encoding constraint as the OS probe: `Get-CimInstance` fields like
+    // `Manufacturer` are ASCII in practice, but the child still writes in the
+    // OEM code page, so pin UTF-8 rather than gamble on the OEM string being
+    // ASCII.
+    let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+              $ErrorActionPreference='SilentlyContinue'; \
               $b=Get-CimInstance Win32_BIOS; \
               $c=Get-CimInstance Win32_ComputerSystem; \
               $d=Get-CimInstance Win32_BaseBoard; \
@@ -218,6 +323,18 @@ fn detect_windows_hardware() -> (String, String, String) {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
+        // Stderr is where the failure shows up, and the fallback masks it:
+        // `plausible()` then rejects nothing, the registry path fills the gap,
+        // and the headers quietly carry `Generic` / `Workstation` / `Unknown`.
+        // That looks like a working client to everything downstream, so the
+        // failure has to be said out loud somewhere.
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        if !err.is_empty() {
+            tracing::warn!(
+                "SMBIOS: PowerShell probe returned stderr (falling back to the registry): {err}"
+            );
+        }
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
@@ -298,6 +415,12 @@ fn detect_windows_hardware() -> (String, String, String) {
         // looks like real data and can be matched against the wrong record.
         serial = "Unknown".to_string();
     }
+
+    // These end up in `x-acidex-system-*` on every CONNECT, and they are the
+    // only device-identity headers a proxy can compare against its enrollment
+    // record. Logging them makes "the headers say Surface Laptop on an HP
+    // desktop" a one-line diagnosis instead of a packet capture.
+    tracing::info!("SMBIOS: vendor={vendor:?} model={model:?} serial={serial:?}");
     (vendor, model, serial)
 }
 
@@ -472,6 +595,14 @@ impl AcidexPayload {
                 // has always read these for real.
                 let (hardware_vendor, hardware_model, hardware_serial) =
                     detect_windows_hardware();
+                // The OS triple is a compliance input too: this host is
+                // `Windows 11 IoT Enterprise LTSC` build 26100, and reporting
+                // `Windows 11 Pro / 10.0.22631` describes a machine that does
+                // not exist. A tenant that gates on OS build -- which is the
+                // normal reason to collect it -- would see a client claiming
+                // an older, differently-licensed build than the one its
+                // posture agent just attested to.
+                let (os_name, os_version) = detect_windows_os();
                 Self {
                     status: OriginStatus {
                         origin_type_name: "ztna_client".to_string(),
@@ -484,8 +615,8 @@ impl AcidexPayload {
                             global_udid,
                         },
                         os: OsDetail {
-                            name: "Windows 11 Pro".to_string(),
-                            version: "10.0.22631".to_string(),
+                            name: os_name,
+                            version: os_version,
                             arch: "x86_64".to_string(),
                             platform: "win".to_string(),
                         },
@@ -602,7 +733,27 @@ mod tests {
         let payload = AcidexPayload::with_profile(OsProfile::Windows);
         assert_eq!(payload.acidex.client.platform, "win");
         assert_eq!(payload.acidex.os.platform, "win");
-        assert_eq!(payload.acidex.os.name, "Windows 11 Pro");
+        // The OS name is now read off the machine rather than pinned to
+        // "Windows 11 Pro". Asserting the literal would only re-encode the
+        // assumption that made the old value wrong; what matters is that the
+        // field is populated and the version is dotted-numeric.
+        assert!(!payload.acidex.os.name.is_empty(), "os.name must not be empty");
+        assert_eq!(
+            payload.acidex.os.version.matches('.').count(),
+            2,
+            "os.version should look like major.minor.build, got {:?}",
+            payload.acidex.os.version
+        );
+        assert!(
+            payload
+                .acidex
+                .os
+                .version
+                .split('.')
+                .all(|p| p.chars().all(|c| c.is_ascii_digit())),
+            "os.version must be numeric, got {:?}",
+            payload.acidex.os.version
+        );
         assert_eq!(payload.acidex.os.arch, "x86_64");
         assert!(!payload.acidex.system.udid.is_empty());
     }

@@ -50,10 +50,30 @@ fn local_private_ip() -> Option<String> {
 impl FlowMetadataProvider for DefaultAcidexProvider {
     fn append_headers(&self, _flow: &FlowInfo, headers: &mut HeaderMap) {
         let h = &self.payload.acidex;
+        // `HeaderValue::from_str` only accepts visible ASCII, so a real
+        // `Win32_OperatingSystem.Caption` on a Chinese Windows install ships as
+        // GBK/UTF-8 bytes and silently vanished from the wire entirely -- the
+        // header was simply not sent, which is worse than sending a transliterated
+        // one. HTTP header values are ASCII by definition, so non-ASCII is folded
+        // down rather than dropped.
+        let ascii = |v: &str| -> String {
+            v.chars()
+                .map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { ' ' })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         let mut insert_str = |k: &'static str, v: &str| {
             let name = HeaderName::from_static(k);
-            if let Ok(val) = HeaderValue::from_str(v) {
+            let value = ascii(v);
+            if value.is_empty() {
+                return;
+            }
+            if let Ok(val) = HeaderValue::from_str(&value) {
                 headers.insert(name, val);
+            } else {
+                tracing::warn!("dropping unencodable header {k}: {}", value.len());
             }
         };
 
