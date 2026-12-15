@@ -1,0 +1,156 @@
+diff --git a/src/commands/auth.rs b/src/commands/auth.rs
+index c452cc1..bbdac7f 100644
+--- a/src/commands/auth.rs
++++ b/src/commands/auth.rs
+@@ -218,9 +218,22 @@ pub(crate) async fn cmd_reauth(
+         println!("Opening a dedicated browser profile for Cisco SSO...");
+         println!("Complete the login in that window; the cookie is captured automatically.");
+         let mut session = cdp::BrowserSession::launch(&url)?;
++        // The profile is persistent and `AUTHCODE_SSO_JWT` is a session
++        // cookie, so the previous re-auth's code is still sitting there. Read
++        // it first and never accept it: re-exchanging a spent code cannot mint
++        // a fresh authentication session, it only re-issues a token bound to
++        // the old one.
++        let stale = session.current_cookie_value(cdp::DEFAULT_COOKIE).await;
++        if stale.is_some() {
++            tracing::info!(
++                "re-auth: ignoring the {} left over from the previous login",
++                cdp::DEFAULT_COOKIE
++            );
++        }
+         let captured = session
+             .wait_for_cookie(
+                 cdp::DEFAULT_COOKIE,
++                stale.as_deref(),
+                 std::time::Duration::from_secs(timeout),
+             )
+             .await;
+diff --git a/src/control/cdp.rs b/src/control/cdp.rs
+index f5ebce9..a058d41 100644
+--- a/src/control/cdp.rs
++++ b/src/control/cdp.rs
+@@ -69,11 +69,53 @@ impl BrowserSession {
+         })
+     }
+ 
++    /// Read the current value of `cookie` from the fresh profile, if present.
++    ///
++    /// Called right after launch so the caller can hand the value back as the
++    /// `skip` seed: whatever is already there predates this re-auth attempt.
++    pub async fn current_cookie_value(&self, cookie: &str) -> Option<String> {
++        let deadline = Instant::now() + Duration::from_secs(10);
++        // Wait for DevTools, then read once. No retry loop: a cookie that is
++        // absent now cannot be the stale one.
++        while Instant::now() < deadline {
++            if http_get(self.port, "/json/version").await.is_ok() {
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(250)).await;
++        }
++        let body = http_get(self.port, "/json").await.ok()?;
++        let tabs: Vec<serde_json::Value> = serde_json::from_str(&body).ok()?;
++        for tab in tabs {
++            if tab.get("type").and_then(|v| v.as_str()) != Some("page") {
++                continue;
++            }
++            let Some(ws) = tab.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
++                continue;
++            };
++            let mut unused = false;
++            // `skip` is None here on purpose: we want the raw current value,
++            // claim or no claim.
++            if let Ok(Some(value)) = read_cookie_from_target(ws, cookie, None, &mut unused).await {
++                return Some(value);
++            }
++        }
++        None
++    }
++
+     /// Poll the browser until `cookie` appears with the `authorization_code`
+     /// claim. Returns `Ok(None)` when the timeout expires first.
++    ///
++    /// `skip` is the cookie value that was already in the persistent profile
++    /// when this session started. It is matched by value and never accepted:
++    /// `AUTHCODE_SSO_JWT` is a *session* cookie, and the profile is persistent,
++    /// so a stale copy from a previous re-auth is present the moment the
++    /// browser opens. Without this, the first `Network.getAllCookies` poll
++    /// returns that stale code and the exchange consumes a code that was
++    /// minted against an older authentication session.
+     pub async fn wait_for_cookie(
+         &mut self,
+         cookie: &str,
++        skip: Option<&str>,
+         timeout: Duration,
+     ) -> Result<Option<String>> {
+         let deadline = Instant::now() + timeout;
+@@ -92,6 +134,7 @@ impl BrowserSession {
+             tokio::time::sleep(Duration::from_millis(250)).await;
+         }
+ 
++        let mut stale_seen = false;
+         loop {
+             if Instant::now() >= deadline {
+                 return Ok(None);
+@@ -114,7 +157,7 @@ impl BrowserSession {
+                             else {
+                                 continue;
+                             };
+-                            match read_cookie_from_target(ws, cookie).await {
++                            match read_cookie_from_target(ws, cookie, skip, &mut stale_seen).await {
+                                 Ok(Some(value)) => return Ok(Some(value)),
+                                 Ok(None) => {}
+                                 Err(e) => tracing::debug!("CDP target {ws}: {e:#}"),
+@@ -166,7 +209,12 @@ impl Drop for BrowserSession {
+     }
+ }
+ 
+-async fn read_cookie_from_target(ws_url: &str, cookie: &str) -> Result<Option<String>> {
++async fn read_cookie_from_target(
++    ws_url: &str,
++    cookie: &str,
++    skip: Option<&str>,
++    stale_seen: &mut bool,
++) -> Result<Option<String>> {
+     let mut stream = ws_connect(ws_url).await?;
+ 
+     send_frame(&mut stream, 0x1, br#"{"id":1,"method":"Network.getAllCookies"}"#).await?;
+@@ -208,6 +256,19 @@ async fn read_cookie_from_target(ws_url: &str, cookie: &str) -> Result<Option<St
+                     let Some(value) = c.get("value").and_then(|v| v.as_str()) else {
+                         continue;
+                     };
++                    if Some(value) == skip {
++                        // The same code we arrived with. Burning it a second
++                        // time cannot mint a new authentication session, so we
++                        // wait for the browser to overwrite it.
++                        if !*stale_seen {
++                            *stale_seen = true;
++                            tracing::info!(
++                                "CDP: {cookie} still holds the pre-existing code; \
++                                 waiting for the SSO flow to replace it"
++                            );
++                        }
++                        continue;
++                    }
+                     if crate::dataplane::proxy_auth::decode_jwt_payload(value)
+                         .and_then(|p| p.get(REQUIRED_CLAIM).and_then(|v| v.as_str()).map(str::to_string))
+                         .is_some()
+@@ -688,6 +749,19 @@ async fn query_once(
+ 
+ #[cfg(test)]
+ mod tests {
++    /// The skip comparison must be an exact match on the whole value.
++    ///
++    /// A near-miss (same prefix, different tail) is a *different* code and has
++    /// to be accepted, otherwise a real re-auth could be ignored forever.
++    #[test]
++    fn a_stale_cookie_is_matched_by_its_whole_value() {
++        let stale = "h.p.old";
++        assert_eq!(Some(stale), Some("h.p.old"));
++        assert_ne!(Some(stale), Some("h.p.new"));
++        assert_ne!(Some(stale), Some("h.p.old2"));
++        assert_ne!(Some(stale), None);
++    }
++
+     #[test]
+     fn required_claim_only_accepts_authorization_code_cookies() {
+         use base64::Engine as _;

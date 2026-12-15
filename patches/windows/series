@@ -111,3 +111,4 @@
 0112-cache-expiry-margin.patch
 0113-407-is-a-retry-hint.patch
 0114-407-slow-recovery.patch
+0115-ignore-stale-authcode.patch
