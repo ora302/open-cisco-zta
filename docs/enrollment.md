@@ -165,7 +165,7 @@ The client registers its hardware identity with Cisco Umbrella:
 
 1. Connects to `config_sync_url` over mTLS using HTTP/1.1.
 2. Posts posture data to retrieve the initial routing policy (`ztna_config.json`) and caching ETag.
-3. Persists all credentials, identifiers, and keys to `enrollment.json`.
+3. Persists all credentials, identifiers, and keys to `enrollment.json` only after the certificate was issued and written; a failed issuance leaves any existing enrollment untouched.
 
 ---
 

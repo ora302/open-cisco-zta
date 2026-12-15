@@ -59,8 +59,16 @@ pub(crate) async fn cmd_run(
 ) -> Result<()> {
     open_cisco_zta::control::check_run_privileges(proxy_only)?;
 
-    let enrollment = mgr.load_enrollment()
-        .context("Could not load enrollment. Please check ~/.config/open-cisco-zta/enrollment.json")?;
+    // Name the directory actually in use, not the Unix default. With
+    // `--config-dir` the literal sent the user to a path they had just
+    // overridden, and on Windows `~/.config/...` does not exist at all
+    // (the default there is `%APPDATA%\open-cisco-zta`).
+    let enrollment = mgr.load_enrollment().with_context(|| {
+        format!(
+            "Could not load enrollment. Please check {}",
+            mgr.base_dir().join("enrollment.json").display()
+        )
+    })?;
 
     // `cert_source = "remote"` delegates TLS CertificateVerify signatures to
     // the host that owns the TPM-bound key. Initialization is best-effort:
@@ -115,8 +123,12 @@ pub(crate) async fn cmd_run(
             if let Err(sync_err) = syncer.sync_once().await {
                 tracing::warn!("Initial ConfigSync attempt failed: {:?}", sync_err);
             }
-            mgr.load_ztna_config()
-                .context("Could not load ztna_config. Please check ~/.config/open-cisco-zta/ztna_config.json")?
+            mgr.load_ztna_config().with_context(|| {
+                format!(
+                    "Could not load ztna_config. Please check {}",
+                    mgr.base_dir().join("ztna_config.json").display()
+                )
+            })?
         }
     };
 

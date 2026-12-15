@@ -18,6 +18,27 @@ jobs:
     # That made this check red on every commit without compiling anything, and
     # hid a real macOS build break. Pin the Intel image for a required gate;
     # arm64 behaviour is covered by local runs.
+    #
+    # CAUTION: the Intel pool can lose jobs the same way, just less often.
+    # Between 2026-12-15 15:56 and 16:38 three consecutive runs on main were
+    # cancelled after ~15 minutes with `runner_name: ""` and `steps: []` --
+    # never acquired, never started. A push at 17:26 and a manual dispatch at
+    # 17:39 both got a machine and passed, so this is pool capacity under load,
+    # not a job that cannot run. Retrying is the correct response.
+    #
+    # The trap: **a cancelled job is indistinguishable from a failed one in the
+    # PR checks UI.** If a retry is waved through out of habit, a genuine macOS
+    # compile or test failure gets waved through with it. Before dismissing a
+    # red macOS check as "the pool again", confirm which it was:
+    #
+    #   gh api repos/<owner>/<repo>/actions/runs/<run-id>/jobs \
+    #     --jq '.jobs[] | "\(.conclusion) runner=\(.runner_name) steps=\(.steps|length)"'
+    #
+    # `cancelled` + empty runner + 0 steps = infrastructure, retry.
+    # `failure` with steps > 0, or `success` = the code, read the log.
+    #
+    # Do not make this a required check without a way to tell those apart;
+    # that is the failure mode this note exists to prevent.
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use open_cisco_zta::config::ConfigManager;
+use open_cisco_zta::config::{ConfigManager, EnrollmentState};
 use open_cisco_zta::crypto::dpop::DpopSigner;
 use open_cisco_zta::plugins::OsProfile;
 use std::fs;
@@ -525,7 +525,10 @@ pub(crate) async fn cmd_enroll(
         .as_deref()
         .unwrap_or("https://prod.acme.sse.cisco.com/acme/acme/directory");
 
-    // Save enrollment.json
+    // Built here, persisted only after ACME issues the certificate. A failed
+    // issuance must not overwrite a working enrollment with one whose device id
+    // has no matching key on disk -- that leaves the client unusable on the
+    // next run, and the old enrollment is not recoverable.
     let enrollment = EnrollmentState {
         org_id: org_id.clone(),
         duo_device_id,
@@ -555,8 +558,6 @@ pub(crate) async fn cmd_enroll(
         remote_signer_script: None,
         remote_signer_thumbprint: None,
     };
-    mgr.save_enrollment(&enrollment)?;
-    println!("  Saved enrollment info to {:?}", mgr.enrollment_path());
 
     println!("\n[4/4] Setting up Client Credentials & Initial Sync...");
 
@@ -609,17 +610,21 @@ pub(crate) async fn cmd_enroll(
             }
             _ => std::borrow::Cow::Borrowed(&auth_dpop),
         };
-    svc.issue_certificate(
-        acme_dir_url,
-        &device_id,
-        &acme_enrollment_id,
-        &san_map,
-        &acme_auth_jwt,
-        &acme_dpop,
-        mgr.base_dir(),
+    issue_then_save(
+        mgr,
+        &enrollment,
+        svc.issue_certificate(
+            acme_dir_url,
+            &device_id,
+            &acme_enrollment_id,
+            &san_map,
+            &acme_auth_jwt,
+            &acme_dpop,
+            mgr.base_dir(),
+        ),
     )
-    .await
-    .context("Failed to issue genuine client mTLS certificate via Cisco ACME")?;
+    .await?;
+    println!("  Saved enrollment info to {:?}", mgr.enrollment_path());
 
     println!("\n[*] Performing initial configuration sync with Cisco Cloud...");
     if let Err(e) = super::diag::cmd_sync(mgr).await {
@@ -639,6 +644,38 @@ pub(crate) async fn cmd_enroll(
     println!("  sudo open-cisco-zta run\n");
 
     Ok(())
+}
+
+/// Issue the certificate first, persist the enrollment afterwards.
+///
+/// The ordering is the whole point: `enrollment.json` is what every later run
+/// reads to find the device id and key paths, so writing it before issuance
+/// means a failed ACME run replaces a working enrollment with one that names a
+/// device the CA never issued for. The operator is then left with a client that
+/// cannot run and no record of what it used to be -- and the next `enroll` starts
+/// from the broken state, not the good one.
+///
+/// Takes the issue future rather than calling it, so a test can pass a failing
+/// one without a network round-trip.
+async fn issue_then_save(
+    mgr: &ConfigManager,
+    enrollment: &EnrollmentState,
+    issue: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    issue.await.context(
+        "Failed to issue genuine client mTLS certificate via Cisco ACME; \
+         the previous enrollment.json was left untouched",
+    )?;
+    mgr.save_enrollment(enrollment).with_context(|| {
+        // `base_dir`, not `enrollment_path()`: that helper falls back to the
+        // official client's file when this one does not exist yet -- which is
+        // exactly the state here -- and naming a path we did not write would
+        // send the operator to the wrong place.
+        format!(
+            "Certificate was issued but {} could not be written; re-run enroll",
+            mgr.base_dir().join("enrollment.json").display()
+        )
+    })
 }
 
 /// Decodes the payload segment of a JWT into JSON, or `None` when the file is
@@ -1382,8 +1419,11 @@ pub(crate) async fn cmd_dha_done(
 
 #[cfg(test)]
 mod tests {
-    use super::select_dha_key;
+    use super::{issue_then_save, select_dha_key};
+    use open_cisco_zta::config::{ConfigManager, EnrollmentState};
     use open_cisco_zta::crypto::dpop::DpopSigner;
+    use std::fs;
+    use std::path::PathBuf;
 
     /// The behaviour this whole change exists for: a second `dha-init` must
     /// present the same public key, because the server derives the device ids
@@ -1451,5 +1491,74 @@ mod tests {
 
         assert!(key.is_none(), "an unparseable key cannot be reused");
         assert!(needs_persist, "the bad file must be replaced");
+    }
+
+    /// The ordering this change exists for: a failed ACME issuance must not
+    /// replace a working enrollment with one whose certificate never existed.
+    ///
+    /// Uses `base_dir().join("enrollment.json")` rather than `enrollment_path()`:
+    /// that helper falls back to the *official client's* enrollment file when the
+    /// primary one is missing, so a machine running Cisco Secure Client would make
+    /// this test read someone else's state. `save_enrollment` already writes to
+    /// `base_dir` directly, so the two agree.
+    #[tokio::test]
+    async fn enrollment_is_saved_only_after_certificate_issuance() -> anyhow::Result<()> {
+        struct TestDir(PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("zta-enrollment-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path)?;
+        let dir = TestDir(path);
+        let mgr = ConfigManager::with_dir(&dir.0);
+        let old: EnrollmentState = serde_json::from_value(serde_json::json!({
+            "org_id": "test-org",
+            "user_id": "test-user",
+            "ztna_device_id": "old-device",
+            "config_sync_url": "https://example.invalid"
+        }))?;
+        mgr.save_enrollment(&old)?;
+        let path = dir.0.join("enrollment.json");
+        let before = fs::read(&path)?;
+        let next = EnrollmentState {
+            ztna_device_id: "new-device".into(),
+            ..old
+        };
+
+        // Failure path: the error propagates, and the file on disk is byte-for-byte
+        // what it was. `before` is a full copy, not a parsed comparison, so a
+        // rewrite that happens to round-trip through the same values still fails.
+        let result = issue_then_save(&mgr, &next, async {
+            anyhow::bail!("simulated certificate issuance failure");
+        })
+        .await;
+        let error = result.expect_err("issuance failure must be returned");
+        assert_eq!(
+            error.root_cause().to_string(),
+            "simulated certificate issuance failure"
+        );
+        assert_eq!(
+            fs::read(&path)?,
+            before,
+            "failed issuance must preserve enrollment"
+        );
+
+        // Success path: nothing is written *during* issuance either -- that is
+        // the same bug one step earlier.
+        issue_then_save(&mgr, &next, async {
+            assert_eq!(
+                fs::read(&path)?,
+                before,
+                "enrollment must not change during issuance"
+            );
+            Ok(())
+        })
+        .await?;
+        let saved: EnrollmentState = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved.ztna_device_id, "new-device");
+        Ok(())
     }
 }

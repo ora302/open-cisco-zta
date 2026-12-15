@@ -1806,10 +1806,18 @@ mod tests {
             &dpop,
             crate::plugins::OsProfile::Auto,
         );
-        let (sent_id, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // 5s was too tight to be a liveness check and too loose to be a
+        // failure signal: this drives a real TCP loopback round-trip through
+        // reqwest (connect, headers, body) while the rest of the suite is
+        // running, and on a cold Windows runner it sporadically exceeded it
+        // with `Error: deadline has elapsed` -- a flaky red, not a defect.
+        // The point is "does not hang", so give the scheduler room and let a
+        // genuine deadlock still fail, just later.
+        let (sent_id, result) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             tokio::join!(fixture, registration)
         })
-        .await?;
+        .await
+        .context("staged enrollment fixture timed out (deadlock?)")?;
         sent_id?;
         let (token, _claims, _signer) = result?;
         assert_eq!(token, TOKEN);
