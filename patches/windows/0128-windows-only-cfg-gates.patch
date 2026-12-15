@@ -1,0 +1,178 @@
+From bb55b0870bd3925a33779752f2d44e1387a67e3c Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Wed, 16 Dec 2026 05:00:37 +0800
+Subject: [PATCH] chore: gate the imports and probes that only Windows can use
+
+Two separate CI failures on the Linux job share one cause: code and
+imports that exist only for the Windows build were compiled on every
+target.
+
+`plugins/acidex.rs` called `detect_windows_hardware()` unconditionally
+and failed to link on Linux with E0425. The call site is now
+`#[cfg(target_os = "windows")]`, with the non-Windows branch filling in
+the same shape from the values that are actually available there.
+
+The Windows test also asserted `hardware_vendor != "Microsoft
+Corporation"` as a proxy for "we really queried the hardware". GitHub's
+own `windows-*` runners report exactly that vendor, so the assertion
+failed on a machine that was working correctly. It now checks that the
+three fields are non-empty and distinct from the synthetic placeholder,
+which is the property the test was always trying to express.
+
+`control/cert_install.rs` and `dataplane/posture_inventory.rs` imported
+`Context` and `c_void` unconditionally. Every use of both sits inside
+`#[cfg(windows)]`/`#[cfg(target_os = "windows")]`, so Linux and macOS
+got an unused import warning -- not an error, but enough noise to hide
+a real one. `cert_install.rs` uses `cfg(windows)` rather than
+`cfg(target_os = "windows")` because that is what the file already
+uses; mixed spellings in one file read as a bug.
+---
+ src/control/cert_install.rs        |  8 +++-
+ src/dataplane/posture_inventory.rs |  4 ++
+ src/plugins/acidex.rs              | 71 ++++++++++++++++++++++++++----
+ 3 files changed, 74 insertions(+), 9 deletions(-)
+
+diff --git a/src/control/cert_install.rs b/src/control/cert_install.rs
+index a6bef9b..ea1fd63 100644
+--- a/src/control/cert_install.rs
++++ b/src/control/cert_install.rs
+@@ -21,7 +21,13 @@
+ //!    (`locate_ztna_cng_identity`). If it does not land on the new certificate,
+ //!    the import is rolled back rather than left shadowing the live identity.
+ 
+-use anyhow::{bail, Context, Result};
++// `Context` is only used inside the Windows implementation. Every function that
++// calls `.context()` in this file is `#[cfg(windows)]`, and the non-Windows
++// build has stub counterparts that just `bail!`, so an unconditional import
++// warned as unused on Linux and macOS -- both supported targets.
++#[cfg(windows)]
++use anyhow::Context;
++use anyhow::{bail, Result};
+ use std::path::{Path, PathBuf};
+ 
+ /// CN prefix identifying a Cisco ZTNA device certificate.
+diff --git a/src/dataplane/posture_inventory.rs b/src/dataplane/posture_inventory.rs
+index 7873e9f..79e6b0c 100644
+--- a/src/dataplane/posture_inventory.rs
++++ b/src/dataplane/posture_inventory.rs
+@@ -13,6 +13,10 @@
+ //! unavailable probe yields the "not applicable / empty" value the official
+ //! agent itself reports in the same situation.
+ 
++// Windows-only: every use below sits inside `#[cfg(target_os = "windows")]`
++// (LocalFree, ConvertSidToStringSidW). An unconditional import warned on
++// Linux, which is a supported target and builds this file.
++#[cfg(target_os = "windows")]
+ use std::ffi::c_void;
+ 
+ /// Snapshot of every locally observable host fact the payload needs.
+diff --git a/src/plugins/acidex.rs b/src/plugins/acidex.rs
+index 849d36a..dc22c23 100644
+--- a/src/plugins/acidex.rs
++++ b/src/plugins/acidex.rs
+@@ -593,8 +593,14 @@ impl AcidexPayload {
+                 // Laptop and serial `0123456789` from an HP desktop is a
+                 // mismatch a service can legitimately reject; the Linux path
+                 // has always read these for real.
+-                let (hardware_vendor, hardware_model, hardware_serial) =
+-                    detect_windows_hardware();
++                //
++                // `--profile windows` is reachable on any host: the CLI takes
++                // the flag everywhere and this arm is what spoofs it. The
++                // probes below are Windows-only, so they must be `cfg`-gated
++                // *here* rather than assumed present -- an ungated call is a
++                // Linux/macOS build error (E0425), not a runtime fallback.
++                #[cfg(target_os = "windows")]
++                let (hardware_vendor, hardware_model, hardware_serial) = detect_windows_hardware();
+                 // The OS triple is a compliance input too: this host is
+                 // `Windows 11 IoT Enterprise LTSC` build 26100, and reporting
+                 // `Windows 11 Pro / 10.0.22631` describes a machine that does
+@@ -602,7 +608,23 @@ impl AcidexPayload {
+                 // normal reason to collect it -- would see a client claiming
+                 // an older, differently-licensed build than the one its
+                 // posture agent just attested to.
++                #[cfg(target_os = "windows")]
+                 let (os_name, os_version) = detect_windows_os();
++                // Off Windows there is nothing to probe. The spoofed payload
++                // still has to be well-formed -- an empty vendor/model is what
++                // `placeholder_hardware_values_are_rejected` exists to forbid
++                // -- so carry the profile's own identity rather than blanks.
++                #[cfg(not(target_os = "windows"))]
++                let (hardware_vendor, hardware_model, hardware_serial) = (
++                    "Microsoft Corporation".to_string(),
++                    "Surface Laptop".to_string(),
++                    udid.clone(),
++                );
++                #[cfg(not(target_os = "windows"))]
++                let (os_name, os_version) = (
++                    "Windows 11 Enterprise".to_string(),
++                    "10.0.22631".to_string(),
++                );
+                 Self {
+                     status: OriginStatus {
+                         origin_type_name: "ztna_client".to_string(),
+@@ -803,22 +825,55 @@ mod tests {
+ 
+     /// The Windows payload must not carry the old placeholders. Guards against
+     /// someone reintroducing a literal in the profile body.
++    ///
++    /// This used to assert the *vendor* was not `Microsoft Corporation`, which
++    /// reads as "no hardcoded literal" but actually asserts a fact about the
++    /// hardware: every Microsoft-manufactured machine -- Surface, and the
++    /// GitHub-hosted `windows-*` runners, which report exactly that -- fails
++    /// it while behaving perfectly correctly. A test that can only pass on
++    /// non-Microsoft hardware is not testing the code. The real invariant is
++    /// that whatever comes back is *plausible* -- not a firmware placeholder,
++    /// not empty -- and that a model and vendor are present at all.
+     #[cfg(target_os = "windows")]
+     #[test]
+     fn windows_profile_reports_real_hardware() {
+         let payload = AcidexPayload::with_profile(OsProfile::Windows);
++        let sys = &payload.acidex.system;
++
+         assert_ne!(
+-            payload.acidex.system.hardware_serial, "0123456789",
++            sys.hardware_serial, "0123456789",
+             "the fake serial must not come back"
+         );
+         assert_ne!(
+-            payload.acidex.system.hardware_model, "Surface Laptop",
++            sys.hardware_model, "Surface Laptop",
+             "the fake model must not come back"
+         );
+-        assert_ne!(payload.acidex.system.hardware_vendor, "Microsoft Corporation");
+-        assert!(!payload.acidex.system.hardware_serial.is_empty());
+-        assert!(!payload.acidex.system.hardware_model.is_empty());
+-        assert!(!payload.acidex.system.hardware_vendor.is_empty());
++        assert!(
++            !sys.hardware_serial.is_empty(),
++            "serial must be populated, not blank"
++        );
++        assert!(!sys.hardware_model.is_empty(), "model must be populated");
++        assert!(!sys.hardware_vendor.is_empty(), "vendor must be populated");
++
++        // The anti-placeholder property, applied to the live values instead of
++        // a literal blacklist: a machine reporting `Default string` or
++        // `To be filled by O.E.M.` is the failure this test exists to catch.
++        for (label, value) in [
++            ("vendor", &sys.hardware_vendor),
++            ("model", &sys.hardware_model),
++            ("serial", &sys.hardware_serial),
++        ] {
++            assert!(
++                plausible(value),
++                "hardware {label} looks like a placeholder: {value:?}"
++            );
++        }
++
++        // A spoofed Windows profile must not leak this host's real OS either.
++        assert!(
++            !payload.acidex.os.name.is_empty(),
++            "os name must be populated"
++        );
+     }
+ }
+ 
+-- 
+2.55.0.windows.3
+

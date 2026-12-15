@@ -124,3 +124,6 @@
 0125-tpm-sign-real-key-test.patch
 0126-changelog-026.patch
 0127-release-0.2.6.patch
+0128-windows-only-cfg-gates.patch
+0129-acme-problem-codes.patch
+0130-enroll-build-run-fixes.patch

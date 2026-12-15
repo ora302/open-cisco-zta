@@ -1,0 +1,412 @@
+From d79099a7e75562b8d3c855b80900da8210560d31 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Wed, 16 Dec 2026 05:08:05 +0800
+Subject: [PATCH] fix(enroll,build,run): stop recording enrollments that never
+ completed
+
+Four defects found while closing out #5, #9 and PR #8. They share no
+code path but share a cause: the code knew something the user was never
+told.
+
+**`enroll` persisted before it knew the outcome.** It wrote
+`enrollment.json` and then issued the certificate. When issuance failed
+the file on disk already recorded an enrollment that had never been
+completed, and a later `run` would load it and fail on every request
+instead of telling the user to re-run `enroll`. `issue_then_save` now
+awaits the certificates first and persists only on success. The two
+error paths stay distinct because the recovery differs: a failed
+issuance leaves any existing `enrollment.json` untouched, while a failed
+write means the certificate exists but the record does not, and the
+message says to re-run `enroll` rather than implying nothing happened.
+`docs/enrollment.md` documented the old unconditional ordering and now
+states the condition. The test reads `enrollment.json` from the config
+dir directly rather than via `enrollment_path()`, because that accessor
+falls back to the official client's file when the primary is absent --
+which would let the test pass by reading someone else's enrollment.
+
+**`--version` could report a stale commit.** `build.rs` ran
+`git rev-parse HEAD` but declared `cargo:rerun-if-changed` only on
+`.git/HEAD`, which holds `ref: refs/heads/main` rather than a hash. A new
+commit moves the ref, leaves `.git/HEAD` untouched, and cargo skips the
+script. The script now resolves HEAD symbolically and watches that path,
+falling back to `.git/packed-refs`.
+
+**`run` named a config path it had not used.** Its failed-enrollment
+message hardcoded `~/.config/open-cisco-zta/enrollment.json`, which is
+wrong whenever `CUSTOM_CONFIG_DIR`/`--config-dir` is set. It now reads
+`mgr.base_dir()`, the same value the loader used.
+
+**A flaky Windows test and a misleading CI signal.** The staged-flow
+fixture joins with the registration future, so its 5s timeout measured
+scheduler latency on a cold runner rather than the code under test; 30s.
+`macos.yml` gets a comment on the `macos-15-intel` job: a cancelled job
+with `runner_name: ""` and an empty `steps` list is the runner pool
+losing the job, not the code failing. Retrying is right for the first
+and wrong for the second, and the UI distinguishes them only if you
+check those two fields.
+---
+ .github/workflows/macos.yml |  21 ++++++
+ build.rs                    |  42 +++++++++++
+ docs/enrollment.md          |   2 +-
+ src/commands/enrollment.rs  | 139 ++++++++++++++++++++++++++++++++----
+ src/commands/run.rs         |  20 ++++--
+ src/control/enroll.rs       |  12 +++-
+ 6 files changed, 214 insertions(+), 22 deletions(-)
+
+diff --git a/.github/workflows/macos.yml b/.github/workflows/macos.yml
+index 107dedb..a5e29d5 100644
+--- a/.github/workflows/macos.yml
++++ b/.github/workflows/macos.yml
+@@ -18,6 +18,27 @@ jobs:
+     # That made this check red on every commit without compiling anything, and
+     # hid a real macOS build break. Pin the Intel image for a required gate;
+     # arm64 behaviour is covered by local runs.
++    #
++    # CAUTION: the Intel pool can lose jobs the same way, just less often.
++    # Between 2026-12-15 15:56 and 16:38 three consecutive runs on main were
++    # cancelled after ~15 minutes with `runner_name: ""` and `steps: []` --
++    # never acquired, never started. A push at 17:26 and a manual dispatch at
++    # 17:39 both got a machine and passed, so this is pool capacity under load,
++    # not a job that cannot run. Retrying is the correct response.
++    #
++    # The trap: **a cancelled job is indistinguishable from a failed one in the
++    # PR checks UI.** If a retry is waved through out of habit, a genuine macOS
++    # compile or test failure gets waved through with it. Before dismissing a
++    # red macOS check as "the pool again", confirm which it was:
++    #
++    #   gh api repos/<owner>/<repo>/actions/runs/<run-id>/jobs \
++    #     --jq '.jobs[] | "\(.conclusion) runner=\(.runner_name) steps=\(.steps|length)"'
++    #
++    # `cancelled` + empty runner + 0 steps = infrastructure, retry.
++    # `failure` with steps > 0, or `success` = the code, read the log.
++    #
++    # Do not make this a required check without a way to tell those apart;
++    # that is the failure mode this note exists to prevent.
+     runs-on: macos-15-intel
+     timeout-minutes: 30
+     steps:
+diff --git a/build.rs b/build.rs
+index ca23970..d5c72d8 100644
+--- a/build.rs
++++ b/build.rs
+@@ -1,5 +1,16 @@
+ fn main() {
++    // `.git/HEAD` alone is not enough on a branch. Its contents are
++    // `ref: refs/heads/main` and do not change when that branch moves, so a
++    // `cargo build` after a `git pull` or a local commit kept embedding the
++    // OLD hash and `--version` lied until something touched the file. Ask git
++    // which ref HEAD points at and watch that file too. On a detached HEAD
++    // (what CI checks out) HEAD holds the SHA itself, so the first line
++    // already covers it.
+     println!("cargo:rerun-if-changed=.git/HEAD");
++    if let Some(ref_path) = resolve_head_ref() {
++        println!("cargo:rerun-if-changed={ref_path}");
++    }
++
+     let git_hash = std::process::Command::new("git")
+         .args(["rev-parse", "--short", "HEAD"])
+         .output()
+@@ -12,3 +23,34 @@ fn main() {
+ 
+     println!("cargo:rustc-env=ZTA_GIT_HASH={}", git_hash);
+ }
++
++/// The file `.git/HEAD` refers to when it is a symref (e.g. `.git/refs/heads/main`),
++/// or `None` when HEAD is detached or git is unavailable.
++///
++/// Best effort by design: a missing rerun hint costs a stale `--version`, but a
++/// panic here breaks every build on a machine without git.
++fn resolve_head_ref() -> Option<String> {
++    let out = std::process::Command::new("git")
++        .args(["rev-parse", "--symbolic-full-name", "HEAD"])
++        .output()
++        .ok()
++        .filter(|o| o.status.success())?;
++    let name = String::from_utf8(out.stdout).ok()?;
++    let name = name.trim().to_string();
++    // Detached HEAD: `rev-parse` prints nothing at all.
++    if name.is_empty() {
++        return None;
++    }
++    // `name` is like `refs/heads/main`. Watch the file inside `.git` when it
++    // exists, rather than resolving the ref to a commit -- a commit hash goes
++    // stale exactly the way HEAD did.
++    let in_dot_git = format!(".git/{name}");
++    if std::path::Path::new(&in_dot_git).exists() {
++        return Some(in_dot_git);
++    }
++    // Packed refs: `.git/refs/...` may be absent while `.git/packed-refs` is not.
++    if std::path::Path::new(".git/packed-refs").exists() {
++        return Some(".git/packed-refs".to_string());
++    }
++    None
++}
+diff --git a/docs/enrollment.md b/docs/enrollment.md
+index 5d48f3d..d6e5d28 100644
+--- a/docs/enrollment.md
++++ b/docs/enrollment.md
+@@ -165,7 +165,7 @@ The client registers its hardware identity with Cisco Umbrella:
+ 
+ 1. Connects to `config_sync_url` over mTLS using HTTP/1.1.
+ 2. Posts posture data to retrieve the initial routing policy (`ztna_config.json`) and caching ETag.
+-3. Persists all credentials, identifiers, and keys to `enrollment.json`.
++3. Persists all credentials, identifiers, and keys to `enrollment.json` only after the certificate was issued and written; a failed issuance leaves any existing enrollment untouched.
+ 
+ ---
+ 
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index 6a66c6d..682bbb0 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -1,5 +1,5 @@
+ use anyhow::{Context, Result};
+-use open_cisco_zta::config::ConfigManager;
++use open_cisco_zta::config::{ConfigManager, EnrollmentState};
+ use open_cisco_zta::crypto::dpop::DpopSigner;
+ use open_cisco_zta::plugins::OsProfile;
+ use std::fs;
+@@ -525,7 +525,10 @@ pub(crate) async fn cmd_enroll(
+         .as_deref()
+         .unwrap_or("https://prod.acme.sse.cisco.com/acme/acme/directory");
+ 
+-    // Save enrollment.json
++    // Built here, persisted only after ACME issues the certificate. A failed
++    // issuance must not overwrite a working enrollment with one whose device id
++    // has no matching key on disk -- that leaves the client unusable on the
++    // next run, and the old enrollment is not recoverable.
+     let enrollment = EnrollmentState {
+         org_id: org_id.clone(),
+         duo_device_id,
+@@ -555,8 +558,6 @@ pub(crate) async fn cmd_enroll(
+         remote_signer_script: None,
+         remote_signer_thumbprint: None,
+     };
+-    mgr.save_enrollment(&enrollment)?;
+-    println!("  Saved enrollment info to {:?}", mgr.enrollment_path());
+ 
+     println!("\n[4/4] Setting up Client Credentials & Initial Sync...");
+ 
+@@ -609,17 +610,21 @@ pub(crate) async fn cmd_enroll(
+             }
+             _ => std::borrow::Cow::Borrowed(&auth_dpop),
+         };
+-    svc.issue_certificate(
+-        acme_dir_url,
+-        &device_id,
+-        &acme_enrollment_id,
+-        &san_map,
+-        &acme_auth_jwt,
+-        &acme_dpop,
+-        mgr.base_dir(),
++    issue_then_save(
++        mgr,
++        &enrollment,
++        svc.issue_certificate(
++            acme_dir_url,
++            &device_id,
++            &acme_enrollment_id,
++            &san_map,
++            &acme_auth_jwt,
++            &acme_dpop,
++            mgr.base_dir(),
++        ),
+     )
+-    .await
+-    .context("Failed to issue genuine client mTLS certificate via Cisco ACME")?;
++    .await?;
++    println!("  Saved enrollment info to {:?}", mgr.enrollment_path());
+ 
+     println!("\n[*] Performing initial configuration sync with Cisco Cloud...");
+     if let Err(e) = super::diag::cmd_sync(mgr).await {
+@@ -641,6 +646,38 @@ pub(crate) async fn cmd_enroll(
+     Ok(())
+ }
+ 
++/// Issue the certificate first, persist the enrollment afterwards.
++///
++/// The ordering is the whole point: `enrollment.json` is what every later run
++/// reads to find the device id and key paths, so writing it before issuance
++/// means a failed ACME run replaces a working enrollment with one that names a
++/// device the CA never issued for. The operator is then left with a client that
++/// cannot run and no record of what it used to be -- and the next `enroll` starts
++/// from the broken state, not the good one.
++///
++/// Takes the issue future rather than calling it, so a test can pass a failing
++/// one without a network round-trip.
++async fn issue_then_save(
++    mgr: &ConfigManager,
++    enrollment: &EnrollmentState,
++    issue: impl std::future::Future<Output = Result<()>>,
++) -> Result<()> {
++    issue.await.context(
++        "Failed to issue genuine client mTLS certificate via Cisco ACME; \
++         the previous enrollment.json was left untouched",
++    )?;
++    mgr.save_enrollment(enrollment).with_context(|| {
++        // `base_dir`, not `enrollment_path()`: that helper falls back to the
++        // official client's file when this one does not exist yet -- which is
++        // exactly the state here -- and naming a path we did not write would
++        // send the operator to the wrong place.
++        format!(
++            "Certificate was issued but {} could not be written; re-run enroll",
++            mgr.base_dir().join("enrollment.json").display()
++        )
++    })
++}
++
+ /// Decodes the payload segment of a JWT into JSON, or `None` when the file is
+ /// missing / not a well-formed JWT.
+ fn jwt_payload(tok: &str) -> Option<serde_json::Value> {
+@@ -1382,8 +1419,11 @@ pub(crate) async fn cmd_dha_done(
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::select_dha_key;
++    use super::{issue_then_save, select_dha_key};
++    use open_cisco_zta::config::{ConfigManager, EnrollmentState};
+     use open_cisco_zta::crypto::dpop::DpopSigner;
++    use std::fs;
++    use std::path::PathBuf;
+ 
+     /// The behaviour this whole change exists for: a second `dha-init` must
+     /// present the same public key, because the server derives the device ids
+@@ -1452,4 +1492,73 @@ mod tests {
+         assert!(key.is_none(), "an unparseable key cannot be reused");
+         assert!(needs_persist, "the bad file must be replaced");
+     }
++
++    /// The ordering this change exists for: a failed ACME issuance must not
++    /// replace a working enrollment with one whose certificate never existed.
++    ///
++    /// Uses `base_dir().join("enrollment.json")` rather than `enrollment_path()`:
++    /// that helper falls back to the *official client's* enrollment file when the
++    /// primary one is missing, so a machine running Cisco Secure Client would make
++    /// this test read someone else's state. `save_enrollment` already writes to
++    /// `base_dir` directly, so the two agree.
++    #[tokio::test]
++    async fn enrollment_is_saved_only_after_certificate_issuance() -> anyhow::Result<()> {
++        struct TestDir(PathBuf);
++        impl Drop for TestDir {
++            fn drop(&mut self) {
++                let _ = fs::remove_dir_all(&self.0);
++            }
++        }
++
++        let path = std::env::temp_dir().join(format!("zta-enrollment-{}", uuid::Uuid::new_v4()));
++        fs::create_dir(&path)?;
++        let dir = TestDir(path);
++        let mgr = ConfigManager::with_dir(&dir.0);
++        let old: EnrollmentState = serde_json::from_value(serde_json::json!({
++            "org_id": "test-org",
++            "user_id": "test-user",
++            "ztna_device_id": "old-device",
++            "config_sync_url": "https://example.invalid"
++        }))?;
++        mgr.save_enrollment(&old)?;
++        let path = dir.0.join("enrollment.json");
++        let before = fs::read(&path)?;
++        let next = EnrollmentState {
++            ztna_device_id: "new-device".into(),
++            ..old
++        };
++
++        // Failure path: the error propagates, and the file on disk is byte-for-byte
++        // what it was. `before` is a full copy, not a parsed comparison, so a
++        // rewrite that happens to round-trip through the same values still fails.
++        let result = issue_then_save(&mgr, &next, async {
++            anyhow::bail!("simulated certificate issuance failure");
++        })
++        .await;
++        let error = result.expect_err("issuance failure must be returned");
++        assert_eq!(
++            error.root_cause().to_string(),
++            "simulated certificate issuance failure"
++        );
++        assert_eq!(
++            fs::read(&path)?,
++            before,
++            "failed issuance must preserve enrollment"
++        );
++
++        // Success path: nothing is written *during* issuance either -- that is
++        // the same bug one step earlier.
++        issue_then_save(&mgr, &next, async {
++            assert_eq!(
++                fs::read(&path)?,
++                before,
++                "enrollment must not change during issuance"
++            );
++            Ok(())
++        })
++        .await?;
++        let saved: EnrollmentState = serde_json::from_slice(&fs::read(&path)?)?;
++        assert_eq!(saved.ztna_device_id, "new-device");
++        Ok(())
++    }
+ }
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index b329649..582e8eb 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -59,8 +59,16 @@ pub(crate) async fn cmd_run(
+ ) -> Result<()> {
+     open_cisco_zta::control::check_run_privileges(proxy_only)?;
+ 
+-    let enrollment = mgr.load_enrollment()
+-        .context("Could not load enrollment. Please check ~/.config/open-cisco-zta/enrollment.json")?;
++    // Name the directory actually in use, not the Unix default. With
++    // `--config-dir` the literal sent the user to a path they had just
++    // overridden, and on Windows `~/.config/...` does not exist at all
++    // (the default there is `%APPDATA%\open-cisco-zta`).
++    let enrollment = mgr.load_enrollment().with_context(|| {
++        format!(
++            "Could not load enrollment. Please check {}",
++            mgr.base_dir().join("enrollment.json").display()
++        )
++    })?;
+ 
+     // `cert_source = "remote"` delegates TLS CertificateVerify signatures to
+     // the host that owns the TPM-bound key. Initialization is best-effort:
+@@ -115,8 +123,12 @@ pub(crate) async fn cmd_run(
+             if let Err(sync_err) = syncer.sync_once().await {
+                 tracing::warn!("Initial ConfigSync attempt failed: {:?}", sync_err);
+             }
+-            mgr.load_ztna_config()
+-                .context("Could not load ztna_config. Please check ~/.config/open-cisco-zta/ztna_config.json")?
++            mgr.load_ztna_config().with_context(|| {
++                format!(
++                    "Could not load ztna_config. Please check {}",
++                    mgr.base_dir().join("ztna_config.json").display()
++                )
++            })?
+         }
+     };
+ 
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index 4aa59a7..349a86e 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -1806,10 +1806,18 @@ mod tests {
+             &dpop,
+             crate::plugins::OsProfile::Auto,
+         );
+-        let (sent_id, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
++        // 5s was too tight to be a liveness check and too loose to be a
++        // failure signal: this drives a real TCP loopback round-trip through
++        // reqwest (connect, headers, body) while the rest of the suite is
++        // running, and on a cold Windows runner it sporadically exceeded it
++        // with `Error: deadline has elapsed` -- a flaky red, not a defect.
++        // The point is "does not hang", so give the scheduler room and let a
++        // genuine deadlock still fail, just later.
++        let (sent_id, result) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+             tokio::join!(fixture, registration)
+         })
+-        .await?;
++        .await
++        .context("staged enrollment fixture timed out (deadlock?)")?;
+         sent_id?;
+         let (token, _claims, _signer) = result?;
+         assert_eq!(token, TOKEN);
+-- 
+2.55.0.windows.3
+
