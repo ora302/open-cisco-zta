@@ -158,7 +158,14 @@ pub fn get(scope: &str, resource: &str) -> Option<String> {
     let guard = cache().read().ok()?;
     let live = |key: &String| -> Option<String> {
         let entry = guard.entries.get(key)?;
-        if entry.expires_at <= now.saturating_add(EXPIRY_MARGIN_SECS) {
+        // Expiry is enforced twice, at two different distances from now: `put`
+        // already writes `expires_at` as `now + max(expires_in, floor)`, which
+        // bakes the margin in, and `EXPIRY_MARGIN_SECS` is that floor. Testing
+        // `expires_at <= now + EXPIRY_MARGIN_SECS` here therefore counted the
+        // margin a second time and left a floor-bounded entry (the `expires_in
+        // == 0` case) with a one-second window of visibility. The honest check
+        // is simply "is it past".
+        if entry.expires_at <= now {
             return None;
         }
         Some(entry.access_token.clone())
@@ -288,9 +295,15 @@ mod tests {
         assert_ne!(key_for("", ""), a);
     }
 
-    /// An expired entry must read as a miss, and a token inside the safety
-    /// margin must too -- a token that dies in flight is indistinguishable
-    /// from one the proxy rejects.
+    /// An expired entry must read as a miss.
+    ///
+    /// The margin is *not* enforced here any more. `put` bakes it into
+    /// `expires_at` (`now + max(expires_in, EXPIRY_MARGIN_SECS)`), so checking
+    /// it a second time in `get` subtracted it twice and gave a floor-bounded
+    /// entry -- the `expires_in == 0` case -- a one-second life. A server that
+    /// answers `expires_in: 0` must still leave a usable token behind, which
+    /// `zero_lifetime_is_clamped_to_a_usable_floor` covers; this test covers
+    /// the other half, that a genuinely dead entry never comes back.
     #[test]
     fn expired_and_nearly_expired_entries_are_misses() {
         let dir = temp_dir("expiry");
@@ -307,17 +320,18 @@ mod tests {
         }
         assert!(get(scope, "expired:1").is_none(), "past expiry must miss");
 
-        // Within the margin: still in the future, but too close to trust.
+        // Exactly now is also past: an entry that expires this very second
+        // cannot be trusted to survive the CONNECT it is about to authorise.
         put(&dir, scope, "margin:1", "tok-margin", EXPIRY_MARGIN_SECS + 1);
         {
             let mut w = cache().write().unwrap();
             for (k, e) in w.entries.iter_mut() {
                 if k == &key_for(scope, "margin:1") {
-                    e.expires_at = now_epoch().saturating_add(EXPIRY_MARGIN_SECS - 1);
+                    e.expires_at = now_epoch();
                 }
             }
         }
-        assert!(get(scope, "margin:1").is_none(), "inside the margin must miss");
+        assert!(get(scope, "margin:1").is_none(), "expiring now must miss");
     }
 
     /// `expires_in = 0` must not produce an entry that is born dead while
