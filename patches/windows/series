@@ -116,3 +116,4 @@
 0117-changelog.patch
 0118-connect-keeps-stream-open.patch
 0119-changelog-slow-407.patch
+0120-drop-dump-challenge.patch
