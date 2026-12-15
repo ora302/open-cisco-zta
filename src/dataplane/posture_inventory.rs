@@ -13,6 +13,10 @@
 //! unavailable probe yields the "not applicable / empty" value the official
 //! agent itself reports in the same situation.
 
+// Windows-only: every use below sits inside `#[cfg(target_os = "windows")]`
+// (LocalFree, ConvertSidToStringSidW). An unconditional import warned on
+// Linux, which is a supported target and builds this file.
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 
 /// Snapshot of every locally observable host fact the payload needs.

@@ -593,8 +593,14 @@ impl AcidexPayload {
                 // Laptop and serial `0123456789` from an HP desktop is a
                 // mismatch a service can legitimately reject; the Linux path
                 // has always read these for real.
-                let (hardware_vendor, hardware_model, hardware_serial) =
-                    detect_windows_hardware();
+                //
+                // `--profile windows` is reachable on any host: the CLI takes
+                // the flag everywhere and this arm is what spoofs it. The
+                // probes below are Windows-only, so they must be `cfg`-gated
+                // *here* rather than assumed present -- an ungated call is a
+                // Linux/macOS build error (E0425), not a runtime fallback.
+                #[cfg(target_os = "windows")]
+                let (hardware_vendor, hardware_model, hardware_serial) = detect_windows_hardware();
                 // The OS triple is a compliance input too: this host is
                 // `Windows 11 IoT Enterprise LTSC` build 26100, and reporting
                 // `Windows 11 Pro / 10.0.22631` describes a machine that does
@@ -602,7 +608,23 @@ impl AcidexPayload {
                 // normal reason to collect it -- would see a client claiming
                 // an older, differently-licensed build than the one its
                 // posture agent just attested to.
+                #[cfg(target_os = "windows")]
                 let (os_name, os_version) = detect_windows_os();
+                // Off Windows there is nothing to probe. The spoofed payload
+                // still has to be well-formed -- an empty vendor/model is what
+                // `placeholder_hardware_values_are_rejected` exists to forbid
+                // -- so carry the profile's own identity rather than blanks.
+                #[cfg(not(target_os = "windows"))]
+                let (hardware_vendor, hardware_model, hardware_serial) = (
+                    "Microsoft Corporation".to_string(),
+                    "Surface Laptop".to_string(),
+                    udid.clone(),
+                );
+                #[cfg(not(target_os = "windows"))]
+                let (os_name, os_version) = (
+                    "Windows 11 Enterprise".to_string(),
+                    "10.0.22631".to_string(),
+                );
                 Self {
                     status: OriginStatus {
                         origin_type_name: "ztna_client".to_string(),
@@ -803,22 +825,55 @@ mod tests {
 
     /// The Windows payload must not carry the old placeholders. Guards against
     /// someone reintroducing a literal in the profile body.
+    ///
+    /// This used to assert the *vendor* was not `Microsoft Corporation`, which
+    /// reads as "no hardcoded literal" but actually asserts a fact about the
+    /// hardware: every Microsoft-manufactured machine -- Surface, and the
+    /// GitHub-hosted `windows-*` runners, which report exactly that -- fails
+    /// it while behaving perfectly correctly. A test that can only pass on
+    /// non-Microsoft hardware is not testing the code. The real invariant is
+    /// that whatever comes back is *plausible* -- not a firmware placeholder,
+    /// not empty -- and that a model and vendor are present at all.
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_profile_reports_real_hardware() {
         let payload = AcidexPayload::with_profile(OsProfile::Windows);
+        let sys = &payload.acidex.system;
+
         assert_ne!(
-            payload.acidex.system.hardware_serial, "0123456789",
+            sys.hardware_serial, "0123456789",
             "the fake serial must not come back"
         );
         assert_ne!(
-            payload.acidex.system.hardware_model, "Surface Laptop",
+            sys.hardware_model, "Surface Laptop",
             "the fake model must not come back"
         );
-        assert_ne!(payload.acidex.system.hardware_vendor, "Microsoft Corporation");
-        assert!(!payload.acidex.system.hardware_serial.is_empty());
-        assert!(!payload.acidex.system.hardware_model.is_empty());
-        assert!(!payload.acidex.system.hardware_vendor.is_empty());
+        assert!(
+            !sys.hardware_serial.is_empty(),
+            "serial must be populated, not blank"
+        );
+        assert!(!sys.hardware_model.is_empty(), "model must be populated");
+        assert!(!sys.hardware_vendor.is_empty(), "vendor must be populated");
+
+        // The anti-placeholder property, applied to the live values instead of
+        // a literal blacklist: a machine reporting `Default string` or
+        // `To be filled by O.E.M.` is the failure this test exists to catch.
+        for (label, value) in [
+            ("vendor", &sys.hardware_vendor),
+            ("model", &sys.hardware_model),
+            ("serial", &sys.hardware_serial),
+        ] {
+            assert!(
+                plausible(value),
+                "hardware {label} looks like a placeholder: {value:?}"
+            );
+        }
+
+        // A spoofed Windows profile must not leak this host's real OS either.
+        assert!(
+            !payload.acidex.os.name.is_empty(),
+            "os name must be populated"
+        );
     }
 }
 

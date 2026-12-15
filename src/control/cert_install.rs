@@ -21,7 +21,13 @@
 //!    (`locate_ztna_cng_identity`). If it does not land on the new certificate,
 //!    the import is rolled back rather than left shadowing the live identity.
 
-use anyhow::{bail, Context, Result};
+// `Context` is only used inside the Windows implementation. Every function that
+// calls `.context()` in this file is `#[cfg(windows)]`, and the non-Windows
+// build has stub counterparts that just `bail!`, so an unconditional import
+// warned as unused on Linux and macOS -- both supported targets.
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
 /// CN prefix identifying a Cisco ZTNA device certificate.
