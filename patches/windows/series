@@ -106,3 +106,6 @@
 0107-no-hardcoded-fingerprint-false.patch
 0108-win-build-env.patch
 0109-newer-token-refresh.patch
+0110-decode-zta-details.patch
+0111-real-os-headers.patch
+0112-cache-expiry-margin.patch
