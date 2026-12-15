@@ -1,0 +1,66 @@
+From 8e928b02e0cbc2fe4af592356d97b595af59b7c0 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Tue, 15 Dec 2026 18:09:39 +0800
+Subject: [PATCH] docs: prepare the 0.2.5 section and ignore the scratch target
+ dir
+
+Closes `[Unreleased]` as `[0.2.5]` and adds one entry the release was
+about to ship without: `245a3fb` redefined a 407 from "authentication
+failed" to "retry hint".
+
+That distinction is the most user-visible change in this release -- the
+old code opened a browser and asked for a fresh login whenever the proxy
+said 407, while the official client just resends on the same `src_port`
+and succeeds in 121-540ms. A reader of the changelog needs to know their
+re-login prompts stop, and why.
+
+`target-verify/` joins `.build-tmp/` under the scratch-CARGO_TARGET_DIR
+rule. It was used once to get around a stale `.cargo-build-lock` in
+`target/debug`; the lock turned out to be an abandoned Windows handle and
+clearing the file fixed it, so the directory has no further purpose.
+---
+ .gitignore   | 1 +
+ CHANGELOG.md | 9 ++++++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/.gitignore b/.gitignore
+index e7c3127..c43a20c 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -57,5 +57,6 @@ Thumbs.db
+ .build-cache/
+ # Scratch CARGO_TARGET_DIR, used to keep an isolated build out of target/.
+ .build-tmp/
++target-verify/
+ .zword/
+ _work/
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index e5bc495..f397786 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
+ 
+ ---
+ 
+-## [Unreleased] — 2026-12-15
++## [0.2.5] — 2026-12-15
+ 
+ ### Fixed
+ 
+@@ -124,6 +124,13 @@ AFTER : time-of-authn 12-15 15:44:41   iat 12-15 15:45:50   gap 69s     → 200
+ 
+ ### Changed
+ 
++- **407 的语义从「认证失败」改为「重试提示」**（commit `245a3fb`，patch `0113`）。
++  这是本轮最面向用户的行为变更：先前每次 407 都会走 `handle_challenge`，
++  弹出浏览器、要求重新登录 —— 而官方客户端在同样场景下**不重认证**，
++  只是在同一 `src_port` 上重发。
++  现在 407 先免费重试 5 次（120/240/480/960/960ms），
++  只有持续不收敛才进入慢速档、最后才考虑刷新凭证。
++  观测依据：官方 16 次稳态 407 全部在 121–540ms 内以同端口 200 解决。
+ - `wait_for_cookie` 与 `read_cookie_from_target` 增加 `skip` 参数；
+   `read_cookie_from_target` 额外接收 `stale_seen` 用于一次性告警，
+   避免每秒轮询刷屏。
+-- 
+2.55.0.windows.3
+
