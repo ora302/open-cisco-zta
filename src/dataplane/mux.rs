@@ -284,10 +284,20 @@ fn dump_connect_headers(proto_label: &str, authority: &str, request: &Request<()
 }
 
 /// Format headers for logs without leaking credentials or session cookies.
-fn redacted_headers(headers: &HeaderMap) -> String {    headers
+///
+/// `proxy-authenticate` is on the sensitive list because its challenge spells
+/// out `upn=<user>@<org>`, but the field is *also* the only place the proxy
+/// tells us which OAuth parameters it wants (`scope`, `resource`, `tokenurl`).
+/// When debugging a 407 that never converges, that is the whole answer, so
+/// `ZTA_DUMP_CHALLENGE=1` lifts the redaction for this one header only —
+/// `proxy-authorization` (the actual bearer token) stays masked either way.
+fn redacted_headers(headers: &HeaderMap) -> String {
+    let dump_challenge = std::env::var("ZTA_DUMP_CHALLENGE").is_ok();
+    headers
         .iter()
         .map(|(name, value)| {
-            if is_sensitive_header(name.as_str()) {
+            let exempt = dump_challenge && name.as_str().eq_ignore_ascii_case("proxy-authenticate");
+            if is_sensitive_header(name.as_str()) && !exempt {
                 format!("{}: <redacted>", name)
             } else {
                 format!(
