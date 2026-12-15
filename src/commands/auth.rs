@@ -218,9 +218,22 @@ pub(crate) async fn cmd_reauth(
         println!("Opening a dedicated browser profile for Cisco SSO...");
         println!("Complete the login in that window; the cookie is captured automatically.");
         let mut session = cdp::BrowserSession::launch(&url)?;
+        // The profile is persistent and `AUTHCODE_SSO_JWT` is a session
+        // cookie, so the previous re-auth's code is still sitting there. Read
+        // it first and never accept it: re-exchanging a spent code cannot mint
+        // a fresh authentication session, it only re-issues a token bound to
+        // the old one.
+        let stale = session.current_cookie_value(cdp::DEFAULT_COOKIE).await;
+        if stale.is_some() {
+            tracing::info!(
+                "re-auth: ignoring the {} left over from the previous login",
+                cdp::DEFAULT_COOKIE
+            );
+        }
         let captured = session
             .wait_for_cookie(
                 cdp::DEFAULT_COOKIE,
+                stale.as_deref(),
                 std::time::Duration::from_secs(timeout),
             )
             .await;
