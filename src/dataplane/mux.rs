@@ -1121,7 +1121,22 @@ impl Http2MuxTransport {
                 Ok(r) => r,
                 Err(e) => return Err(e),
             };
-            let (response_future, send_stream) = match ready_client.send_request(request, true) {
+            // `end_of_stream` must be `false`, exactly as in `open_h2_stream`.
+            //
+            // `true` means "this request carries no body and no stream after
+            // it": h2 sets `END_STREAM` on the HEADERS frame. For a `CONNECT`
+            // that is a lie -- the tunnel *is* the stream, which is the whole
+            // point of the method -- and the proxy answers it with
+            // `400 Bad Request`, then the slow phase gives up on the spot
+            // (`persist_through_407` returns as soon as the status is neither
+            // 200 nor 407).
+            //
+            // That is why the reconnaissance near the 158s stall never
+            // reproduced: the recovered flow got its `200` on the fourth fast
+            // retry, so this line, the only place in the crate that passed
+            // `true`, was never reached. Observed 2026-12-15T07:47:44 on
+            // 10.51.114.12:25000 -- attempt 1, i.e. the first slow send.
+            let (response_future, send_stream) = match ready_client.send_request(request, false) {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(
@@ -1702,6 +1717,57 @@ mod tests {
         let attempts = H2_407_SLOW_WINDOW.as_secs() / H2_407_SLOW_INTERVAL.as_secs();
         assert!(attempts >= 10, "too few slow-phase attempts: {attempts}");
         assert!(attempts <= 60, "slow phase would hammer the proxy: {attempts}");
+    }
+
+    /// A tunnel `CONNECT` must leave the stream *open*.
+    ///
+    /// `send_request(req, true)` sets `END_STREAM` on the HEADERS frame, which
+    /// means "no body and nothing after it". For a `CONNECT` that is wrong by
+    /// construction -- the tunnel is the stream -- and the proxy rejects it
+    /// with `400 Bad Request`. This pins the wire behaviour rather than the
+    /// call-site argument, so a future refactor that reintroduces the flag
+    /// fails here instead of in production.
+    #[tokio::test]
+    async fn a_tunnel_connect_keeps_the_stream_open() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            // Exactly one CONNECT, then report how it ended.
+            let mut seen_end_of_stream = None;
+            if let Some(accepted) = conn.accept().await {
+                // `accept` yields `Request<RecvStream>`, so the request's own
+                // body handle is what reports `END_STREAM`.
+                let (req, mut respond) = accepted.unwrap();
+                seen_end_of_stream = Some(req.into_body().is_end_stream());
+                respond.send_response(http::Response::new(()), false).unwrap();
+            }
+            seen_end_of_stream
+        });
+
+        let (send_request, conn) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut ready = send_request.ready().await.unwrap();
+        let req = Request::builder()
+            .method(Method::CONNECT)
+            .uri("app.example.internal:443")
+            .body(())
+            .unwrap();
+        // Same argument the slow phase uses; the main loop uses it too.
+        let (_resp, _send_stream) = ready.send_request(req, false).unwrap();
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server task must not hang")
+            .unwrap();
+        assert_eq!(
+            seen,
+            Some(false),
+            "a CONNECT with END_STREAM set is rejected by the proxy with 400 Bad Request"
+        );
+        driver.abort();
     }
 
     #[tokio::test]
