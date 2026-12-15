@@ -74,10 +74,46 @@ pub fn apply(headers: &mut HeaderMap) {
     }
 }
 
-/// True when `current` is a usable token that differs from the one the proxy
-/// just rejected — i.e. a refresh has landed and a replay is worth trying.
+/// The `iat` claim of a proxy token, when it parses as a JWT.
+fn issued_at(token: &str) -> Option<i64> {
+    decode_jwt_payload(token)?.get("iat")?.as_i64()
+}
+
+/// True when `current` is a usable token that is genuinely *fresher* than the
+/// one the proxy just rejected — i.e. a refresh has landed and a replay is
+/// worth trying.
+///
+/// This used to be a plain inequality (`current != rejected`), which is wrong
+/// in a way that is invisible until you read the log closely. On 2026-12-15
+/// the sequence was:
+///
+/// ```text
+/// .814  Exchange succeeded, token (615 chars)   <- a real, brand-new token
+/// .846  407                                     <- the proxy rejected it
+/// 7.204  "token refreshed after 407; replaying" <- but nothing had changed
+/// ```
+///
+/// The `407` at `.846` invalidated the cache, dropping the very token the
+/// exchange had just produced. `hold_until_refreshed` then polled `apply()`,
+/// which re-read the *older* token off disk, saw it differ from `rejected`,
+/// declared success, and replayed with a token older than the one that had
+/// just failed. The proxy returned 407 again, which is the only thing it
+/// could have done.
+///
+/// Comparing `iat` makes "different" mean "newer". A token with no readable
+/// `iat` falls back to the old inequality: we would rather replay than hang,
+/// and the caller still gets a bounded number of attempts.
 pub(crate) fn refreshed(current: Option<&str>, rejected: Option<&str>) -> bool {
-    matches!(current, Some(t) if !t.is_empty() && Some(t) != rejected)
+    let Some(tok) = current.filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    if Some(tok) == rejected {
+        return false;
+    }
+    match (issued_at(tok), rejected.and_then(issued_at)) {
+        (Some(new), Some(old)) => new > old,
+        _ => true,
+    }
 }
 
 /// Poll `read` every `interval` until it yields a token different from
@@ -849,6 +885,37 @@ mod tests {
         assert!(!refreshed(Some(""), Some("old")));
         assert!(!refreshed(None, Some("old")));
         assert!(refreshed(Some("t"), None));
+    }
+
+    /// Build an unsigned JWT-shaped string carrying only `iat`. `refreshed`
+    /// never verifies signatures, so the signature segment can be anything.
+    fn jwt_with_iat(iat: i64) -> String {
+        use base64::Engine as _;
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = enc.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
+        let payload = enc.encode(format!(r#"{{"iat":{iat}}}"#).as_bytes());
+        format!("{header}.{payload}.c2ln")
+    }
+
+    /// The regression that motivated comparing `iat`: a replay only makes
+    /// sense with a token newer than the one that was just rejected. An older
+    /// token is "different", and the old inequality happily replayed with it,
+    /// which is exactly how a working exchange turned into a second 407.
+    #[test]
+    fn an_older_token_does_not_count_as_a_refresh() {
+        let older = jwt_with_iat(1_700_000_000);
+        let newer = jwt_with_iat(1_700_000_600);
+        assert!(refreshed(Some(&newer), Some(&older)));
+        assert!(!refreshed(Some(&older), Some(&newer)));
+        assert!(!refreshed(Some(&newer), Some(&newer)));
+    }
+
+    #[test]
+    fn an_unreadable_iat_falls_back_to_a_plain_inequality() {
+        // Better to replay once than to hang for the whole hold timeout when
+        // the token is opaque; the caller still bounds the attempt count.
+        assert!(refreshed(Some("opaque-but-different"), Some("also-opaque")));
+        assert!(!refreshed(Some("same"), Some("same")));
     }
 
     #[tokio::test]
