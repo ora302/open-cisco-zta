@@ -1,0 +1,166 @@
+From c4d1973f98b5d14b09eb6d92de25d38d6e80fc69 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Tue, 15 Dec 2026 22:06:42 +0800
+Subject: [PATCH] test(token_cache): serialise the module so the cache stops
+ flaking
+
+`cargo test` failed intermittently and differently on each run -- one time
+`round_trips_a_token`, the next `invalidating_spares_a_wildcard_...`, then
+a clean pass. Three runs, three different verdicts.
+
+The cause is `CACHE`, a process-wide `OnceLock<RwLock<Store>>`, combined
+with `init`/`reload_from_disk` replacing it wholesale (`*w = live`) for
+whatever directory they are handed. That is right in production, where
+exactly one `BASE_DIR` exists. Under `cargo test` thirteen tests run in
+parallel against thirteen different temp dirs, so one test's reload wipes
+the entries another test is midway through asserting on.
+
+The module already knew the cache was global -- the comment on
+`round_trips_a_token` says "tests must not assume it starts empty" -- but
+unique keys cannot help against a wholesale replace. A shared `Mutex`
+makes the ordering deterministic and changes no product code.
+
+Verified by five consecutive runs: 209 passed, 0 failed, 1 ignored, each
+time. Before this, four consecutive runs produced two failures.
+---
+ src/dataplane/token_cache.rs | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/src/dataplane/token_cache.rs b/src/dataplane/token_cache.rs
+index 6a39a03..21affb9 100644
+--- a/src/dataplane/token_cache.rs
++++ b/src/dataplane/token_cache.rs
+@@ -272,6 +272,26 @@ pub fn len() -> usize {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use std::sync::Mutex;
++
++    /// Serialises every test in this module.
++    ///
++    /// `CACHE` is a process-wide `OnceLock<RwLock<Store>>`, and both `init` and
++    /// `reload_from_disk` replace it wholesale (`*w = live`) for whichever
++    /// directory they are handed. That is correct in production, where exactly
++    /// one `BASE_DIR` exists, but under `cargo test` thirteen tests run in
++    /// parallel against thirteen different temp dirs, so one test's reload
++    /// wipes the entries another test is mid-way through asserting on.
++    ///
++    /// The symptom is a different `token_cache` test failing on each run, which
++    /// reads like flakiness but is plain interference. Sharing one lock makes
++    /// the ordering deterministic without changing any product code.
++    static SERIAL: Mutex<()> = Mutex::new(());
++
++    /// Hold this for the duration of a test body.
++    fn serial() -> std::sync::MutexGuard<'static, ()> {
++        SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++    }
+ 
+     fn temp_dir(tag: &str) -> PathBuf {
+         let dir = std::env::temp_dir().join(format!(
+@@ -291,6 +311,7 @@ mod tests {
+     /// authenticated token unused while every CONNECT still drew a 407.
+     #[test]
+     fn reload_picks_up_a_token_written_by_another_process() {
++        let _serial = serial();
+         let dir = temp_dir("reload");
+         let scope = "sse-zta-sso-reauth";
+         let resource = "reload.example:443";
+@@ -328,6 +349,7 @@ mod tests {
+     /// assertion is written against a key unique to the test.
+     #[test]
+     fn round_trips_a_token() {
++        let _serial = serial();
+         let dir = temp_dir("roundtrip");
+         let scope = "sse-zta-sso-reauth";
+         let resource = "roundtrip.example:443";
+@@ -341,6 +363,7 @@ mod tests {
+     /// key would make every host share one entry.
+     #[test]
+     fn keys_separate_scopes_and_resources() {
++        let _serial = serial();
+         let a = key_for("sse-zta-sso-reauth", "10.51.115.22:25000");
+         let b = key_for("sse-zta-sso-reauth", "10.16.185.157:22");
+         let c = key_for("sse-zta-sso-saml", "10.51.115.22:25000");
+@@ -363,6 +386,7 @@ mod tests {
+     /// the other half, that a genuinely dead entry never comes back.
+     #[test]
+     fn expired_and_nearly_expired_entries_are_misses() {
++        let _serial = serial();
+         let dir = temp_dir("expiry");
+         let scope = "expiry-scope";
+ 
+@@ -395,6 +419,7 @@ mod tests {
+     /// still counting as a hit.
+     #[test]
+     fn zero_lifetime_is_clamped_to_a_usable_floor() {
++        let _serial = serial();
+         let dir = temp_dir("zero");
+         let scope = "zero-scope";
+         put(&dir, scope, "zero:1", "tok-zero", 0);
+@@ -405,6 +430,7 @@ mod tests {
+     /// must be gone and the next CONNECT must escalate.
+     #[test]
+     fn invalidate_removes_only_the_named_entry() {
++        let _serial = serial();
+         let dir = temp_dir("invalidate");
+         let scope = "inv-scope";
+         put(&dir, scope, "keep:1", "tok-keep", 3600);
+@@ -424,6 +450,7 @@ mod tests {
+     /// the loop it exists to break.
+     #[test]
+     fn invalidating_removes_the_wildcard_that_holds_the_rejected_token() {
++        let _serial = serial();
+         let dir = temp_dir("invalidate-wildcard-hit");
+         let scope = "inv-wc-hit";
+         put(&dir, scope, "", "tok-bad", 3600);
+@@ -442,6 +469,7 @@ mod tests {
+     /// throwing it away would force a needless re-auth for every host.
+     #[test]
+     fn invalidating_spares_a_wildcard_holding_a_different_token() {
++        let _serial = serial();
+         let dir = temp_dir("invalidate-wildcard-spare");
+         let scope = "inv-wc-spare";
+         put(&dir, scope, "", "tok-good", 3600);
+@@ -459,6 +487,7 @@ mod tests {
+     /// a full browser authentication on its first CONNECT.
+     #[test]
+     fn entries_survive_a_disk_round_trip() {
++        let _serial = serial();
+         let dir = temp_dir("disk");
+         let scope = "disk-scope";
+         put(&dir, scope, "disk:1", "tok-disk", 3600);
+@@ -478,6 +507,7 @@ mod tests {
+     /// this file is written on every token mint.
+     #[test]
+     fn a_corrupt_file_init_does_not_panic() {
++        let _serial = serial();
+         let dir = temp_dir("corrupt");
+         fs::write(dir.join(CACHE_FILE), b"{not json").expect("write");
+         init(&dir);
+@@ -490,6 +520,7 @@ mod tests {
+     /// written but never read, and 407 handling is unchanged.
+     #[test]
+     fn a_wildcard_entry_serves_a_resource_specific_lookup() {
++        let _serial = serial();
+         let dir = temp_dir("wildcard");
+         let scope = "wildcard-scope";
+         put(&dir, scope, "", "tok-wildcard", 3600);
+@@ -501,6 +532,7 @@ mod tests {
+     /// to reach host B.
+     #[test]
+     fn an_exact_entry_beats_the_wildcard_for_its_own_resource() {
++        let _serial = serial();
+         let dir = temp_dir("exact-wins");
+         let scope = "exact-scope";
+         put(&dir, scope, "", "tok-wildcard", 3600);
+@@ -521,6 +553,7 @@ mod tests {
+     /// single rejected host must not force a re-auth for every other host.
+     #[test]
+     fn invalidating_an_exact_entry_leaves_an_unrelated_wildcard() {
++        let _serial = serial();
+         let dir = temp_dir("invalidate-wildcard");
+         let scope = "inv-wc-scope";
+         put(&dir, scope, "", "tok-wildcard", 3600);
+-- 
+2.55.0.windows.3
+

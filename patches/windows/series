@@ -120,3 +120,5 @@
 0121-changelog-0120-and-scope.patch
 0122-changelog-025-section.patch
 0123-release-0.2.5.patch
+0124-token-cache-test-serial.patch
+0125-tpm-sign-real-key-test.patch
