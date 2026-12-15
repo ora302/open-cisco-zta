@@ -1,0 +1,115 @@
+diff --git a/src/commands/auth.rs b/src/commands/auth.rs
+index bbdac7f..a92d5b1 100644
+--- a/src/commands/auth.rs
++++ b/src/commands/auth.rs
+@@ -101,11 +101,35 @@ async fn exchange_cookie_and_store(mgr: &ConfigManager, raw: &str) -> Result<Str
+ pub(crate) fn spawn_auth_watch(mgr: &ConfigManager) {
+     let dir = mgr.base_dir().to_path_buf();
+     let inbox = dir.join("proxy_auth_token_inbox.txt");
++    let token_path = dir.join(proxy_auth::TOKEN_FILE);
+     let last_sig = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
++    let last_token_mtime = std::sync::Arc::new(std::sync::Mutex::new(
++        std::fs::metadata(&token_path).and_then(|m| m.modified()).ok(),
++    ));
+     tokio::spawn(async move {
+         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+         loop {
+             interval.tick().await;
++            // `reauth` is a separate process: it writes the new token and the
++            // token cache, but this process still holds the old entries in
++            // memory. Watching the token file's mtime is enough to notice and
++            // pull the new cache in, so a successful re-auth takes effect
++            // without restarting the proxy.
++            if let Ok(mtime) = std::fs::metadata(&token_path).and_then(|m| m.modified()) {
++                let changed = {
++                    let mut guard = last_token_mtime.lock().unwrap();
++                    let changed = guard.as_ref() != Some(&mtime);
++                    if changed {
++                        *guard = Some(mtime);
++                    }
++                    changed
++                };
++                if changed {
++                    open_cisco_zta::dataplane::token_cache::reload_from_disk(&dir);
++                    proxy_auth::reload_from_disk();
++                    tracing::info!("auth-watch: {} changed on disk; token cache reloaded", proxy_auth::TOKEN_FILE);
++                }
++            }
+             let Ok(raw) = std::fs::read_to_string(&inbox) else { continue };
+             let content = raw.trim();
+             if content.is_empty() {
+diff --git a/src/dataplane/token_cache.rs b/src/dataplane/token_cache.rs
+index d7f4045..6a39a03 100644
+--- a/src/dataplane/token_cache.rs
++++ b/src/dataplane/token_cache.rs
+@@ -83,6 +83,22 @@ fn cache_path(base_dir: &Path) -> PathBuf {
+ /// dropped here rather than on lookup, so the file does not grow without bound.
+ pub fn init(base_dir: &Path) {
+     let _ = BASE_DIR.set(base_dir.to_path_buf());
++    load_from_disk(base_dir);
++}
++
++/// Re-read the on-disk cache, replacing what this process holds in memory.
++///
++/// `reauth` runs as its own process: it exchanges the SSO cookie and writes the
++/// result through `put`, which lands on disk but in *its* address space. A
++/// long-running proxy would keep serving whatever it loaded at startup, so a
++/// successful re-auth would look like it did nothing until the service
++/// restarted. Calling this when the token file's mtime changes keeps the two
++/// processes in step.
++pub fn reload_from_disk(base_dir: &Path) {
++    load_from_disk(base_dir);
++}
++
++fn load_from_disk(base_dir: &Path) {
+     let path = base_dir.join(CACHE_FILE);
+     let Ok(text) = fs::read_to_string(&path) else {
+         return;
+@@ -267,6 +283,47 @@ mod tests {
+         dir
+     }
+ 
++    /// A token written by another process has to become visible here.
++    ///
++    /// `reauth` runs as its own process and calls `put`, which persists to
++    /// disk. This process loaded the cache at startup and would otherwise keep
++    /// serving the old entry forever -- the exact failure that left a freshly
++    /// authenticated token unused while every CONNECT still drew a 407.
++    #[test]
++    fn reload_picks_up_a_token_written_by_another_process() {
++        let dir = temp_dir("reload");
++        let scope = "sse-zta-sso-reauth";
++        let resource = "reload.example:443";
++        put(&dir, scope, resource, "tok-old", 3600);
++        assert_eq!(get(scope, resource).as_deref(), Some("tok-old"));
++
++        // Simulate the other process: persist a store holding the new token
++        // without touching this process's in-memory copy.
++        let mut store = Store::default();
++        store.entries.insert(
++            key_for(scope, resource),
++            Entry {
++                access_token: "tok-new".to_string(),
++                expires_at: now_epoch() + 3600,
++                stored_at: now_epoch(),
++            },
++        );
++        let json = serde_json::to_vec(&store).unwrap();
++        fs::write(dir.join(CACHE_FILE), json).unwrap();
++
++        assert_eq!(
++            get(scope, resource).as_deref(),
++            Some("tok-old"),
++            "without a reload the stale entry must still be served"
++        );
++        reload_from_disk(&dir);
++        assert_eq!(
++            get(scope, resource).as_deref(),
++            Some("tok-new"),
++            "reload must adopt what the other process wrote"
++        );
++    }
++
+     /// The cache is global, so tests must not assume it starts empty; every
+     /// assertion is written against a key unique to the test.
+     #[test]
