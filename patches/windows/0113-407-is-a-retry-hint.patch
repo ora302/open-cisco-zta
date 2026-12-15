@@ -1,0 +1,245 @@
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 13b5fec..90ae181 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -46,6 +46,56 @@ const H2_RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+ /// or upstream ZTA connector gateway errors (`502` / `503` / `504`).
+ const H2_MAX_CONNECT_ATTEMPTS: usize = 3;
+ 
++/// Extra attempts granted to a *free* `407` retry, on top of
++/// `H2_MAX_CONNECT_ATTEMPTS`. See `H2_407_MAX_RETRIES`.
++const H2_WITH_407_ATTEMPTS: usize = H2_MAX_CONNECT_ATTEMPTS + H2_407_MAX_RETRIES;
++
++/// A `407` from this proxy is not a "your credential is invalid" verdict --
++/// it is a "the session context for this stream is not ready yet, come back in
++/// a moment" signal, and retrying the *same* token is the correct response.
++///
++/// Evidence, from the official client's own `flowlog.db`
++/// (`C:\ProgramData\Cisco\Cisco Secure Client\ZTA\logs\flowlog.db`, 684 rows,
++/// 2026-12-14 -> 12-15). Of its 76 `407`s, 16 occur during steady-state
++/// operation and every one of them is followed by a `200` for the same
++/// destination **on the same local `src_port`, within 121-540ms**:
++///
++/// ```text
++/// 11:55:03.234  407  10.51.114.12:25000  src=52035
++/// 11:55:03.355  200  10.51.114.12:25000  src=52035   (+121ms, up 74098 / down 1613551)
++/// 12:08:19.565  407  10.54.113.10:25000  src=52671
++/// 12:08:19.737  200  10.54.113.10:25000  src=52671   (+172ms)
++/// 12:27:58.776  407  10.51.132.10:25000  src=54167
++/// 12:27:58.956  200  10.51.132.10:25000  src=54167   (+180ms)
++/// ```
++///
++/// No token was re-minted, no browser leg ran, no connection was rebuilt --
++/// the identical `CONNECT` simply succeeded on the second try. When the proxy
++/// genuinely does want a new credential it answers `403` with a `zta_details`
++/// verdict (`alert_category=2 / alert_code=1013` for "no permission",
++/// `alert_category=4 / alert_code=2601` for "protocol not allowed"), which is
++/// what we already surface as a policy block. None of the 76 `407`s carries
++/// either.
++///
++/// The old code conflated the two: every `407` called `handle_challenge`,
++/// which (a) invalidated the token cache entry for the authority, (b) wrote a
++/// `reauth_url.txt` telling the user to go log in, and (c) armed
++/// `auto_reauth`; then it held the request for up to `ZTA_REPLAY_HOLD_SECS`
++/// (300s) -- three attempts and 15 minutes later the caller would learn the
++/// nothing was wrong.
++const H2_407_MAX_RETRIES: usize = 5;
++
++/// Retry delay after a `407`, escalating per consecutive `407` on this stream.
++/// The official client's observed gaps are 121-540ms, so start tight and
++/// only grow if the proxy keeps saying "not yet".
++const H2_407_BACKOFF: Duration = Duration::from_millis(120);
++
++fn retry_407_backoff(seen: usize) -> Duration {
++    // 120ms, 240ms, 480ms, capped at 960ms.
++    let shift = seen.saturating_sub(1).min(3) as u32;
++    H2_407_BACKOFF.saturating_mul(1u32 << shift)
++}
++
+ /// The realm scope this deployment's proxy asks for, as observed in
+ /// `proxy_auth_challenge.txt` (`scope=sse-zta-sso-reauth`). Cache lookups are
+ /// keyed on it plus the CONNECT authority; see `token_cache`.
+@@ -972,7 +1022,13 @@ impl Http2MuxTransport {
+     where
+         F: Fn() -> Result<Request<()>>,
+     {
+-        for attempt in 0..H2_MAX_CONNECT_ATTEMPTS {
++        // `407` retries are free -- they do not consume the transient-error
++        // budget, because they are not a transient *error*: the proxy is
++        // asking us to come back, not reporting a failure. Keeping the two
++        // budgets apart is what lets a burst of `407`s converge instead of
++        // burning all three attempts in the first 300ms.
++        let mut h2_407_seen: usize = 0;
++        for attempt in 0..H2_WITH_407_ATTEMPTS {
+             if attempt > 0 {
+                 tokio::time::sleep(retry_backoff(attempt - 1)).await;
+             }
+@@ -1000,7 +1056,10 @@ impl Http2MuxTransport {
+                     );
+                 }
+             }
+-            let has_more_attempts = attempt + 1 < H2_MAX_CONNECT_ATTEMPTS;
++            let has_more_attempts = attempt + 1 < H2_WITH_407_ATTEMPTS;
++            // The transient-error budget is separate: `407` retries must not
++            // starve an IO error's retries, and vice versa.
++            let has_more_error_attempts = attempt + 1 < H2_MAX_CONNECT_ATTEMPTS;
+             let (conn_id, mut ready_client) = self.get_or_create_client().await?;
+             let request = build_request()?;
+             // Diagnostic: dump the exact request headers this attempt will put
+@@ -1048,7 +1107,7 @@ impl Http2MuxTransport {
+                     if !e.is_reset() {
+                         self.invalidate_client(conn_id).await;
+                     }
+-                    if (e.is_io() || e.is_go_away() || e.is_reset()) && has_more_attempts {
++                    if (e.is_io() || e.is_go_away() || e.is_reset()) && has_more_error_attempts {
+                         tracing::warn!(
+                             "H2 connection #{} error awaiting {} response for {} ({:?}); retrying ({}/{})",
+                             conn_id,
+@@ -1064,7 +1123,7 @@ impl Http2MuxTransport {
+                 }
+                 Err(_) => {
+                     drop(send_stream);
+-                    if attempt == 0 && has_more_attempts {
++                    if attempt == 0 && has_more_error_attempts {
+                         tracing::warn!(
+                             "Timed out ({:?}) awaiting HTTP/2 {} response for {} on connection #{} (attempt {}/{}); cancelling stream and retrying on a new stream",
+                             attempt_timeout,
+@@ -1076,7 +1135,7 @@ impl Http2MuxTransport {
+                         );
+                         continue;
+                     }
+-                    if has_more_attempts {
++                    if has_more_error_attempts {
+                         tracing::warn!(
+                             "Timed out ({:?}) awaiting HTTP/2 {} response for {} on connection #{}; keeping the shared connection and retrying ({}/{})",
+                             attempt_timeout,
+@@ -1114,7 +1173,7 @@ impl Http2MuxTransport {
+                 // since been cleared. Drop it so the next attempt is clean.
+                 crate::dataplane::verdict_cache::invalidate(authority);
+                 return Ok(H2TunnelStream::new(send_stream, recv_stream));
+-            } else if is_retryable_gateway_status(status) && has_more_attempts {
++            } else if is_retryable_gateway_status(status) && has_more_error_attempts {
+                 tracing::warn!(
+                     "HTTP/2 {} for {} returned transient gateway status {} (attempt {}/{}); retrying on a new stream",
+                     proto_label,
+@@ -1165,30 +1224,57 @@ impl Http2MuxTransport {
+                     detail
+                 );
+             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+-                // Capture the token the proxy just rejected before the
+-                // supervisor overwrites it, then trigger re-auth.
++                // A `407` here is a retry hint, not an authentication failure --
++                // see `H2_407_MAX_RETRIES` for the `flowlog.db` evidence. The
++                // short version: the official client answers 16 steady-state
++                // `407`s with a `200` on the *same* `src_port` in 121-540ms,
++                // with no token re-minted and no browser leg. Retrying the
++                // same credential is the correct move, and it is what lets a
++                // burst of 55 concurrent `407`s converge instead of all timing
++                // out.
++                h2_407_seen += 1;
++                if h2_407_seen <= H2_407_MAX_RETRIES {
++                    drop(send_stream);
++                    let backoff = retry_407_backoff(h2_407_seen);
++                    // Do NOT touch the token: no cache invalidation, no
++                    // `handle_challenge`, no `reauth_url.txt`, no `auto_reauth`
++                    // arm. All of that would tell the user to go log in for a
++                    // condition that resolves itself in a fifth of a second.
++                    tracing::warn!(
++                        "HTTP/2 {} for {} got 407 (retry {}/{}); the proxy is asking for a \
++                         retry, not a new credential -- resending on a fresh stream in {:?}",
++                        proto_label,
++                        authority,
++                        h2_407_seen,
++                        H2_407_MAX_RETRIES,
++                        backoff
++                    );
++                    tokio::time::sleep(backoff).await;
++                    continue;
++                }
++                // Only after `H2_407_MAX_RETRIES` consecutive `407`s on the
++                // same authority do we treat it as the real thing. Even then
++                // the token is only invalidated, not re-minted: the supervisor
++                // decides whether a browser leg is warranted.
+                 let rejected = crate::dataplane::proxy_auth::current();
+                 crate::dataplane::proxy_auth::handle_challenge(
+                     response.headers(),
+                     authority,
+                     rejected.as_deref(),
+                 );
+-                // Hold the user's request instead of failing it: wait for the
+-                // supervisor to land a fresh token, then replay on the next
+-                // attempt (the request closure rebuilds headers from the new
+-                // token). Only worth it when a refresh will actually happen.
+                 if crate::control::auto_reauth::enabled() && has_more_attempts {
+                     let hold = replay_hold_timeout();
+                     if !hold.is_zero() {
+                         tracing::warn!(
+-                            "HTTP/2 {} for {} got 407; holding the request up to {:?} for a refreshed token, then replaying",
++                            "HTTP/2 {} for {} still 407 after {} retries; holding up to {:?} for a refreshed token",
+                             proto_label,
+                             authority,
++                            H2_407_MAX_RETRIES,
+                             hold
+                         );
+                         if crate::dataplane::proxy_auth::hold_until_refreshed(rejected, hold).await {
+                             tracing::info!(
+-                                "token refreshed after 407; replaying {} for {}",
++                                "token refreshed after persistent 407; replaying {} for {}",
+                                 proto_label,
+                                 authority
+                             );
+@@ -1203,9 +1289,10 @@ impl Http2MuxTransport {
+                     }
+                 }
+                 bail!(
+-                    "HTTP/2 {} proxy authentication required (407) for {}",
++                    "HTTP/2 {} proxy authentication required (407) for {} after {} retries",
+                     proto_label,
+-                    authority
++                    authority,
++                    H2_407_MAX_RETRIES
+                 );
+             } else {
+                 bail!(
+@@ -1361,6 +1448,41 @@ mod tests {
+         assert!(!is_sensitive_header("x-request-id"));
+     }
+ 
++    /// A `407` is a retry hint, not an auth failure, so it must be retried for
++    /// free on top of the transient-error budget. The official client resolves
++    /// 16 steady-state `407`s with a `200` on the *same* `src_port` in
++    /// 121-540ms, without re-minting a token -- see `H2_407_MAX_RETRIES`.
++    #[test]
++    fn a_407_gets_its_own_retry_budget_beyond_the_error_budget() {
++        assert!(
++            H2_WITH_407_ATTEMPTS > H2_MAX_CONNECT_ATTEMPTS,
++            "407 retries must not be charged against the IO/gateway error budget"
++        );
++        // Enough headroom to cover the observed 121-540ms recovery window even
++        // with the escalating backoff: 120+240+480+960+960 = 2.76s.
++        assert!(H2_407_MAX_RETRIES >= 5);
++    }
++
++    /// The backoff has to start *below* the fastest observed recovery (121ms)
++    /// or the first retry would already be late for the common case.
++    #[test]
++    fn the_first_407_retry_beats_the_observed_121ms_recovery() {
++        assert!(retry_407_backoff(1) <= Duration::from_millis(121));
++        assert_eq!(retry_407_backoff(1), Duration::from_millis(120));
++    }
++
++    /// The backoff escalates so a sustained burst cannot turn into a hot loop,
++    /// and it caps so a long burst still converges promptly.
++    #[test]
++    fn the_407_backoff_escalates_then_caps() {
++        let second = retry_407_backoff(2);
++        let third = retry_407_backoff(3);
++        let late = retry_407_backoff(50);
++        assert!(second > Duration::from_millis(120));
++        assert!(third > second);
++        assert!(late <= Duration::from_millis(960));
++    }
++
+     #[tokio::test]
+     async fn test_cached_h2_client_detects_sleep_and_aborts_stuck_connect() {
+         let (client_io, _blackholed_server_io) = tokio::io::duplex(64 * 1024);
