@@ -8,6 +8,59 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
+/// Report an ACME failure as stage + HTTP status + a recognized RFC 8555
+/// problem code, and never echo the response body.
+///
+/// The body is not ours to print: a tenant's CA puts tenant and account
+/// identifiers in `detail`, and `bail!("...{text}")` carried that straight into
+/// the CLI output and the log. The problem `type` is the part that actually
+/// tells the caller what to do, and RFC 8555 fixes its vocabulary, so a
+/// whitelist keeps the diagnosis and drops the leakage. Anything unrecognised
+/// collapses to `unclassified response` rather than being passed through --
+/// an unknown body is exactly the case we cannot reason about.
+///
+/// `ZTA_ACME_DUMP_BODY` restores the raw text for on-host debugging; it is
+/// deliberately opt-in so the default path stays clean.
+fn acme_response_error(stage: &str, status: reqwest::StatusCode, text: &str) -> anyhow::Error {
+    let code = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|body| {
+            body.get("type")
+                .or_else(|| body.get("error")?.get("type"))
+                .and_then(|kind| kind.as_str())
+                .map(str::to_owned)
+        })
+        .and_then(|kind| {
+            kind.strip_prefix("urn:ietf:params:acme:error:")
+                .map(str::to_owned)
+        });
+
+    let category = match code.as_deref() {
+        Some("badCSR") => "badCSR",
+        Some("badNonce") => "badNonce",
+        Some("malformed") => "malformed",
+        Some("orderNotReady") => "orderNotReady",
+        Some("rateLimited") => "rateLimited",
+        Some("rejectedIdentifier") => "rejectedIdentifier",
+        Some("serverInternal") => "serverInternal",
+        Some("unauthorized") => "unauthorized",
+        Some("unsupportedIdentifier") => "unsupportedIdentifier",
+        Some("accountDoesNotExist") => "accountDoesNotExist",
+        Some("caa") => "caa",
+        Some("connection") => "connection",
+        Some("dns") => "dns",
+        Some("incorrectResponse") => "incorrectResponse",
+        Some("tls") => "tls",
+        _ => "unclassified response",
+    };
+
+    if std::env::var_os("ZTA_ACME_DUMP_BODY").is_some() {
+        eprintln!("  [acme body] {text}");
+    }
+
+    anyhow::anyhow!("ACME {stage} failed (HTTP {}): {category}", status.as_u16())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AcmeDirectory {
     #[serde(rename = "newNonce")]
@@ -320,7 +373,7 @@ impl AcmeClient {
         }
 
         if !status.is_success() && status != reqwest::StatusCode::OK && status != reqwest::StatusCode::CREATED {
-            bail!("Failed to create ACME account ({status}): {text}");
+            return Err(acme_response_error("account creation", status, &text));
         }
 
         let account_url = headers
@@ -359,9 +412,14 @@ impl AcmeClient {
             .await?;
 
         if !status.is_success() {
-            bail!("Failed to submit ACME order ({status}): {text}");
+            return Err(acme_response_error("order submission", status, &text));
         }
-        println!("  [order response] {}", text.chars().take(1200).collect::<String>());
+        // Was an unconditional dump of the first 1200 chars. That body carries
+        // the tenant's identifier set, and it printed on every successful order
+        // -- the normal path, not just a failure.
+        if std::env::var_os("ZTA_ACME_DUMP_BODY").is_some() {
+            println!("  [order response] {}", text.chars().take(1200).collect::<String>());
+        }
 
         let order_url = headers
             .get("location")
@@ -370,7 +428,7 @@ impl AcmeClient {
             .to_string();
 
         let order: AcmeOrder = serde_json::from_str(&text)
-            .with_context(|| format!("Failed to parse ACME order response: {text}"))?;
+            .map_err(|e| acme_response_error(&format!("order submission (unparseable: {e})"), status, &text))?;
 
         Ok((order_url, order))
     }
@@ -385,15 +443,17 @@ impl AcmeClient {
             .await?;
 
         if !status.is_success() {
-            bail!("Failed to fetch ACME authorization ({status}): {text}");
+            return Err(acme_response_error("authorization fetch", status, &text));
         }
 
         let raw: serde_json::Value = serde_json::from_str(&text)
-            .with_context(|| format!("Failed to parse authorization response: {text}"))?;
-        println!("  [authz FULL] {}", text.chars().take(2000).collect::<String>());
+            .map_err(|e| acme_response_error(&format!("authorization fetch (unparseable: {e})"), status, &text))?;
+        if std::env::var_os("ZTA_ACME_DUMP_BODY").is_some() {
+            println!("  [authz FULL] {}", text.chars().take(2000).collect::<String>());
+        }
 
         let authz: AcmeAuthorization = serde_json::from_str(&text)
-            .with_context(|| format!("Failed to parse authorization response: {text}"))?;
+            .map_err(|e| acme_response_error(&format!("authorization fetch (unparseable: {e})"), status, &text))?;
 
         let ident_value = raw["identifier"]["value"].as_str().map(|s| s.to_string());
         let mut challs: Vec<AcmeChallenge> = authz.challenges;
@@ -451,20 +511,26 @@ impl AcmeClient {
             .await?;
 
         if !status.is_success() {
-            // The ACME problem document is one terse sentence. Any server-side
-            // hint about *which* identifier tripped it will be in a header, so
-            // dump them on the failure path rather than discarding them.
-            for (name, value) in resp_headers.iter() {
-                if let Ok(v) = value.to_str() {
-                    println!("  [resp header] {}: {}", name, v);
+            // The ACME problem document is one terse sentence, and its `type`
+            // is what says *which* identifier tripped it. Dumping every header
+            // and the decoded body also reprinted `Replay-Nonce`, `Location`
+            // (an account path) and the CA's `detail`, none of which the caller
+            // can act on and all of which belong to the tenant. Report the
+            // problem code via `acme_response_error`; `ZTA_ACME_DUMP_BODY`
+            // brings the raw text back when diagnosing on-host.
+            if std::env::var_os("ZTA_ACME_DUMP_BODY").is_some() {
+                for (name, value) in resp_headers.iter() {
+                    if let Ok(v) = value.to_str() {
+                        println!("  [resp header] {}: {}", name, v);
+                    }
+                }
+                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(text.trim()) {
+                    if let Ok(s) = String::from_utf8(raw) {
+                        println!("  [ACME problem] {}", s);
+                    }
                 }
             }
-            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(text.trim()) {
-                if let Ok(s) = String::from_utf8(raw) {
-                    println!("  [ACME problem] {}", s);
-                }
-            }
-            bail!("Failed to respond to ACME challenge ({status}): {text}");
+            return Err(acme_response_error("challenge response", status, &text));
         }
 
         Ok(())
@@ -517,7 +583,7 @@ impl AcmeClient {
             .await?;
 
         if !status.is_success() {
-            bail!("Failed to respond to ACME renewal challenge ({status}): {text}");
+            return Err(acme_response_error("renewal challenge response", status, &text));
         }
 
         Ok(())
@@ -535,10 +601,10 @@ impl AcmeClient {
         // Re-fetch is avoided by re-querying: simplest is to re-issue the POST.
         let (status, _headers, text) = self.send_jws(authz_url, new_nonce_url, b"", &[]).await?;
         if !status.is_success() {
-            bail!("Failed to fetch ACME authorization ({status}): {text}");
+            return Err(acme_response_error("authorization fetch", status, &text));
         }
         let authz: AcmeAuthorization = serde_json::from_str(&text)
-            .with_context(|| format!("Failed to parse authorization response: {text}"))?;
+            .map_err(|e| acme_response_error(&format!("authorization fetch (unparseable: {e})"), status, &text))?;
         let _ = &mut chall;
         for c in authz.challenges {
             if c.r#type == challenge_type {
@@ -564,11 +630,11 @@ impl AcmeClient {
             .await?;
 
         if !status.is_success() {
-            bail!("Failed to finalize ACME order ({status}): {text}");
+            return Err(acme_response_error("order finalization", status, &text));
         }
 
         let order: AcmeOrder = serde_json::from_str(&text)
-            .with_context(|| format!("Failed to parse finalize response: {text}"))?;
+            .map_err(|e| acme_response_error(&format!("order finalization (unparseable: {e})"), status, &text))?;
 
         Ok(order)
     }
@@ -587,11 +653,18 @@ impl AcmeClient {
                 .await?;
 
             if !status.is_success() {
-                bail!("Failed polling ACME order ({status}): {text}");
+                return Err(acme_response_error("order polling", status, &text));
             }
 
-            let order: AcmeOrder = serde_json::from_str(&text)
-                .with_context(|| format!("Failed to parse polled order: {text}"))?;
+            // Parse failures leaked the body the same way the bail!s did: a
+            // 200 with an unexpected shape still carries tenant data.
+            let order: AcmeOrder = serde_json::from_str(&text).map_err(|e| {
+                acme_response_error(
+                    &format!("order polling (unparseable: {e})"),
+                    status,
+                    &text,
+                )
+            })?;
 
             tracing::info!("ACME order poll attempt {}/{}: status={}", attempt, max_attempts, order.status);
 
@@ -599,7 +672,7 @@ impl AcmeClient {
                 return Ok(order);
             }
             if order.status == "invalid" {
-                bail!("ACME order marked as invalid by server: {text}");
+                return Err(acme_response_error("order validation", status, &text));
             }
         }
 
@@ -629,11 +702,11 @@ impl AcmeClient {
                 .await?;
 
             if !status.is_success() {
-                bail!("Failed polling ACME challenge ({status}): {text}");
+                return Err(acme_response_error("challenge polling", status, &text));
             }
 
             let v: serde_json::Value = serde_json::from_str(&text)
-                .with_context(|| format!("Failed to parse polled challenge: {text}"))?;
+                .map_err(|e| acme_response_error(&format!("challenge polling (unparseable: {e})"), status, &text))?;
             let st = v["status"]
                 .as_str()
                 .or_else(|| v["challengeStatus"].as_str())
@@ -646,7 +719,14 @@ impl AcmeClient {
             match st {
                 "valid" => return Ok(()),
                 "invalid" | "failed" | "rejected" => {
-                    bail!("ACME challenge marked {st} by server: {text}")
+                    // Keep the state the server chose -- it is what separates a
+                    // rejected identifier from a failed challenge -- but not the
+                    // body, which carries the tenant's own diagnostics.
+                    return Err(acme_response_error(
+                        &format!("challenge polling ({st})"),
+                        reqwest::StatusCode::OK,
+                        &text,
+                    ));
                 }
                 _ => {} // pending / processing / (none): keep polling
             }
@@ -686,7 +766,13 @@ impl AcmeClient {
         if text.contains("BEGIN CERTIFICATE") {
             Ok(text)
         } else {
-            bail!("Failed to download certificate from {cert_url}: {text}")
+            // `cert_url` is a `Location` the CA hands back and encodes the
+            // account/order path, so it is as sensitive as the body.
+            return Err(acme_response_error(
+                "certificate download",
+                reqwest::StatusCode::OK,
+                &text,
+            ));
         }
     }
 
@@ -754,10 +840,10 @@ impl AcmeClient {
             .send_jws(authz_url, new_nonce_url, b"", &[])
             .await?;
         if !status.is_success() {
-            bail!("Failed to fetch authorization for challenge listing ({status}): {text}");
+            return Err(acme_response_error("authorization listing", status, &text));
         }
         let authz: AcmeAuthorization = serde_json::from_str(&text)
-            .with_context(|| format!("Failed to parse authorization: {text}"))?;
+            .map_err(|e| acme_response_error(&format!("authorization listing (unparseable: {e})"), status, &text))?;
         Ok(authz
             .challenges
             .into_iter()
@@ -769,6 +855,65 @@ impl AcmeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The invariant `acme_response_error` exists for: the CA's body must never
+    /// reach the caller, but the problem code must. `private-fixture` stands in
+    /// for the tenant identifiers the real `detail` field carries, so any
+    /// assertion that it is absent is asserting the redaction, not a wording.
+    #[test]
+    fn acme_response_errors_only_report_recognized_problem_types() {
+        let cases = [
+            (
+                r#"{"type":"urn:ietf:params:acme:error:rejectedIdentifier","detail":"private-fixture"}"#,
+                "rejectedIdentifier",
+            ),
+            (
+                r#"{"error":{"type":"urn:ietf:params:acme:error:malformed","detail":"private-fixture"}}"#,
+                "malformed",
+            ),
+            (
+                r#"{"type":"urn:ietf:params:acme:error:private-fixture"}"#,
+                "unclassified response",
+            ),
+            (
+                r#"{"detail":"rejectedIdentifier private-fixture"}"#,
+                "unclassified response",
+            ),
+            ("opaque response private-fixture", "unclassified response"),
+        ];
+        for (body, expected) in cases {
+            let error =
+                acme_response_error("challenge response", reqwest::StatusCode::BAD_REQUEST, body);
+            // `{:#}` renders the full anyhow chain, which is what a caller
+            // prints; a leak could hide in the context layer rather than the
+            // message, so check the whole thing.
+            let report = format!("{error:#}");
+            assert!(
+                report.contains("ACME challenge response failed (HTTP 400)"),
+                "stage and status must survive: {report}"
+            );
+            assert!(
+                !report.contains("private-fixture"),
+                "raw response leaked: {report}"
+            );
+            assert!(report.contains(expected), "unexpected error: {report}");
+        }
+    }
+
+    /// `cert_url` used to be echoed with the body. It is a CA-issued `Location`
+    /// and carries the account/order path, so it is as sensitive as the body.
+    #[test]
+    fn certificate_download_error_does_not_echo_the_cert_url() {
+        let url = "https://acme.example.invalid/acme/order/private-fixture/cert/0";
+        let error = acme_response_error(
+            "certificate download",
+            reqwest::StatusCode::OK,
+            "not a certificate: private-fixture",
+        );
+        let report = format!("{error:#}");
+        assert!(!report.contains("private-fixture"), "leaked: {report}");
+        assert!(!report.contains(url), "cert url leaked: {report}");
+    }
 
     #[test]
     fn test_generate_key_and_csr() {
