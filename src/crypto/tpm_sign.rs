@@ -428,6 +428,56 @@ fn double_sha256(data: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    /// Signs a real payload with the device's real Duo key blobs.
+    ///
+    /// `#[ignore]`d because it needs this machine's TPM and the key files
+    /// under `C:\ProgramData\Duo\Keys` -- neither exists on a CI runner.
+    /// Run it deliberately:
+    ///
+    /// ```text
+    /// cargo test --lib the_real_duo_key_signs -- --ignored --nocapture
+    /// ```
+    ///
+    /// This is the probe for "does posture signing still work", which is the
+    /// only thing `duosign.exe` could still have been needed for. If this
+    /// passes with every Duo service stopped, the subprocess fallback is dead
+    /// weight.
+    #[test]
+    #[ignore = "needs this host's TPM and Duo key blobs"]
+    fn the_real_duo_key_signs() {
+        let dir = std::path::Path::new(r"C:\ProgramData\Duo\Keys");
+        let device = "1000000028d817dd-8431660";
+        let priv_blob =
+            std::fs::read(dir.join(format!("privatekey-zo-{device}"))).expect("private key blob");
+        let pub_blob =
+            std::fs::read(dir.join(format!("publickey-zo-{device}"))).expect("public key blob");
+        // Sizes are part of Duo's on-disk contract: 96-byte private area and
+        // 88-byte public area. A mismatch here means the files are not what
+        // the signer expects, so fail loudly rather than signing garbage.
+        assert_eq!(priv_blob.len(), 96, "unexpected private blob size");
+        assert_eq!(pub_blob.len(), 88, "unexpected public blob size");
+
+        let payload = b"open-cisco-zta tpm_sign standalone probe";
+        let der = tpm_sign(&priv_blob, &pub_blob, payload).expect("TPM signing must succeed");
+        // A DER-encoded ECDSA P-256 signature is a SEQUENCE of two INTEGERs.
+        assert_eq!(der[0], 0x30, "not a DER SEQUENCE: {:02x?}", &der[..4.min(der.len())]);
+        assert!(
+            (68..=72).contains(&der.len()),
+            "unexpected DER length {}, sig={:02x?}",
+            der.len(),
+            der
+        );
+
+        // The same payload must produce a different signature each time: an
+        // ECDSA nonce that repeats would leak the private key, so identical
+        // output across two runs would be a real defect, not a stability win.
+        let again = tpm_sign(&priv_blob, &pub_blob, payload).expect("second signing");
+        assert_ne!(der, again, "ECDSA must not reuse its nonce");
+
+        println!("signed {} bytes -> {} byte DER sig", payload.len(), der.len());
+        println!("sig[:8] = {:02x?}", &der[..8]);
+    }
+
     #[test]
     fn test_der_integer() {
         // 32-byte value with high bit set gets a 0x00 pad.
