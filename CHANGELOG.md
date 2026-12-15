@@ -114,24 +114,32 @@ AFTER : time-of-authn 12-15 15:44:41   iat 12-15 15:45:50   gap 69s     → 200 
   读取 profile 中 cookie 的当前值，供 `wait_for_cookie` 作为跳过种子。
 - `token_cache::reload_from_disk()`（`src/dataplane/token_cache.rs`）：
   重新读取磁盘缓存并替换进程内副本，打通跨进程的 token 同步。
-- 回归测试 × 3：
+- 回归测试 × 4：
   - `a_stale_cookie_is_matched_by_its_whole_value`
   - `reload_picks_up_a_token_written_by_another_process`
   - `a_tunnel_connect_keeps_the_stream_open` —— 用 h2 服务端断言 CONNECT
     的请求流未带 `END_STREAM`，而不是断言调用参数
+  - `redacted_headers_masks_the_challenge_too` —— 断言 `proxy-authenticate`
+    里的账号名不外泄，且不依赖任何环境变量开关
 
 ### Changed
 
 - `wait_for_cookie` 与 `read_cookie_from_target` 增加 `skip` 参数；
   `read_cookie_from_target` 额外接收 `stale_seen` 用于一次性告警，
   避免每秒轮询刷屏。
+- **移除 `ZTA_DUMP_CHALLENGE`**（commit `d296446`，patch `0120`）。
+  `redacted_headers` 原先在该变量存在时豁免 `proxy-authenticate` 的脱敏，
+  以便看到代理要求的 OAuth 参数。但 407 的真正原因完全在客户端
+  （复用授权码 + 跨进程不失效的 token 缓存），这个开关一次也没有为诊断
+  贡献事实，剩下唯一的作用就是「设一个环境变量就能把账号名打进日志」。
+  现在脱敏无条件生效，`proxy-authenticate` 与其他凭证一样被遮蔽。
 
 ### Verified
 
 | 项目 | 结果 |
 |---|---|
-| `cargo test` | **208 + 17 全部通过，零失败** |
-| `patches/windows/replay.sh v0.2.4` | `applied: 117, failed: [], tree: identical (116 files)` |
+| `cargo test` | **209 + 17 全部通过，零失败** |
+| `patches/windows/replay.sh v0.2.4` | `applied: 119, failed: [], tree: identical (116 files)` |
 | 部署后实测 15 个目标 | **15/15 `REP=0`**，含曾 400 的 `10.51.114.12:25000`（0.4s） |
 
 ---
@@ -236,5 +244,14 @@ tree: DIFFERS
 - `acsfwa-dev.intra.excelcom.co.id:443` 仍返回 `403`（`alert_code` 由 1013 变为 1014，
   `verdict_cache_interval` 由 30s 变为 300s）。这是账号缺少应用授权，
   与本次 407 修复无关，已列入 IT 清单。
-- `verdict_cache_scope` 三档语义尚未落地（2601=300s/global、1013=30s/process、
-  1014=300s/process）。当前缓存策略只会多问服务端几次，不会误放行。
+- `verdict_cache_scope` 三档语义**未落地，已决定按低优先级处理**。
+  官方对 403 的缓存策略按 scope 区分：`2601`=300s/`global`（协议不允许）、
+  `1013`=30s/`process`（无权限，会变）、`1014`=300s/`process`（稳定拒绝）。
+
+  不做的理由：错的是**覆盖面**，不是**方向**。当前实现把每个 verdict 都按
+  authority 缓存，最坏结果是「同 IP 的其他端口多问服务端一次」，
+  而不是误放行；而落地它需要区分 global 与 process 两级失效域，
+  改动面大于收益。
+
+  重新评估的条件：如果出现「某端口被 403 后，同 IP 的可用端口也被连带判死」
+  的实测案例，就不再是低优先级。
