@@ -351,7 +351,7 @@ pub(crate) async fn cmd_run(
 
     // Periodic posture-cookie keepalive: refreshes the server-side device-online
     // session even when no user traffic flows (independent of the official agent).
-    open_cisco_zta::dataplane::keepalive::spawn(Arc::clone(&mux), router.keepalive_authority());
+    open_cisco_zta::dataplane::keepalive::spawn(Arc::clone(&mux), router.keepalive_authorities());
 
     // Zero-touch re-auth: on a 407, hand `reauth` to the interactive user
     // session (the service itself runs in session 0 with no desktop). Each

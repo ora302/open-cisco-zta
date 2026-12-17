@@ -218,19 +218,36 @@ impl RouteMatcher {
         self.fqdn_includes.len()
     }
 
-    /// Picks a lightweight CONNECT target for the periodic session-keepalive probe.
-    /// Prefers exact FQDN includes (real registered apps); falls back to the bare
-    /// base domain of the first wildcard include.
-    pub fn keepalive_authority(&self) -> Option<String> {
-        for pat in &self.fqdn_includes {
-            if let DomainPattern::Exact(e) = pat {
-                return Some(e.clone());
+    /// Ordered candidates for the periodic session-keepalive CONNECT probe.
+    ///
+    /// Exact FQDN includes come first (real registered apps), then the bare
+    /// base domains of wildcard includes. Order is stable and duplicates are
+    /// dropped, so a caller can rotate through the list on failure without
+    /// probing the same target twice in a row.
+    pub fn keepalive_authorities(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        // Two passes keep exact FQDNs ahead of wildcard bases regardless of
+        // the order in which they appear in the resource config.
+        for want_exact in [true, false] {
+            for pat in &self.fqdn_includes {
+                let candidate = match pat {
+                    DomainPattern::Exact(e) if want_exact => e.clone(),
+                    DomainPattern::Wildcard(base) if !want_exact => base.clone(),
+                    _ => continue,
+                };
+                if seen.insert(candidate.clone()) {
+                    out.push(candidate);
+                }
             }
         }
-        self.fqdn_includes.iter().find_map(|pat| match pat {
-            DomainPattern::Wildcard(base) => Some(base.clone()),
-            DomainPattern::Exact(_) => None,
-        })
+        out
+    }
+
+    /// Single-target accessor kept for callers that only need one authority.
+    /// Prefer [`Self::keepalive_authorities`] for anything that can rotate.
+    pub fn keepalive_authority(&self) -> Option<String> {
+        self.keepalive_authorities().into_iter().next()
     }
 }
 
@@ -292,6 +309,48 @@ mod tests {
 
         assert_eq!(matcher.cidr_includes_count(), 3);
         assert_eq!(matcher.fqdn_includes_count(), 2);
+    }
+
+    #[test]
+    fn test_keepalive_authorities_order_and_dedup() {
+        let configs = vec![ResourceConfig {
+            id: "res-1".to_string(),
+            label: None,
+            cidr: None,
+            fqdn: Some(FqdnFilter {
+                // Wildcards listed first on purpose: exact FQDNs must still win.
+                include: vec![
+                    "*.alpha.corp".to_string(),
+                    "bad-first.corp".to_string(),
+                    "*.beta.corp".to_string(),
+                    "good-second.corp".to_string(),
+                    "bad-first.corp".to_string(), // duplicate
+                    "*.alpha.corp".to_string(),   // duplicate wildcard
+                ],
+                exclude: vec![],
+            }),
+        }];
+        let matcher = RouteMatcher::from_resource_configs(&configs);
+        assert_eq!(
+            matcher.keepalive_authorities(),
+            vec![
+                "bad-first.corp".to_string(),
+                "good-second.corp".to_string(),
+                "alpha.corp".to_string(),
+                "beta.corp".to_string(),
+            ]
+        );
+        assert_eq!(
+            matcher.keepalive_authority().as_deref(),
+            Some("bad-first.corp")
+        );
+    }
+
+    #[test]
+    fn test_keepalive_authorities_empty() {
+        let matcher = RouteMatcher::new();
+        assert!(matcher.keepalive_authorities().is_empty());
+        assert_eq!(matcher.keepalive_authority(), None);
     }
 
     #[test]
