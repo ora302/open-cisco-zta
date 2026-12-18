@@ -392,6 +392,7 @@ To maintain posture credibility with Cisco's identity checks, the selected OS pr
   - This ensures users can enroll without `sudo` and run the tunnel with `sudo` without needing to duplicate keys or re-enroll as root.
 - **Environment override:** `ZTA_CONFIG_DIR` overrides the default path (evaluated after the `--config-dir` CLI option).
 - **Systemd background service:** When running as a system daemon ([`systemd/open-cisco-zta.service`](../systemd/open-cisco-zta.service)), the process runs as root directly where `SUDO_USER` is absent. A drop-in unit specifying `Environment=ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta` instructs the daemon to load the user's enrollment. The service includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet` so root can read the user's restricted private keys (`0600`) and write policy updates (`enrollment.json`, `ztna_config.json`) during background syncs.
+- **macOS LaunchAgent:** macOS has no systemd and no TUN path; `run` falls back to the userspace SOCKS5h proxy, so the background daemon is a per-user LaunchAgent ([`launchd/com.open-cisco-zta.agent.plist`](../launchd/com.open-cisco-zta.agent.plist)) loaded into the login session (`RunAtLoad` + `KeepAlive`). Running inside the login session (not a system `LaunchDaemon`) is what lets it read the macOS Keychain identity.
 
 ---
 
@@ -408,6 +409,7 @@ open-cisco-zta/
 │   └── enrollment.md         # Enrollment lifecycle & authentication protocol
 ├── packaging/                # Package templates (.deb, .rpm, Arch PKGBUILD, Windows PowerShell helpers)
 ├── scripts/                  # Build and release automation scripts
+├── launchd/                  # macOS LaunchAgent plist template (user-session proxy daemon)
 ├── systemd/                  # Background systemd service unit template
 ├── src/
 │   ├── main.rs               # Binary entry point: parse args, init shared state, dispatch

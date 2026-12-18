@@ -255,6 +255,7 @@ open-cisco-zta.exe run --proxy-only
 ```
 
 > On macOS, `--proxy-only` is the only supported mode; `run` automatically falls back to it.
+> To run it as a background login daemon, see the LaunchAgent template [`launchd/com.open-cisco-zta.agent.plist`](launchd/com.open-cisco-zta.agent.plist) and the instructions in [Configuration §4](docs/configuration.md#4-launchagent-macos-background-daemon).
 
 This starts the high-performance local SOCKS5h proxy server on `socks5h://127.0.0.1:1080` (and Fake-IP DNS resolver on `127.0.0.1:1053`).
 

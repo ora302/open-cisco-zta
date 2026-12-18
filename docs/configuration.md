@@ -102,6 +102,53 @@ journalctl -u open-cisco-zta -f
 > **Filesystem Permissions & `CAP_DAC_OVERRIDE`:**
 > User home directories are typically restricted to `0700` or `0710` permissions, and `client_key.pem` is created with `0600` permissions. The provided [`open-cisco-zta.service`](../systemd/open-cisco-zta.service) includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet`. This allows the root-level daemon to traverse user home directories, read the mTLS private keys, and update policy files (`enrollment.json`, `ztna_config.json`) during background syncs without requiring permission compromises.
 
+#### 4. LaunchAgent (macOS Background Daemon)
+
+On macOS there is no systemd and no TUN path: `open-cisco-zta run` always falls
+back to the userspace SOCKS5h proxy (`127.0.0.1:1080`). That means the daemon
+needs no root and belongs in a per-user **LaunchAgent** under
+`~/Library/LaunchAgents/`, not in `LaunchDaemons/`.
+
+The template is [`launchd/com.open-cisco-zta.agent.plist`](../launchd/com.open-cisco-zta.agent.plist).
+Replace the three placeholders (`@BIN@`, `@CONFIG_DIR@`, `@LOG_DIR@`) with your
+paths, then load it:
+
+```bash
+mkdir -p ~/Library/Logs/open-cisco-zta
+
+# Placeholders: binary path, config dir, log dir.
+sed \
+  -e "s|@BIN@|$HOME/.local/bin/open-cisco-zta|g" \
+  -e "s|@CONFIG_DIR@|$HOME/.config/open-cisco-zta|g" \
+  -e "s|@LOG_DIR@|$HOME/Library/Logs/open-cisco-zta|g" \
+  launchd/com.open-cisco-zta.agent.plist \
+  > ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
+
+# Load the agent for this login session (first time):
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
+
+# Check it is running:
+launchctl print gui/$(id -u)/com.open-cisco-zta.agent
+```
+
+`RunAtLoad` starts it at login and `KeepAlive` restarts it after a crash, which
+is the launchd equivalent of the systemd unit's `Restart=on-failure`
+(`ThrottleInterval` 5s mirrors `RestartSec=5s`).
+
+Unload / remove:
+
+```bash
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
+rm ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
+```
+
+> [!NOTE]
+> **Keychain and login session:** The macOS identity is stored in the user
+> Keychain (`crypto::keychain`). A login-session LaunchAgent can read it the
+> same way `run` from a terminal does. If you instead install a `LaunchDaemon`
+> (system-wide, root), the daemon runs outside the login session and the
+> Keychain item will not be unlocked — use the LaunchAgent.
+
 ---
 
 ## 📄 File Inventory

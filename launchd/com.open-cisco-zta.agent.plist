@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      macOS LaunchAgent for open-cisco-zta.
+
+      Install (per user, no root needed):
+        sed "s|@BIN@|$HOME/.local/bin/open-cisco-zta|g" \
+          launchd/com.open-cisco-zta.agent.plist \
+          > ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
+        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
+
+      Remove:
+        launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
+
+      On macOS `run` always falls back to the userspace SOCKS5h proxy
+      (`127.0.0.1:1080`); there is no TUN path.  The agent therefore needs no
+      root and runs in the login session, where it can read the macOS Keychain
+      identity (`crypto::keychain`).
+
+      Labels must be reverse-DNS and unique; keep `com.open-cisco-zta.agent`
+      to match the other launchd tooling in this repository.
+    -->
+    <key>Label</key>
+    <string>com.open-cisco-zta.agent</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@BIN@</string>
+        <string>run</string>
+        <string>--proxy-only</string>
+    </array>
+
+    <!-- Keep the settable config dir explicit: launchd does not expand `~`,
+         and a login-session agent does have $HOME, but an explicit path avoids
+         depending on that.  Change the quoted path to your user's directory. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>ZTA_CONFIG_DIR</key>
+        <string>@CONFIG_DIR@</string>
+    </dict>
+
+    <!-- Start on login and restart on any failure (mirrors systemd Restart=on-failure).
+         ThrottleInterval (default 10s) keeps a crash loop from spinning. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <!-- Logs. Create @LOG_DIR@ first (e.g. mkdir -p ~/Library/Logs/open-cisco-zta):
+         launchd does not create missing parent directories. -->
+    <key>StandardOutPath</key>
+    <string>@LOG_DIR@/open-cisco-zta.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOG_DIR@/open-cisco-zta.err.log</string>
+
+    <!-- SIGTERM lets the daemon persist state and close the SOCKS5 listener cleanly. -->
+    <key>ExitTimeOut</key>
+    <integer>10</integer>
+</dict>
+</plist>
