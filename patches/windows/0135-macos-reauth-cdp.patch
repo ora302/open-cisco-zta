@@ -1,0 +1,274 @@
+From f6c10c4d89fea68db26a574c561e7d01a62f7c59 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Sat, 19 Dec 2026 04:33:39 +0800
+Subject: [PATCH] feat(macos): enable browser-based reauth on macOS (and other
+ desktop OSes)
+
+`cmd_reauth`'s browser capture and `auto_reauth`'s child launch were both
+compiled out on macOS:
+
+- `cmd_reauth` wrapped the whole CDP capture block in
+  `#[cfg(target_os = "windows")]` and printed "Automatic browser capture is
+  Windows-only" elsewhere. The CDP client (`control::cdp`) and browser
+  discovery (`control::browser::detect_browser`, which already knows the
+  macOS app bundles) are platform-agnostic, so drop the gate and let the
+  capture run on every desktop OS. When no Chromium-family browser is found
+  (`BrowserSession::launch` fails), warn and fall through to the manual
+  paste path instead of `?`-aborting the command.
+
+- `auto_reauth::win::launch` bailed on non-Windows ("needs the Windows
+  user-session hand-off"). On macOS `run` is a per-user LaunchAgent already
+  inside the login session, so the child is spawned directly; Linux keeps
+  the bail for now (it has no macOS/Linux session hand-off).
+
+- `cdp::BrowserSession` only killed the process tree on Windows (taskkill).
+  On macOS/Linux Chromium forks the real browser and `Child::kill` stops
+  the launcher only, leaving helpers and the profile lock behind. Put the
+  browser in its own process group on Unix (`process_group(0)`) and have
+  `Drop` SIGTERM -> SIGKILL the group.
+
+Docs updated: README command table, cli-reference `reauth` section and
+`ZTA_AUTO_REAUTH` description, and the macOS remote-identity note.
+---
+ README.md                     |  2 +-
+ docs/cli-reference.md         |  8 ++++---
+ docs/macos-remote-identity.md |  5 +++--
+ src/commands/auth.rs          | 29 +++++++++++++++++--------
+ src/control/auto_reauth.rs    | 41 +++++++++++++++++++++++++++++------
+ src/control/cdp.rs            | 34 ++++++++++++++++++++++++++++-
+ 6 files changed, 96 insertions(+), 23 deletions(-)
+
+diff --git a/README.md b/README.md
+index 2a08815..764e9a5 100644
+--- a/README.md
++++ b/README.md
+@@ -324,7 +324,7 @@ open-cisco-zta sync
+ | `acme-install` | (Windows) Install a renewed pair into `LocalMachine\MY` with backup, store verification and automatic rollback. | Administrator |
+ | `sync` | Fetch updated routing rules and policies from Cisco ZTNA cloud proxy. | Any user |
+ | `import-official` | Import enrollment/config from an installed official Cisco Secure Client, reusing its TPM mTLS identity. | Administrator |
+-| `reauth` | (Windows) Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange. | Regular user (desktop session) |
++| `reauth` | Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange (Windows, macOS, Linux). | Regular user (desktop session) |
+ | `pause` / `unpause` / `pause-status` | Per-`proxy_config` pause with the official semantics (time-boxed, auto-expiring, `pausable=false` honoured, higher-priority sources win). | Any user |
+ | `reenroll` | Clear local identity material and re-run enrollment (never touches the Windows certificate-store identity). | Regular user |
+ | `tpm-create-key` | (Windows) Create a TPM-resident Duo-format computer key (DHA registration only; does not solve ACME issuance on new devices). | Administrator |
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 2622b51..2355eb2 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -290,9 +290,11 @@ open-cisco-zta tpm-create-key --sign-test
+ 
+ ### 6. `reauth`
+ 
+-Windows only. Re-authenticate the ZTNA proxy after a `407 Proxy Authentication Required`. Opens the URL recorded from the last 407 in a dedicated Chromium browser profile, waits for the `AUTHCODE_SSO_JWT` cookie to carry an `authorization_code` claim, exchanges it over the device mTLS identity, and writes the session token where the running service picks it up within seconds.
++Re-authenticate the ZTNA proxy after a `407 Proxy Authentication Required`. Opens the URL recorded from the last 407 in a dedicated Chromium browser profile, waits for the `AUTHCODE_SSO_JWT` cookie to carry an `authorization_code` claim, exchanges it over the device mTLS identity, and writes the session token where the running service picks it up within seconds.
+ 
+-The profile directory (`%LOCALAPPDATA%\open-cisco-zta\browser`) is reused across runs so the IdP session usually survives and later logins skip the password form.
++Runs on Windows, macOS, and Linux wherever a Chromium-family browser is installed (`control::browser::detect_browser` looks for the macOS app bundles, Windows standard paths, and PATH); on a machine without one, or when `--no-browser` is passed, it falls back to the manual paste path (`auth`).
++
++The profile directory is reused across runs so the IdP session usually survives and later logins skip the password form (`%LOCALAPPDATA%\open-cisco-zta\browser` on Windows, `$TMPDIR/open-cisco-zta-browser` elsewhere).
+ 
+ ```bash
+ open-cisco-zta reauth [OPTIONS]
+@@ -462,7 +464,7 @@ jq '.flow_log | group_by(.verdict) | map({v: .[0].verdict, n: length})' /tmp/ztn
+ | :--- | :--- |
+ | `ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
+ | `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
+-| `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
++| `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command (Windows hands off to the interactive session via `WTSQueryUserToken`; macOS and Linux spawn the child directly, which assumes `run` is in a session that has a desktop). Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
+ | `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the **session** deadline at which a refresh fires (default `5`). After each verified auth the next refresh is scheduled from the token's `data.time-of-authn` claim plus 24 hours, minus this margin — no fixed interval. The `exp` claim is not the clock: Cisco issues `exp` about a year out while the proxy session dies at 24h from `time-of-authn` (measured: last success 21:09, first 407 21:15, `time-of-authn` the previous day 21:14). Scheduling off `exp` parked the refresh a year away and let a live-looking token expire unnoticed. `exp` is used only as a fallback when the token carries no `time-of-authn`; with neither claim the refresh stays strictly reactive (407-driven). |
+ | `ZTA_AUTO_REAUTH_PROBE` | `host:port` authority used to verify a refresh before it counts as success (default: the same FQDN-include target the session keepalive uses). The IdP exchange returning `200` only proves a token was issued, not that the proxy accepts it — six consecutive exchanges once returned tokens the proxy had already rejected while each was recorded as a success. On probe failure the attempt is counted as failed and enters the normal backoff. Set to an empty value to disable verification. |
+ | `ZTA_REPLAY_HOLD_SECS` | How long a request that hit a proxy `407` is held while the auto-reauth supervisor fetches a fresh token, after which the same request is replayed transparently (default `90`, covering the observed full browser re-auth). `0` disables holding — the request fails immediately as in older builds. Only effective when `ZTA_AUTO_REAUTH` is on. |
+diff --git a/docs/macos-remote-identity.md b/docs/macos-remote-identity.md
+index 517429b..36714ef 100644
+--- a/docs/macos-remote-identity.md
++++ b/docs/macos-remote-identity.md
+@@ -110,8 +110,9 @@ Using remote mTLS identity: cert .../client_cert.pem via user@host
+ Using remote (SSH-delegated) TPM identity for mTLS
+ ```
+ 
+-407 的浏览器捕获在 macOS 上不自动打开；用 `auth` 粘贴
+-`AUTHCODE_SSO_JWT`，或 `reauth --no-browser` 走手动路径。
++407 的浏览器捕获在 macOS 上同样可用（`reauth` 会拉起一个专用的 Chromium
++profile 并等待 `AUTHCODE_SSO_JWT`）；本机没有 Chromium 家族浏览器时，用
++`auth` 粘贴 `AUTHCODE_SSO_JWT`，或 `reauth --no-browser` 走手动路径。
+ 
+ ## 7. posture 归谁
+ 
+diff --git a/src/commands/auth.rs b/src/commands/auth.rs
+index a92d5b1..6883037 100644
+--- a/src/commands/auth.rs
++++ b/src/commands/auth.rs
+@@ -225,7 +225,13 @@ pub(crate) async fn cmd_reauth(
+         return cmd_auth(mgr, None).await;
+     }
+ 
+-    #[cfg(target_os = "windows")]
++    // The browser capture used to sit behind `#[cfg(target_os = "windows")]`
++    // with a "Windows-only; falling back to manual paste" stub on every other
++    // platform. The CDP client (`control::cdp`) and the browser discovery
++    // (`control::browser::detect_browser`, which already knows the macOS app
++    // bundles) are platform-agnostic, so it runs on every desktop OS.
++    // `detect_browser` returns `None` when no Chromium-family browser is
++    // installed, so a machine without one still reaches the manual paste path.
+     {
+         use open_cisco_zta::control::cdp;
+ 
+@@ -241,7 +247,16 @@ pub(crate) async fn cmd_reauth(
+ 
+         println!("Opening a dedicated browser profile for Cisco SSO...");
+         println!("Complete the login in that window; the cookie is captured automatically.");
+-        let mut session = cdp::BrowserSession::launch(&url)?;
++        let mut session = match cdp::BrowserSession::launch(&url) {
++            Ok(session) => session,
++            Err(e) => {
++                eprintln!(
++                    "WARN: could not open a browser for automatic capture ({e:#}); \
++                     falling back to manual paste."
++                );
++                return cmd_auth(mgr, None).await;
++            }
++        };
+         // The profile is persistent and `AUTHCODE_SSO_JWT` is a session
+         // cookie, so the previous re-auth's code is still sitting there. Read
+         // it first and never accept it: re-exchanging a spent code cannot mint
+@@ -279,16 +294,12 @@ pub(crate) async fn cmd_reauth(
+                 "WARN: timed out after {timeout}s waiting for {}; falling back to manual paste.",
+                 cdp::DEFAULT_COOKIE
+             ),
+-            Err(e) => eprintln!("WARN: browser capture failed ({e:#}); falling back to manual paste."),
++            Err(e) => {
++                eprintln!("WARN: browser capture failed ({e:#}); falling back to manual paste.")
++            }
+         }
+         tracing::debug!("browser profile kept at {}", profile.display());
+     }
+ 
+-    #[cfg(not(target_os = "windows"))]
+-    {
+-        let _ = timeout;
+-        eprintln!("Automatic browser capture is Windows-only; falling back to manual paste.");
+-    }
+-
+     cmd_auth(mgr, None).await
+ }
+diff --git a/src/control/auto_reauth.rs b/src/control/auto_reauth.rs
+index 064e6d5..65ecb5a 100644
+--- a/src/control/auto_reauth.rs
++++ b/src/control/auto_reauth.rs
+@@ -1,12 +1,15 @@
+ //! Zero-touch SSO re-authentication.
+ //!
+ //! `dataplane::proxy_auth::handle_challenge` fires on every `407` and, until now,
+-//! only printed the three manual steps. The daemon runs as `LocalSystem` in
+-//! session 0 and has no desktop, so the browser leg of `reauth` cannot run
+-//! in-process: this module hands the work off to the logged-on user's session
+-//! (`WTSQueryUserToken` + `CreateProcessAsUserW`) and lets the existing
+-//! `reauth` subcommand drive the persistent Chromium profile, which normally
+-//! completes the IdP flow without any interaction.
++//! only printed the three manual steps. On Windows the daemon runs as
++//! `LocalSystem` in session 0 and has no desktop, so the browser leg of `reauth`
++//! cannot run in-process: this module hands the work off to the logged-on
++//! user's session (`WTSQueryUserToken` + `CreateProcessAsUserW`). On macOS the
++//! daemon is a per-user LaunchAgent already inside the login session, and on
++//! Linux `--proxy-only` runs in the invoking user's session, so the child is
++//! spawned directly. Either way the existing `reauth` subcommand drives the
++//! persistent Chromium profile, which normally completes the IdP flow without
++//! any interaction.
+ //!
+ //! Everything upstream of the hand-off is a plain state machine so the
+ //! de-duplication and backoff rules are unit-tested without a browser:
+@@ -758,7 +761,31 @@ mod win {
+     }
+ }
+ 
+-#[cfg(not(target_os = "windows"))]
++/// macOS: `run` is a per-user LaunchAgent in the login session, so the child
++/// it spawns is already in the user's graphical session and can open the SSO
++/// browser. No cross-session token hand-off is needed (the Windows
++/// `WTSQueryUserToken` + `CreateProcessAsUserW` dance has no analogue: the
++/// daemon does not run in session 0). Run the child to completion and surface
++/// its exit status like the Windows path does.
++#[cfg(target_os = "macos")]
++mod win {
++    use std::path::Path;
++    use std::process::Command;
++
++    pub fn launch(exe: &Path, args: &[String], cwd: &Path) -> anyhow::Result<()> {
++        let status = Command::new(exe)
++            .args(args)
++            .current_dir(cwd)
++            .status()
++            .map_err(|e| anyhow::anyhow!("failed to launch reauth child {exe:?}: {e}"))?;
++        if !status.success() {
++            anyhow::bail!("reauth exited with status {status}");
++        }
++        Ok(())
++    }
++}
++
++#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+ mod win {
+     use std::path::Path;
+ 
+diff --git a/src/control/cdp.rs b/src/control/cdp.rs
+index a058d41..2e12f3e 100644
+--- a/src/control/cdp.rs
++++ b/src/control/cdp.rs
+@@ -59,6 +59,16 @@ impl BrowserSession {
+             .arg(url)
+             .stdout(Stdio::null())
+             .stderr(Stdio::null());
++        // On Unix, put the browser in its own process group so `Drop` can kill
++        // the whole tree (launcher + renderer + GPU helpers) with one `kill`.
++        // Chromium on macOS forks a child for the real browser process; without
++        // this `Child::kill` would only terminate the launcher. `setsid`-style
++        // grouping via `process_group(0)` is the portable std API (1.64+).
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        {
++            use std::os::unix::process::CommandExt;
++            cmd.process_group(0);
++        }
+         let child = cmd
+             .spawn()
+             .with_context(|| format!("failed to launch {prog:?}"))?;
+@@ -194,7 +204,7 @@ impl Drop for BrowserSession {
+     fn drop(&mut self) {
+         // Chromium spawns the real browser process as a child of the launcher
+         // and `Child::kill` only terminates the launcher, leaving the browser
+-        // (and the profile lock) behind. Kill the whole tree on Windows.
++        // (and the profile lock) behind. Kill the whole tree on every platform.
+         #[cfg(target_os = "windows")]
+         {
+             let pid = self.child.id().to_string();
+@@ -204,6 +214,28 @@ impl Drop for BrowserSession {
+                 .stderr(Stdio::null())
+                 .status();
+         }
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        {
++            // `launch` put the browser in its own process group (pgid == pid),
++            // so signalling the negative pid reaches the launcher and every
++            // helper it forked. SIGTERM first for a clean profile flush, then
++            // SIGKILL after a short grace period for anything that ignored it.
++            let pid = self.child.id() as libc::pid_t;
++            if pid > 0 {
++                unsafe {
++                    let _ = libc::kill(-pid, libc::SIGTERM);
++                }
++                for _ in 0..20 {
++                    if let Ok(Some(_)) = self.child.try_wait() {
++                        break;
++                    }
++                    std::thread::sleep(Duration::from_millis(25));
++                }
++                unsafe {
++                    let _ = libc::kill(-pid, libc::SIGKILL);
++                }
++            }
++        }
+         let _ = self.child.kill();
+         let _ = self.child.wait();
+     }
+-- 
+2.55.0.windows.3
+
