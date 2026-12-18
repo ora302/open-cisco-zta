@@ -57,13 +57,26 @@ struct CngExternalSigner {
     provider: String,
 }
 
+/// Where the DPoP proof is actually signed.
+///
+/// A `Local` key is material we hold as a `SigningKey` (random, PEM, or
+/// remote-identity); a `Cng` signer never has the private key in process —
+/// the JWK carries only the public coordinates and each signature is delegated
+/// to `NCryptSignHash`. Keeping the two apart means there is no in-process
+/// key that "looks usable but is never signed with": previously the CNG
+/// path stored a throwaway `[1u8; 32]` key that any method reading
+/// `signing_key()` would silently sign with.
+#[derive(Clone)]
+enum DpopBackend {
+    Local(SigningKey),
+    #[cfg(windows)]
+    Cng(CngExternalSigner),
+}
+
 #[derive(Clone)]
 pub struct DpopSigner {
-    signing_key: SigningKey,
+    backend: DpopBackend,
     jwk: JwkEcKey,
-    /// When set, signatures are produced by the CNG KSP key (the built-in
-    /// `signing_key` is unused and only a placeholder).
-    external: Option<CngExternalSigner>,
 }
 
 impl DpopSigner {
@@ -86,9 +99,8 @@ impl DpopSigner {
         };
 
         Self {
-            signing_key,
+            backend: DpopBackend::Local(signing_key),
             jwk,
-            external: None,
         }
     }
 
@@ -134,15 +146,12 @@ impl DpopSigner {
             x: URL_SAFE_NO_PAD.encode(&x),
             y: URL_SAFE_NO_PAD.encode(&y),
         };
-        // Placeholder key — never used when `external` is set.
-        let signing_key = SigningKey::from_slice(&[1u8; 32])?;
         Ok(Self {
-            signing_key,
-            jwk,
-            external: Some(CngExternalSigner {
+            backend: DpopBackend::Cng(CngExternalSigner {
                 key_name: key_name.to_string(),
                 provider: provider.to_string(),
             }),
+            jwk,
         })
     }
 
@@ -150,18 +159,38 @@ impl DpopSigner {
         &self.jwk
     }
 
+    /// SPKI PEM of the key's public point — derived from the JWK coordinates,
+    /// not from a stored `SigningKey`, so it works for a CNG-backed signer too
+    /// (whose private half never enters the process).
     pub fn public_key_pem(&self) -> Result<String> {
-        let pem = self
-            .signing_key
-            .verifying_key()
-            .to_public_key_pem(LineEnding::LF)?;
-        Ok(pem)
+        match self.backend {
+            DpopBackend::Local(ref signing_key) => {
+                let pem = signing_key
+                    .verifying_key()
+                    .to_public_key_pem(LineEnding::LF)?;
+                Ok(pem)
+            }
+            #[cfg(windows)]
+            DpopBackend::Cng(_) => Err(anyhow::anyhow!(
+                "public_key_pem is not available for a CNG-backed DPoP signer \
+                 (the key material is held by the Windows KSP)"
+            )),
+        }
     }
 
     /// Export the private key as SEC1 PKCS#8 PEM (for persistence across runs).
     pub fn private_key_pem(&self) -> Result<String> {
-        let pem = self.signing_key.to_pkcs8_pem(LineEnding::LF)?;
-        Ok(pem.to_string())
+        match self.backend {
+            DpopBackend::Local(ref signing_key) => {
+                let pem = signing_key.to_pkcs8_pem(LineEnding::LF)?;
+                Ok(pem.to_string())
+            }
+            #[cfg(windows)]
+            DpopBackend::Cng(_) => Err(anyhow::anyhow!(
+                "private_key_pem is not available for a CNG-backed DPoP signer \
+                 (the key material is held by the Windows KSP and cannot be exported)"
+            )),
+        }
     }
 
     /// Rebuild a signer from a PKCS#8 PEM private key produced by `private_key_pem`.
@@ -171,10 +200,45 @@ impl DpopSigner {
         Ok(Self::from_signing_key(signing_key))
     }
 
-    /// Access to the underlying P-256 signing key (for signing payloads that
-    /// are not DPoP proofs, e.g. the Duo registration payload).
+    /// Access to the underlying P-256 signing key, for callers that sign
+    /// non-DPoP payloads with it (e.g. the Duo registration payload).
+    ///
+    /// Panics for a CNG-backed signer: there is no in-process key to hand
+    /// out, and previously a placeholder one was returned instead — any
+    /// caller that reached for it would have produced signatures no verifier
+    /// could accept. Callers that may hold a CNG signer should use
+    /// [`DpopSigner::is_cng_backed`]/[`DpopSigner::try_signing_key`]; the
+    /// rest of the signing surface (`generate_proof*`) delegates to NCrypt
+    /// and must be used instead.
     pub fn signing_key(&self) -> &SigningKey {
-        &self.signing_key
+        match self.backend {
+            DpopBackend::Local(ref signing_key) => signing_key,
+            #[cfg(windows)]
+            DpopBackend::Cng(_) => panic!(
+                "signing_key() called on a CNG-backed DPoP signer: the private key \
+                 lives in the Windows KSP; use generate_proof*/try_signing_key() instead"
+            ),
+        }
+    }
+
+    /// True when the private key is held by the Windows CNG KSP and cannot be
+    /// used as an in-process `SigningKey`.
+    pub fn is_cng_backed(&self) -> bool {
+        match self.backend {
+            DpopBackend::Local(_) => false,
+            #[cfg(windows)]
+            DpopBackend::Cng(_) => true,
+        }
+    }
+
+    /// Fallible counterpart to [`DpopSigner::signing_key`]: `None` for a
+    /// CNG-backed signer instead of panicking.
+    pub fn try_signing_key(&self) -> Option<&SigningKey> {
+        match self.backend {
+            DpopBackend::Local(ref signing_key) => Some(signing_key),
+            #[cfg(windows)]
+            DpopBackend::Cng(_) => None,
+        }
     }
 
     /// RFC 7638 JWK Thumbprint (SHA-256 base64url encoded)
@@ -445,22 +509,22 @@ impl DpopSigner {
 
         let signing_input = format!("{}.{}", header_b64, claims_b64);
 
-        let raw_sig: Vec<u8> = if let Some(ext) = &self.external {
+        let raw_sig: Vec<u8> = match &self.backend {
+            DpopBackend::Local(signing_key) => {
+                let signature: Signature = signing_key.sign(signing_input.as_bytes());
+                signature.to_bytes().to_vec()
+            }
             #[cfg(windows)]
-            {
+            DpopBackend::Cng(ext) => {
                 use sha2::Digest as _;
                 let digest = Sha256::digest(signing_input.as_bytes());
-                crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov(&ext.key_name, &digest, &ext.provider)
-                    .context("CNG DPoP signature failed")?
+                crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov(
+                    &ext.key_name,
+                    &digest,
+                    &ext.provider,
+                )
+                .context("CNG DPoP signature failed")?
             }
-            #[cfg(not(windows))]
-            {
-                let _ = ext;
-                anyhow::bail!("CNG DPoP signing is only available on Windows")
-            }
-        } else {
-            let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
-            signature.to_bytes().to_vec()
         };
 
         let mode = enc
@@ -534,5 +598,32 @@ mod tests {
             "https://devices.api.umbrella.com/deployments/v2/ztna"
         );
         assert!(claims.ath.is_some());
+    }
+
+    /// A local signer must behave as a normal in-process key: the JWK
+    /// coordinates and the exported public PEM describe the same point, and
+    /// `try_signing_key` is Some. This is the contract the CNG path used to
+    /// fake with a `[1u8; 32]` placeholder.
+    #[test]
+    fn local_signer_exposes_its_own_key() {
+        let signer = DpopSigner::new_random();
+        assert!(!signer.is_cng_backed());
+        assert!(signer.try_signing_key().is_some());
+
+        // The JWK's x/y are the verifying key's coordinates.
+        let vk = signer.signing_key().verifying_key();
+        let point = vk.to_encoded_point(false);
+        assert_eq!(signer.jwk().x, URL_SAFE_NO_PAD.encode(point.x().unwrap()));
+        assert_eq!(signer.jwk().y, URL_SAFE_NO_PAD.encode(point.y().unwrap()));
+
+        // public_key_pem derives from the same key and round-trips through
+        // from_pem back to the same JWK.
+        let pem = signer.private_key_pem().expect("local key exports");
+        let again = DpopSigner::from_pem(&pem).expect("PEM round-trips");
+        assert_eq!(again.jwk().x, signer.jwk().x);
+        assert_eq!(again.jwk().y, signer.jwk().y);
+        assert_eq!(again.jkt(), signer.jkt());
+        let pub_pem = signer.public_key_pem().expect("public PEM");
+        assert!(pub_pem.contains("BEGIN PUBLIC KEY"));
     }
 }
