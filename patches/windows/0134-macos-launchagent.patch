@@ -1,0 +1,186 @@
+From 3b257b1a7f07eba5fc6cf25104588ca7cf29ac89 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Sat, 19 Dec 2026 04:25:56 +0800
+Subject: [PATCH] feat(macos): add LaunchAgent template for the background
+ proxy daemon
+
+macOS has no systemd and no TUN path (run falls back to the userspace
+SOCKS5h proxy), so the background daemon belongs in a per-user LaunchAgent
+under ~/Library/LaunchAgents/, not a system LaunchDaemon. Running in the
+login session is what lets it read the macOS Keychain identity.
+
+The template mirrors the systemd unit: RunAtLoad + KeepAlive
+(Restart=on-failure), ThrottleInterval 5s (RestartSec=5s), explicit
+ZTA_CONFIG_DIR (launchd does not expand ~), log paths under
+~/Library/Logs/open-cisco-zta, ExitTimeOut 10 for a clean SIGTERM.
+---
+ README.md                              |  1 +
+ docs/architecture.md                   |  2 +
+ docs/configuration.md                  | 47 +++++++++++++++++++
+ launchd/com.open-cisco-zta.agent.plist | 64 ++++++++++++++++++++++++++
+ 4 files changed, 114 insertions(+)
+ create mode 100644 launchd/com.open-cisco-zta.agent.plist
+
+diff --git a/README.md b/README.md
+index 7f53467..2a08815 100644
+--- a/README.md
++++ b/README.md
+@@ -255,6 +255,7 @@ open-cisco-zta.exe run --proxy-only
+ ```
+ 
+ > On macOS, `--proxy-only` is the only supported mode; `run` automatically falls back to it.
++> To run it as a background login daemon, see the LaunchAgent template [`launchd/com.open-cisco-zta.agent.plist`](launchd/com.open-cisco-zta.agent.plist) and the instructions in [Configuration §4](docs/configuration.md#4-launchagent-macos-background-daemon).
+ 
+ This starts the high-performance local SOCKS5h proxy server on `socks5h://127.0.0.1:1080` (and Fake-IP DNS resolver on `127.0.0.1:1053`).
+ 
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 1f071b6..3b5786f 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -392,6 +392,7 @@ To maintain posture credibility with Cisco's identity checks, the selected OS pr
+   - This ensures users can enroll without `sudo` and run the tunnel with `sudo` without needing to duplicate keys or re-enroll as root.
+ - **Environment override:** `ZTA_CONFIG_DIR` overrides the default path (evaluated after the `--config-dir` CLI option).
+ - **Systemd background service:** When running as a system daemon ([`systemd/open-cisco-zta.service`](../systemd/open-cisco-zta.service)), the process runs as root directly where `SUDO_USER` is absent. A drop-in unit specifying `Environment=ZTA_CONFIG_DIR=/home/<user>/.config/open-cisco-zta` instructs the daemon to load the user's enrollment. The service includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet` so root can read the user's restricted private keys (`0600`) and write policy updates (`enrollment.json`, `ztna_config.json`) during background syncs.
++- **macOS LaunchAgent:** macOS has no systemd and no TUN path; `run` falls back to the userspace SOCKS5h proxy, so the background daemon is a per-user LaunchAgent ([`launchd/com.open-cisco-zta.agent.plist`](../launchd/com.open-cisco-zta.agent.plist)) loaded into the login session (`RunAtLoad` + `KeepAlive`). Running inside the login session (not a system `LaunchDaemon`) is what lets it read the macOS Keychain identity.
+ 
+ ---
+ 
+@@ -408,6 +409,7 @@ open-cisco-zta/
+ │   └── enrollment.md         # Enrollment lifecycle & authentication protocol
+ ├── packaging/                # Package templates (.deb, .rpm, Arch PKGBUILD, Windows PowerShell helpers)
+ ├── scripts/                  # Build and release automation scripts
++├── launchd/                  # macOS LaunchAgent plist template (user-session proxy daemon)
+ ├── systemd/                  # Background systemd service unit template
+ ├── src/
+ │   ├── main.rs               # Binary entry point: parse args, init shared state, dispatch
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 5b72548..14ba630 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -102,6 +102,53 @@ journalctl -u open-cisco-zta -f
+ > **Filesystem Permissions & `CAP_DAC_OVERRIDE`:**
+ > User home directories are typically restricted to `0700` or `0710` permissions, and `client_key.pem` is created with `0600` permissions. The provided [`open-cisco-zta.service`](../systemd/open-cisco-zta.service) includes `CAP_DAC_OVERRIDE` in `CapabilityBoundingSet`. This allows the root-level daemon to traverse user home directories, read the mTLS private keys, and update policy files (`enrollment.json`, `ztna_config.json`) during background syncs without requiring permission compromises.
+ 
++#### 4. LaunchAgent (macOS Background Daemon)
++
++On macOS there is no systemd and no TUN path: `open-cisco-zta run` always falls
++back to the userspace SOCKS5h proxy (`127.0.0.1:1080`). That means the daemon
++needs no root and belongs in a per-user **LaunchAgent** under
++`~/Library/LaunchAgents/`, not in `LaunchDaemons/`.
++
++The template is [`launchd/com.open-cisco-zta.agent.plist`](../launchd/com.open-cisco-zta.agent.plist).
++Replace the three placeholders (`@BIN@`, `@CONFIG_DIR@`, `@LOG_DIR@`) with your
++paths, then load it:
++
++```bash
++mkdir -p ~/Library/Logs/open-cisco-zta
++
++# Placeholders: binary path, config dir, log dir.
++sed \
++  -e "s|@BIN@|$HOME/.local/bin/open-cisco-zta|g" \
++  -e "s|@CONFIG_DIR@|$HOME/.config/open-cisco-zta|g" \
++  -e "s|@LOG_DIR@|$HOME/Library/Logs/open-cisco-zta|g" \
++  launchd/com.open-cisco-zta.agent.plist \
++  > ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
++
++# Load the agent for this login session (first time):
++launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
++
++# Check it is running:
++launchctl print gui/$(id -u)/com.open-cisco-zta.agent
++```
++
++`RunAtLoad` starts it at login and `KeepAlive` restarts it after a crash, which
++is the launchd equivalent of the systemd unit's `Restart=on-failure`
++(`ThrottleInterval` 5s mirrors `RestartSec=5s`).
++
++Unload / remove:
++
++```bash
++launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
++rm ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
++```
++
++> [!NOTE]
++> **Keychain and login session:** The macOS identity is stored in the user
++> Keychain (`crypto::keychain`). A login-session LaunchAgent can read it the
++> same way `run` from a terminal does. If you instead install a `LaunchDaemon`
++> (system-wide, root), the daemon runs outside the login session and the
++> Keychain item will not be unlocked — use the LaunchAgent.
++
+ ---
+ 
+ ## 📄 File Inventory
+diff --git a/launchd/com.open-cisco-zta.agent.plist b/launchd/com.open-cisco-zta.agent.plist
+new file mode 100644
+index 0000000..e0b5556
+--- /dev/null
++++ b/launchd/com.open-cisco-zta.agent.plist
+@@ -0,0 +1,64 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++    <!--
++      macOS LaunchAgent for open-cisco-zta.
++
++      Install (per user, no root needed):
++        sed "s|@BIN@|$HOME/.local/bin/open-cisco-zta|g" \
++          launchd/com.open-cisco-zta.agent.plist \
++          > ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
++        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
++
++      Remove:
++        launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.open-cisco-zta.agent.plist
++
++      On macOS `run` always falls back to the userspace SOCKS5h proxy
++      (`127.0.0.1:1080`); there is no TUN path.  The agent therefore needs no
++      root and runs in the login session, where it can read the macOS Keychain
++      identity (`crypto::keychain`).
++
++      Labels must be reverse-DNS and unique; keep `com.open-cisco-zta.agent`
++      to match the other launchd tooling in this repository.
++    -->
++    <key>Label</key>
++    <string>com.open-cisco-zta.agent</string>
++
++    <key>ProgramArguments</key>
++    <array>
++        <string>@BIN@</string>
++        <string>run</string>
++        <string>--proxy-only</string>
++    </array>
++
++    <!-- Keep the settable config dir explicit: launchd does not expand `~`,
++         and a login-session agent does have $HOME, but an explicit path avoids
++         depending on that.  Change the quoted path to your user's directory. -->
++    <key>EnvironmentVariables</key>
++    <dict>
++        <key>ZTA_CONFIG_DIR</key>
++        <string>@CONFIG_DIR@</string>
++    </dict>
++
++    <!-- Start on login and restart on any failure (mirrors systemd Restart=on-failure).
++         ThrottleInterval (default 10s) keeps a crash loop from spinning. -->
++    <key>RunAtLoad</key>
++    <true/>
++    <key>KeepAlive</key>
++    <true/>
++    <key>ThrottleInterval</key>
++    <integer>5</integer>
++
++    <!-- Logs. Create @LOG_DIR@ first (e.g. mkdir -p ~/Library/Logs/open-cisco-zta):
++         launchd does not create missing parent directories. -->
++    <key>StandardOutPath</key>
++    <string>@LOG_DIR@/open-cisco-zta.out.log</string>
++    <key>StandardErrorPath</key>
++    <string>@LOG_DIR@/open-cisco-zta.err.log</string>
++
++    <!-- SIGTERM lets the daemon persist state and close the SOCKS5 listener cleanly. -->
++    <key>ExitTimeOut</key>
++    <integer>10</integer>
++</dict>
++</plist>
+-- 
+2.55.0.windows.3
+

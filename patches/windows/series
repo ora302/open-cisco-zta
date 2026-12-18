@@ -130,3 +130,4 @@
 0131-docs-proxy-session-keepalive.patch
 0132-fix-keepalive-rotate-and-fallback.patch
 0133-renewal-macos-keychain.patch
+0134-macos-launchagent.patch
