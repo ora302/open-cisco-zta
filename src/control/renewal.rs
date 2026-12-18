@@ -179,12 +179,45 @@ fn current_identity(base_dir: &Path) -> Result<(Vec<u8>, Option<String>, String)
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn current_identity(base_dir: &Path) -> Result<(Vec<u8>, Option<String>, String)> {
+    // Mirror the TLS layer (crypto/mod.rs): prefer the identity sealed in the
+    // macOS Keychain, and fall back to the PEM files written by enrollment.
+    // Without this, a cleared PEM makes renewal report "no identity" even
+    // though the Keychain still holds one.
+    match crate::crypto::keychain::load() {
+        Ok(Some((cert_pem, _key_pem))) => match crate::crypto::cert_pem_to_der(cert_pem.as_bytes())
+        {
+            Ok(der) => return Ok((der, None, "macos-keychain".to_string())),
+            Err(e) => tracing::warn!(
+                "renew-watch: could not parse the macOS Keychain identity ({e:#}); \
+                 falling back to PEM files"
+            ),
+        },
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            "renew-watch: could not read the macOS Keychain identity ({e:#}); \
+             falling back to PEM files"
+        ),
+    }
+
+    let pem = base_dir.join("client_cert.pem");
+    if !pem.exists() {
+        anyhow::bail!(
+            "No client_cert.pem in {:?} and no macOS Keychain identity",
+            base_dir
+        );
+    }
+    let der = crate::crypto::cert_pem_to_der(&std::fs::read(&pem)?)?;
+    Ok((der, None, pem.display().to_string()))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn current_identity(base_dir: &Path) -> Result<(Vec<u8>, Option<String>, String)> {
     let pem = base_dir.join("client_cert.pem");
     if !pem.exists() {
         anyhow::bail!(
-            "No client_cert.pem in {:?} and windows-store is unavailable",
+            "No client_cert.pem in {:?} and no identity store is available on this platform",
             base_dir
         );
     }
@@ -442,7 +475,24 @@ fn refresh_enrollment_metadata(base_dir: &Path) -> Result<()> {
             not_after = crate::crypto::not_after_rfc3339(&id.leaf_der).ok();
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // Same lookup order as the TLS layer and `current_identity`: the
+        // Keychain copy wins when present, then the PEM file.
+        let der = match crate::crypto::keychain::load() {
+            Ok(Some((cert_pem, _))) => crate::crypto::cert_pem_to_der(cert_pem.as_bytes()).ok(),
+            _ => None,
+        }
+        .or_else(|| {
+            std::fs::read(base_dir.join("client_cert.pem"))
+                .ok()
+                .and_then(|bytes| crate::crypto::cert_pem_to_der(&bytes).ok())
+        });
+        if let Some(der) = der {
+            not_after = crate::crypto::not_after_rfc3339(&der).ok();
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let pem = base_dir.join("client_cert.pem");
         if let Ok(bytes) = std::fs::read(&pem) {
