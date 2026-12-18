@@ -225,7 +225,13 @@ pub(crate) async fn cmd_reauth(
         return cmd_auth(mgr, None).await;
     }
 
-    #[cfg(target_os = "windows")]
+    // The browser capture used to sit behind `#[cfg(target_os = "windows")]`
+    // with a "Windows-only; falling back to manual paste" stub on every other
+    // platform. The CDP client (`control::cdp`) and the browser discovery
+    // (`control::browser::detect_browser`, which already knows the macOS app
+    // bundles) are platform-agnostic, so it runs on every desktop OS.
+    // `detect_browser` returns `None` when no Chromium-family browser is
+    // installed, so a machine without one still reaches the manual paste path.
     {
         use open_cisco_zta::control::cdp;
 
@@ -241,7 +247,16 @@ pub(crate) async fn cmd_reauth(
 
         println!("Opening a dedicated browser profile for Cisco SSO...");
         println!("Complete the login in that window; the cookie is captured automatically.");
-        let mut session = cdp::BrowserSession::launch(&url)?;
+        let mut session = match cdp::BrowserSession::launch(&url) {
+            Ok(session) => session,
+            Err(e) => {
+                eprintln!(
+                    "WARN: could not open a browser for automatic capture ({e:#}); \
+                     falling back to manual paste."
+                );
+                return cmd_auth(mgr, None).await;
+            }
+        };
         // The profile is persistent and `AUTHCODE_SSO_JWT` is a session
         // cookie, so the previous re-auth's code is still sitting there. Read
         // it first and never accept it: re-exchanging a spent code cannot mint
@@ -279,15 +294,11 @@ pub(crate) async fn cmd_reauth(
                 "WARN: timed out after {timeout}s waiting for {}; falling back to manual paste.",
                 cdp::DEFAULT_COOKIE
             ),
-            Err(e) => eprintln!("WARN: browser capture failed ({e:#}); falling back to manual paste."),
+            Err(e) => {
+                eprintln!("WARN: browser capture failed ({e:#}); falling back to manual paste.")
+            }
         }
         tracing::debug!("browser profile kept at {}", profile.display());
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = timeout;
-        eprintln!("Automatic browser capture is Windows-only; falling back to manual paste.");
     }
 
     cmd_auth(mgr, None).await

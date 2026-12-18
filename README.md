@@ -324,7 +324,7 @@ open-cisco-zta sync
 | `acme-install` | (Windows) Install a renewed pair into `LocalMachine\MY` with backup, store verification and automatic rollback. | Administrator |
 | `sync` | Fetch updated routing rules and policies from Cisco ZTNA cloud proxy. | Any user |
 | `import-official` | Import enrollment/config from an installed official Cisco Secure Client, reusing its TPM mTLS identity. | Administrator |
-| `reauth` | (Windows) Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange. | Regular user (desktop session) |
+| `reauth` | Re-authenticate the proxy after HTTP 407 via browser SSO + mTLS token exchange (Windows, macOS, Linux). | Regular user (desktop session) |
 | `pause` / `unpause` / `pause-status` | Per-`proxy_config` pause with the official semantics (time-boxed, auto-expiring, `pausable=false` honoured, higher-priority sources win). | Any user |
 | `reenroll` | Clear local identity material and re-run enrollment (never touches the Windows certificate-store identity). | Regular user |
 | `tpm-create-key` | (Windows) Create a TPM-resident Duo-format computer key (DHA registration only; does not solve ACME issuance on new devices). | Administrator |

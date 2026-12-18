@@ -290,9 +290,11 @@ open-cisco-zta tpm-create-key --sign-test
 
 ### 6. `reauth`
 
-Windows only. Re-authenticate the ZTNA proxy after a `407 Proxy Authentication Required`. Opens the URL recorded from the last 407 in a dedicated Chromium browser profile, waits for the `AUTHCODE_SSO_JWT` cookie to carry an `authorization_code` claim, exchanges it over the device mTLS identity, and writes the session token where the running service picks it up within seconds.
+Re-authenticate the ZTNA proxy after a `407 Proxy Authentication Required`. Opens the URL recorded from the last 407 in a dedicated Chromium browser profile, waits for the `AUTHCODE_SSO_JWT` cookie to carry an `authorization_code` claim, exchanges it over the device mTLS identity, and writes the session token where the running service picks it up within seconds.
 
-The profile directory (`%LOCALAPPDATA%\open-cisco-zta\browser`) is reused across runs so the IdP session usually survives and later logins skip the password form.
+Runs on Windows, macOS, and Linux wherever a Chromium-family browser is installed (`control::browser::detect_browser` looks for the macOS app bundles, Windows standard paths, and PATH); on a machine without one, or when `--no-browser` is passed, it falls back to the manual paste path (`auth`).
+
+The profile directory is reused across runs so the IdP session usually survives and later logins skip the password form (`%LOCALAPPDATA%\open-cisco-zta\browser` on Windows, `$TMPDIR/open-cisco-zta-browser` elsewhere).
 
 ```bash
 open-cisco-zta reauth [OPTIONS]
@@ -462,7 +464,7 @@ jq '.flow_log | group_by(.verdict) | map({v: .[0].verdict, n: length})' /tmp/ztn
 | :--- | :--- |
 | `ZTA_CONFIG_DIR` | Overrides the base configuration directory path. Evaluated after `--config-dir` (CLI flag takes precedence) but before default OS paths. Commonly used in systemd service drop-ins. |
 | `ZTA_NO_UPDATE_CHECK` | Set to `1` or `true` to disable background release update checks. |
-| `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command. Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
+| `ZTA_AUTO_REAUTH` | Default on. On a proxy `407`, the daemon launches `reauth` in the logged-on user's session so the SSO cookie is captured without a manual command (Windows hands off to the interactive session via `WTSQueryUserToken`; macOS and Linux spawn the child directly, which assumes `run` is in a session that has a desktop). Set to `0`/`false`/`off` for the old manual-only behaviour (the log still prints the three steps). |
 | `ZTA_REAUTH_MARGIN_MINS` | Lead time in minutes before the **session** deadline at which a refresh fires (default `5`). After each verified auth the next refresh is scheduled from the token's `data.time-of-authn` claim plus 24 hours, minus this margin — no fixed interval. The `exp` claim is not the clock: Cisco issues `exp` about a year out while the proxy session dies at 24h from `time-of-authn` (measured: last success 21:09, first 407 21:15, `time-of-authn` the previous day 21:14). Scheduling off `exp` parked the refresh a year away and let a live-looking token expire unnoticed. `exp` is used only as a fallback when the token carries no `time-of-authn`; with neither claim the refresh stays strictly reactive (407-driven). |
 | `ZTA_AUTO_REAUTH_PROBE` | `host:port` authority used to verify a refresh before it counts as success (default: the same FQDN-include target the session keepalive uses). The IdP exchange returning `200` only proves a token was issued, not that the proxy accepts it — six consecutive exchanges once returned tokens the proxy had already rejected while each was recorded as a success. On probe failure the attempt is counted as failed and enters the normal backoff. Set to an empty value to disable verification. |
 | `ZTA_REPLAY_HOLD_SECS` | How long a request that hit a proxy `407` is held while the auto-reauth supervisor fetches a fresh token, after which the same request is replayed transparently (default `90`, covering the observed full browser re-auth). `0` disables holding — the request fails immediately as in older builds. Only effective when `ZTA_AUTO_REAUTH` is on. |

@@ -59,6 +59,16 @@ impl BrowserSession {
             .arg(url)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // On Unix, put the browser in its own process group so `Drop` can kill
+        // the whole tree (launcher + renderer + GPU helpers) with one `kill`.
+        // Chromium on macOS forks a child for the real browser process; without
+        // this `Child::kill` would only terminate the launcher. `setsid`-style
+        // grouping via `process_group(0)` is the portable std API (1.64+).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let child = cmd
             .spawn()
             .with_context(|| format!("failed to launch {prog:?}"))?;
@@ -194,7 +204,7 @@ impl Drop for BrowserSession {
     fn drop(&mut self) {
         // Chromium spawns the real browser process as a child of the launcher
         // and `Child::kill` only terminates the launcher, leaving the browser
-        // (and the profile lock) behind. Kill the whole tree on Windows.
+        // (and the profile lock) behind. Kill the whole tree on every platform.
         #[cfg(target_os = "windows")]
         {
             let pid = self.child.id().to_string();
@@ -203,6 +213,28 @@ impl Drop for BrowserSession {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            // `launch` put the browser in its own process group (pgid == pid),
+            // so signalling the negative pid reaches the launcher and every
+            // helper it forked. SIGTERM first for a clean profile flush, then
+            // SIGKILL after a short grace period for anything that ignored it.
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGTERM);
+                }
+                for _ in 0..20 {
+                    if let Ok(Some(_)) = self.child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGKILL);
+                }
+            }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();

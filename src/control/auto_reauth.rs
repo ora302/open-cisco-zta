@@ -1,12 +1,15 @@
 //! Zero-touch SSO re-authentication.
 //!
 //! `dataplane::proxy_auth::handle_challenge` fires on every `407` and, until now,
-//! only printed the three manual steps. The daemon runs as `LocalSystem` in
-//! session 0 and has no desktop, so the browser leg of `reauth` cannot run
-//! in-process: this module hands the work off to the logged-on user's session
-//! (`WTSQueryUserToken` + `CreateProcessAsUserW`) and lets the existing
-//! `reauth` subcommand drive the persistent Chromium profile, which normally
-//! completes the IdP flow without any interaction.
+//! only printed the three manual steps. On Windows the daemon runs as
+//! `LocalSystem` in session 0 and has no desktop, so the browser leg of `reauth`
+//! cannot run in-process: this module hands the work off to the logged-on
+//! user's session (`WTSQueryUserToken` + `CreateProcessAsUserW`). On macOS the
+//! daemon is a per-user LaunchAgent already inside the login session, and on
+//! Linux `--proxy-only` runs in the invoking user's session, so the child is
+//! spawned directly. Either way the existing `reauth` subcommand drives the
+//! persistent Chromium profile, which normally completes the IdP flow without
+//! any interaction.
 //!
 //! Everything upstream of the hand-off is a plain state machine so the
 //! de-duplication and backoff rules are unit-tested without a browser:
@@ -758,7 +761,31 @@ mod win {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// macOS: `run` is a per-user LaunchAgent in the login session, so the child
+/// it spawns is already in the user's graphical session and can open the SSO
+/// browser. No cross-session token hand-off is needed (the Windows
+/// `WTSQueryUserToken` + `CreateProcessAsUserW` dance has no analogue: the
+/// daemon does not run in session 0). Run the child to completion and surface
+/// its exit status like the Windows path does.
+#[cfg(target_os = "macos")]
+mod win {
+    use std::path::Path;
+    use std::process::Command;
+
+    pub fn launch(exe: &Path, args: &[String], cwd: &Path) -> anyhow::Result<()> {
+        let status = Command::new(exe)
+            .args(args)
+            .current_dir(cwd)
+            .status()
+            .map_err(|e| anyhow::anyhow!("failed to launch reauth child {exe:?}: {e}"))?;
+        if !status.success() {
+            anyhow::bail!("reauth exited with status {status}");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod win {
     use std::path::Path;
 

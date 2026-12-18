@@ -110,8 +110,9 @@ Using remote mTLS identity: cert .../client_cert.pem via user@host
 Using remote (SSH-delegated) TPM identity for mTLS
 ```
 
-407 的浏览器捕获在 macOS 上不自动打开；用 `auth` 粘贴
-`AUTHCODE_SSO_JWT`，或 `reauth --no-browser` 走手动路径。
+407 的浏览器捕获在 macOS 上同样可用（`reauth` 会拉起一个专用的 Chromium
+profile 并等待 `AUTHCODE_SSO_JWT`）；本机没有 Chromium 家族浏览器时，用
+`auth` 粘贴 `AUTHCODE_SSO_JWT`，或 `reauth --no-browser` 走手动路径。
 
 ## 7. posture 归谁
 
