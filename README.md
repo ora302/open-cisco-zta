@@ -332,7 +332,7 @@ open-cisco-zta sync
 | `reenroll` | Clear local identity material and re-run enrollment (never touches the Windows certificate-store identity). | Regular user |
 | `tpm-create-key` | (Windows) Create a TPM-resident Duo-format computer key (DHA registration only; does not solve ACME issuance on new devices). | Administrator |
 
-Additional low-level **protocol-analysis / debug subcommands** (`dev-reg`, `dha-init`, `dha-done`, `dha-register`, `acme`, `acme-renew`, `posture-post`) are retained for reverse-engineering and diagnostics; they are not required for normal operation. See the CLI reference for details.
+Additional low-level **protocol-analysis / debug subcommands** (`dev-reg`, `dha-init`, `dha-done`, `dha-register`, `acme`, `acme-renew`, `acme-install`, `acme-create-key`, `posture-post`, `token-grant`) are hidden from `--help` but retained for reverse-engineering and diagnostics; they are not required for normal operation. See the CLI reference's "Experimental / debug subcommands" section for details.
 
 > 📖 **Full CLI Reference:** For comprehensive option tables, default parameters, environment variables, and usage examples for every command, see the [CLI Reference](docs/cli-reference.md).
 

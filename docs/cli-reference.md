@@ -449,6 +449,33 @@ jq '.flow_log | group_by(.verdict) | map({v: .[0].verdict, n: length})' /tmp/ztn
 
 ---
 
+### Experimental / debug subcommands
+
+These subcommands drive the enrollment protocol one step at a time or probe a
+server endpoint. They are **hidden from `--help`** (kept out of the supported
+surface) but remain callable by name for reverse-engineering and diagnostics;
+they are not required for normal operation. Every one of them is
+`#[command(hide = true)]` in `src/cli.rs`.
+
+| Subcommand | Purpose |
+| :--- | :--- |
+| `dev-reg [--reuse-id]` | Replay the Umbrella device registration (DevReg) using `sso_jwt.txt` + `dpop_key.pem`; not idempotent — each call without `--reuse-id` mints a new device id. |
+| `dha-init` | Re-run `dhaEnrollInit` with persisted credentials; stage 1 of the manual enrollment flow. |
+| `dha-register [--reg-sig <mode>]` | Stage 2: Duo-side device registration (`registration/complete`) with the TPM computer key. |
+| `dha-done [--jwt <path>] …` | Stage 3: send the `dhaEnrollDone` completion notification and obtain the done JWT. |
+| `acme [--reg-sig-key <KEY>]` | Run the ACME certificate issuance from the persisted done JWT. |
+| `acme-renew …` | Run the `ztna-c-renew` renewal flow with the official client certificate key. |
+| `acme-install [--dry-run]` | Install a renewed pair into `LocalMachine\MY` with backup and rollback (Windows). |
+| `posture-post [--device-id <ID>]` | Send a single DHA posture attestation POST. |
+| `token-grant [--grant <TYPE>]` | Probe the ZTNA token endpoint with an arbitrary OAuth2 grant (read-only experiment). |
+| `acme-create-key` | Create the persisted CNG/TPM ACME account key (Windows). |
+
+The staged flow they implement is described in [dha-staged-enrollment.md](dha-staged-enrollment.md).
+`enroll` runs the same protocol end to end; use these when something fails
+mid-way and you want to isolate the step.
+
+---
+
 ## 🌐 Environment Variables
 
 > **Naming (r1+)**: every runtime knob is `ZTA_*`. The earlier

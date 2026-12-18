@@ -20,14 +20,26 @@ pub(crate) struct Cli {
     pub(crate) command: Commands,
 }
 
+/// The subcommand surface.
+///
+/// A handful of variants carry `hide = true`: they are the low-level
+/// protocol-analysis / staging commands (`dev-reg`, `dha-init`, `dha-done`,
+/// `dha-register`, `acme`, `acme-renew`, `acme-install`, `acme-create-key`,
+/// `posture-post`, `token-grant`) that exist for reverse-engineering and
+/// diagnostics, not for normal operation. Hiding them keeps `--help` to the
+/// user-facing surface (enroll / run / status / sync / auth / reauth / pause
+/// / reenroll / diag-export …) while leaving the commands fully callable by
+/// name and documented in `docs/cli-reference.md` under
+/// "Experimental / debug subcommands".
 #[derive(Subcommand)]
 pub(crate) enum Commands {
-    #[command(about = "Replay the Umbrella device registration (devices.api.umbrella.com) using persisted sso_jwt.txt + dpop_key.pem; verifies the 4-key schema {client_generated_id, module_type_id:57, module_independent_device_id, timestamp}")]
+    #[command(about = "Replay the Umbrella device registration (devices.api.umbrella.com) using persisted sso_jwt.txt + dpop_key.pem; verifies the 4-key schema {client_generated_id, module_type_id:57, module_independent_device_id, timestamp}", hide = true)]
     DevReg {
         /// Reuse the client_generated_id already recorded in dr_jwt.txt (module_device_id) instead of minting a new UUID
         #[arg(long, default_value_t = false)]
         reuse_id: bool,
     },
+    #[command(hide = true)]
     DhaDone {
         /// Path to the DHA enroll init JWT whose registration completed
         #[arg(long, default_value = None)]
@@ -82,7 +94,7 @@ pub(crate) enum Commands {
     #[command(about = "Print the device identity recorded in every credential file and flag any disagreement between the done JWT, enrollment.json and the local DHA key — no network calls")]
     IdentityCheck,
 
-    #[command(about = "Re-run dhaEnrollInit using persisted SSO/DR/DPoP credentials; reuses dha_dpop_key.pem unless --new-key; optionally override dha_enroll_pubkey with a PEM file")]
+    #[command(about = "Re-run dhaEnrollInit using persisted SSO/DR/DPoP credentials; reuses dha_dpop_key.pem unless --new-key; optionally override dha_enroll_pubkey with a PEM file", hide = true)]
     DhaInit {
         #[arg(long, help = "PEM file whose public key is sent as dha_enroll_pubkey")]
         pubkey: Option<PathBuf>,
@@ -92,7 +104,7 @@ pub(crate) enum Commands {
         os_profile: OsProfile,
     },
 
-    #[command(about = "Duo-side device registration (registration/complete) using the persisted init JWT; TPM computer key signs the payload")]
+    #[command(about = "Duo-side device registration (registration/complete) using the persisted init JWT; TPM computer key signs the payload", hide = true)]
     DhaRegister {
         /// Registration signature mode: ksp (default) | single | none
         #[arg(long, default_value = "ksp")]
@@ -106,7 +118,7 @@ pub(crate) enum Commands {
     #[command(about = "Trigger a ConfigSync request to Cisco ZTNA proxy")]
     Sync,
 
-    #[command(about = "Run the ACME certificate issuance using the persisted done-jwt (DPoP key auto-matched from dha_pub_key_hash)")]
+    #[command(about = "Run the ACME certificate issuance using the persisted done-jwt (DPoP key auto-matched from dha_pub_key_hash)", hide = true)]
     Acme {
         /// CNG KSP key name used if dha_pub_key_hash is bound to a CNG container
         /// (empty = skip the CNG probe and use the persisted DPoP key)
@@ -114,7 +126,7 @@ pub(crate) enum Commands {
         reg_sig_key: String,
     },
 
-    #[command(about = "RENEWAL: run the ACME ztna-c-renew flow with the official client certificate key (auto-discovers the cert + CNG container in LocalMachine\\MY). Warns before sending if the certificate's SANs disagree with the server's device record, because the CA then refuses with rejectedIdentifier and no client-side change can fix it")]
+    #[command(about = "RENEWAL: run the ACME ztna-c-renew flow with the official client certificate key (auto-discovers the cert + CNG container in LocalMachine\\MY). Warns before sending if the certificate's SANs disagree with the server's device record, because the CA then refuses with rejectedIdentifier and no client-side change can fix it", hide = true)]
     AcmeRenew {
         /// Device id filter for certificate lookup (default: newest time-valid ZTNA cert)
         #[arg(long, default_value = None)]
@@ -154,7 +166,7 @@ pub(crate) enum Commands {
         challenge_type: String,
     },
 
-    #[command(about = "Install a renewed certificate pair into LocalMachine\\MY (backs up the current ZTNA leaves first; rolls back if the store does not resolve to the new certificate)")]
+    #[command(about = "Install a renewed certificate pair into LocalMachine\\MY (backs up the current ZTNA leaves first; rolls back if the store does not resolve to the new certificate)", hide = true)]
     AcmeInstall {
         /// Renewed leaf certificate PEM (default: <config>/client_cert_renewed.pem)
         #[arg(long, default_value = None)]
@@ -169,14 +181,14 @@ pub(crate) enum Commands {
         dry_run: bool,
     },
 
-    #[command(about = "Send a single DHA posture attestation POST directly (replaces the DHA.SSE.Trigger pipe round-trip; no Duo Desktop needed at runtime)")]
+    #[command(about = "Send a single DHA posture attestation POST directly (replaces the DHA.SSE.Trigger pipe round-trip; no Duo Desktop needed at runtime)", hide = true)]
     PosturePost {
         /// ztnaDeviceId whose Duo computer key signs the payload (default: auto-discover)
         #[arg(long)]
         device_id: Option<String>,
     },
 
-    #[command(about = "Probe the ZTNA token endpoint with an arbitrary OAuth2 grant over the device mTLS identity (read-only experiment: can a token be minted without a browser?)")]
+    #[command(about = "Probe the ZTNA token endpoint with an arbitrary OAuth2 grant over the device mTLS identity (read-only experiment: can a token be minted without a browser?)", hide = true)]
     TokenGrant {
         /// OAuth2 grant_type to attempt (e.g. client_credentials)
         #[arg(long, default_value = "client_credentials")]
@@ -333,7 +345,7 @@ pub(crate) enum Commands {
         sign_test: bool,
     },
 
-    #[command(about = "Create a persisted CNG/TPM ECDSA P-256 key to use as a stable ACME account key (official-agent parity; pair with ZTA_ACME_ACCOUNT_CNG)")]
+    #[command(about = "Create a persisted CNG/TPM ECDSA P-256 key to use as a stable ACME account key (official-agent parity; pair with ZTA_ACME_ACCOUNT_CNG)", hide = true)]
     AcmeCreateKey {
         #[arg(long, default_value = "ocz-acme-account", help = "CNG key container name")]
         container: String,
@@ -426,4 +438,71 @@ pub(crate) enum Commands {
         )]
         log_tail_lines: usize,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// The low-level protocol/experimental subcommands are hidden from
+    /// `--help`, but must still be accepted by the parser (operators and
+    /// tests call them by name).
+    #[test]
+    fn hidden_subcommands_are_still_parseable() {
+        for args in [
+            vec!["open-cisco-zta", "dev-reg"],
+            vec!["open-cisco-zta", "dha-init"],
+            vec!["open-cisco-zta", "dha-done"],
+            vec!["open-cisco-zta", "dha-register"],
+            vec!["open-cisco-zta", "acme"],
+            vec!["open-cisco-zta", "acme-renew"],
+            vec!["open-cisco-zta", "acme-install"],
+            vec!["open-cisco-zta", "acme-create-key"],
+            vec!["open-cisco-zta", "posture-post"],
+            vec!["open-cisco-zta", "token-grant"],
+        ] {
+            Cli::try_parse_from(args.clone()).unwrap_or_else(|e| panic!("{args:?} rejected: {e}"));
+        }
+    }
+
+    /// User-facing subcommands stay visible in `--help`, the low-level ones
+    /// do not: `--help` is the supported surface, and the hidden commands
+    /// remain reachable by name for protocol analysis.
+    #[test]
+    fn user_facing_subcommands_are_visible_and_hidden_ones_are_not() {
+        let mut cmd = Cli::command();
+        let help = cmd.render_help().to_string();
+        for name in [
+            "status",
+            "run",
+            "enroll",
+            "sync",
+            "auth",
+            "reauth",
+            "pause",
+            "reenroll",
+            "diag-export",
+        ] {
+            assert!(help.contains(name), "`{name}` missing from --help:\n{help}");
+        }
+        for hidden in [
+            "dev-reg",
+            "dha-init",
+            "dha-done",
+            "dha-register",
+            "acme-renew",
+            "acme-install",
+            "acme-create-key",
+            "posture-post",
+            "token-grant",
+        ] {
+            assert!(
+                !help
+                    .lines()
+                    .any(|l| l.split_whitespace().next() == Some(hidden)),
+                "hidden `{hidden}` leaked into --help:\n{help}"
+            );
+        }
+    }
 }
