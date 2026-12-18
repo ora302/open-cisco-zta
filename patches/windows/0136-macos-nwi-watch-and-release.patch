@@ -1,0 +1,299 @@
+From 97e94bf9fe740d637f2c61cc7ebe4f0a2206cfb8 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Sat, 19 Dec 2026 04:47:36 +0800
+Subject: [PATCH] feat(macos): watch interface changes via scutil --nwi and
+ ship a macOS release tarball
+
+netwatch: macOS had no interface-change listener (only the 30 s clock-jump
+fallback for sleep/wake). Poll `scutil --nwi` every 10 s, fingerprint the
+address set plus the active interface list, and emit InterfaceChanged when
+it changes. nwi_fingerprint is unit-tested on all platforms.
+
+release.yml: add a tag-triggered build-macos-tarball job on macos-15-intel
+(vendored-openssl, same build as the macOS CI job) producing
+open-cisco-zta-v<ver>-macos-x86_64.tar.gz with the binary, the LaunchAgent
+template, README and LICENSE, plus a .sha256. README documents it.
+---
+ .github/workflows/release.yml |  51 ++++++++++++
+ README.md                     |   3 +
+ src/net/netwatch.rs           | 152 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 206 insertions(+)
+
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 6603315..3aa9f85 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -73,3 +73,54 @@ jobs:
+         uses: softprops/action-gh-release@v3
+         with:
+           files: open-cisco-zta-*-windows-x86_64.zip
++
++  build-macos-tarball:
++    # Intel runner, same image the macOS CI test job uses (macos-latest is
++    # arm64 and the hosted arm64 pool has been cancelling jobs). One native
++    # x86_64 build; an arm64 build needs a locally-installed toolchain/cross
++    # toolchain and is left to the user (`cargo build --release` on the Mac).
++    runs-on: macos-15-intel
++    steps:
++      - uses: actions/checkout@v5
++
++      - name: Install Rust toolchain
++        uses: dtolnay/rust-toolchain@stable
++
++      - name: Cache Cargo dependencies
++        uses: actions/cache@v5
++        with:
++          path: |
++            ~/.cargo/bin/
++            ~/.cargo/registry/index/
++            ~/.cargo/registry/cache/
++            ~/.cargo/git/db/
++            target/
++          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
++
++      # vendored-openssl: the release tarball must be self-contained for a Mac
++      # that does not have brew's openssl. This is the same build the macOS
++      # test job already compiles on every push.
++      - name: Build macOS Release Binary
++        run: cargo build --release --locked --features vendored-openssl
++
++      - name: Package macOS Tarball
++        run: |
++          set -euo pipefail
++          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
++          pkg="open-cisco-zta-v${ver}-macos-x86_64"
++          rm -rf "${pkg}"
++          mkdir -p "${pkg}/launchd" dist
++          cp target/release/open-cisco-zta "${pkg}/"
++          cp launchd/com.open-cisco-zta.agent.plist "${pkg}/launchd/"
++          cp README.md LICENSE "${pkg}/"
++          tar -czf "dist/${pkg}.tar.gz" "${pkg}"
++          cd dist
++          shasum -a 256 "${pkg}.tar.gz" > "${pkg}.sha256"
++          ls -lh
++
++      - name: Upload macOS Artifact
++        uses: softprops/action-gh-release@v3
++        with:
++          files: |
++            dist/open-cisco-zta-v*-macos-x86_64.tar.gz
++            dist/open-cisco-zta-v*-macos-x86_64.sha256
+diff --git a/README.md b/README.md
+index 764e9a5..512d568 100644
+--- a/README.md
++++ b/README.md
+@@ -127,6 +127,9 @@ sudo install -m 755 open-cisco-zta /usr/local/bin/
+ ### Windows Standalone (`.zip`)
+ Download `open-cisco-zta-v0.1.0-windows-x86_64.zip`, extract `open-cisco-zta.exe`, and run directly in PowerShell.
+ 
++### macOS Standalone (`.tar.gz`, x86_64)
++Download `open-cisco-zta-v0.1.0-macos-x86_64.tar.gz`, extract `open-cisco-zta`, and run `open-cisco-zta run --proxy-only`. The tarball also carries the LaunchAgent template (`launchd/com.open-cisco-zta.agent.plist`) for running it as a login daemon (see [Configuration §4](docs/configuration.md#4-launchagent-macos-background-daemon)). On Apple Silicon build from source (`cargo build --release`) — the release job builds the Intel binary on the macOS Intel runner.
++
+ ---
+ 
+ ### ⚙️ Optional Systemd Background Service (Linux)
+diff --git a/src/net/netwatch.rs b/src/net/netwatch.rs
+index 761fa91..5760867 100644
+--- a/src/net/netwatch.rs
++++ b/src/net/netwatch.rs
+@@ -58,6 +58,8 @@ pub struct WatchGuard {
+     _win: Option<win::WinWatch>,
+     #[cfg(target_os = "linux")]
+     link: Option<tokio::process::Child>,
++    #[cfg(target_os = "macos")]
++    _mac: Option<nwi::MacWatch>,
+ }
+ 
+ impl Drop for WatchGuard {
+@@ -67,6 +69,8 @@ impl Drop for WatchGuard {
+         if let Some(mut child) = self.link.take() {
+             let _ = child.start_kill();
+         }
++        // The macOS poller is a tokio task; `MacWatch`'s Drop aborts it when
++        // the Option is dropped at the end of scope.
+     }
+ }
+ 
+@@ -83,6 +87,8 @@ where
+     let win = Some(win::register(tx.clone())?);
+     #[cfg(target_os = "linux")]
+     let link = Some(link::register(tx.clone())?);
++    #[cfg(target_os = "macos")]
++    let mac = Some(nwi::register(tx.clone())?);
+ 
+     let clock = tokio::spawn(watch_clock_jump(tx.clone()));
+ 
+@@ -93,6 +99,8 @@ where
+         _win: win,
+         #[cfg(target_os = "linux")]
+         link,
++        #[cfg(target_os = "macos")]
++        _mac: mac,
+     })
+ }
+ 
+@@ -159,6 +167,30 @@ fn is_clock_jump(wall: Duration, monotonic: Duration) -> bool {
+     wall > monotonic + CLOCK_JUMP_THRESHOLD
+ }
+ 
++/// Normalise `scutil --nwi` output into a stable fingerprint: every
++/// `address :` line (sorted, so interface reordering does not count) plus the
++/// active interface list after `Network interfaces:`. Only an actual address
++/// or interface-set change counts as an `InterfaceChanged`; reach-flag and
++/// cosmetic text differences are ignored.
++#[cfg(any(target_os = "macos", test))]
++fn nwi_fingerprint(output: &str) -> String {
++    let mut addrs: Vec<&str> = Vec::new();
++    for line in output.lines() {
++        let line = line.trim();
++        if line.starts_with("address :") {
++            addrs.push(line);
++        }
++    }
++    addrs.sort_unstable();
++    let mut fp = addrs.join("\n");
++    if let Some(rest) = output.split("Network interfaces:").nth(1) {
++        let ifaces: Vec<&str> = rest.split_whitespace().collect();
++        fp.push('#');
++        fp.push_str(&ifaces.join(" "));
++    }
++    fp
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -192,6 +224,56 @@ mod tests {
+         assert!(!is_clock_jump(secs(89), secs(30)));
+         assert!(is_clock_jump(secs(91), secs(30)));
+     }
++
++    /// Sample `scutil --nwi` output, trimmed to what the fingerprint reads.
++    const NWI_A: &str = "Network information\n\
++        \n\
++        IPv4 network interface information\n\
++        \tnetwork address : 192.168.1.161\n\
++        \taddress : 192.168.1.161\n\
++        \treach : 0x00000002 (Reachable)\n\
++        \n\
++        Network interfaces: en0 en1 utun5\n";
++
++    #[test]
++    fn nwi_fingerprint_is_stable_and_ignores_irrelevant_differences() {
++        // Identical input -> identical fingerprint.
++        assert_eq!(nwi_fingerprint(NWI_A), nwi_fingerprint(NWI_A));
++        // Reachability text and interface ordering do not count as a change:
++        // only the address set and the active interface list matter.
++        let reordered = "IPv4 network interface information\n\
++            \taddress : 192.168.1.161\n\
++            \treach : 0x00000001 (Not Reachable)\n\
++            \n\
++            Network interfaces: en0 en1 utun5\n";
++        assert_eq!(nwi_fingerprint(NWI_A), nwi_fingerprint(reordered));
++    }
++
++    #[test]
++    fn nwi_fingerprint_changes_on_roam_or_interface_set_change() {
++        // DHCP lease change: same interface, new address.
++        let new_addr = "IPv4 network interface information\n\
++            \taddress : 10.0.0.7\n\
++            \treach : 0x00000002 (Reachable)\n\
++            \n\
++            Network interfaces: en0 en1 utun5\n";
++        assert_ne!(nwi_fingerprint(NWI_A), nwi_fingerprint(new_addr));
++        // Interface set changes even when the address stays the same.
++        let new_iface = "IPv4 network interface information\n\
++            \taddress : 192.168.1.161\n\
++            \treach : 0x00000002 (Reachable)\n\
++            \n\
++            Network interfaces: en0 utun5\n";
++        assert_ne!(nwi_fingerprint(NWI_A), nwi_fingerprint(new_iface));
++        // Extra address (e.g. a VPN tunnel coming up) is a change.
++        let extra_addr = "IPv4 network interface information\n\
++            \taddress : 192.168.1.161\n\
++            \taddress : 10.8.0.2\n\
++            \treach : 0x00000002 (Reachable)\n\
++            \n\
++            Network interfaces: en0 en1 utun5\n";
++        assert_ne!(nwi_fingerprint(NWI_A), nwi_fingerprint(extra_addr));
++    }
+ }
+ 
+ #[cfg(target_os = "windows")]
+@@ -363,3 +445,73 @@ mod link {
+         Ok(child)
+     }
+ }
++
++/// macOS has no `ip monitor link` / `NotifyIpInterfaceChange` equivalent that
++/// does not pull in SystemConfiguration bindings. `scutil --nwi` prints the
++/// current network information (per-interface addresses and reachability plus
++/// the active interface list), so a cheap periodic poll + diff gives the same
++/// signal. Polling also covers a subtle thing the Linux watcher misses: a
++/// DHCP lease change that keeps the interface up but swaps its address.
++#[cfg(target_os = "macos")]
++mod nwi {
++    use super::{NetEvent, Result};
++    use std::time::Duration;
++
++    /// Poll cadence. `scutil --nwi` is a tiny CLI; 10 s is cheap and well
++    /// inside the debounce window so a roam still produces one event.
++    const POLL_INTERVAL: Duration = Duration::from_secs(10);
++
++    pub(super) struct MacWatch {
++        task: tokio::task::JoinHandle<()>,
++    }
++
++    impl Drop for MacWatch {
++        fn drop(&mut self) {
++            self.task.abort();
++        }
++    }
++
++    fn probe() -> Option<String> {
++        let out = std::process::Command::new("scutil")
++            .args(["--nwi"])
++            .output()
++            .ok()?;
++        if !out.status.success() {
++            return None;
++        }
++        Some(super::nwi_fingerprint(&String::from_utf8_lossy(
++            &out.stdout,
++        )))
++    }
++
++    pub(super) fn register(tx: tokio::sync::mpsc::UnboundedSender<NetEvent>) -> Result<MacWatch> {
++        let task = tokio::spawn(async move {
++            let mut last = probe();
++            tracing::info!(
++                "network watch: polling `scutil --nwi` every {:?} for interface changes",
++                POLL_INTERVAL
++            );
++            let mut ticker = tokio::time::interval(POLL_INTERVAL);
++            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++            ticker.tick().await; // the first tick is immediate
++            loop {
++                ticker.tick().await;
++                let now = probe();
++                if let (Some(prev), Some(cur)) = (last.as_deref(), now.as_deref()) {
++                    if prev != cur {
++                        tracing::info!(
++                            "network watch: scutil --nwi changed; emitting InterfaceChanged"
++                        );
++                        let _ = tx.send(NetEvent::InterfaceChanged);
++                        last = Some(cur.to_string());
++                    }
++                } else if last.is_none() {
++                    // First probe may have raced a transient scutil failure;
++                    // adopt whatever the next successful read returns.
++                    last = now;
++                }
++            }
++        });
++        Ok(MacWatch { task })
++    }
++}
+-- 
+2.55.0.windows.3
+
