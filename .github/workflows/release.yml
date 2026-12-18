@@ -73,3 +73,54 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: open-cisco-zta-*-windows-x86_64.zip
+
+  build-macos-tarball:
+    # Intel runner, same image the macOS CI test job uses (macos-latest is
+    # arm64 and the hosted arm64 pool has been cancelling jobs). One native
+    # x86_64 build; an arm64 build needs a locally-installed toolchain/cross
+    # toolchain and is left to the user (`cargo build --release` on the Mac).
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+
+      # vendored-openssl: the release tarball must be self-contained for a Mac
+      # that does not have brew's openssl. This is the same build the macOS
+      # test job already compiles on every push.
+      - name: Build macOS Release Binary
+        run: cargo build --release --locked --features vendored-openssl
+
+      - name: Package macOS Tarball
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          pkg="open-cisco-zta-v${ver}-macos-x86_64"
+          rm -rf "${pkg}"
+          mkdir -p "${pkg}/launchd" dist
+          cp target/release/open-cisco-zta "${pkg}/"
+          cp launchd/com.open-cisco-zta.agent.plist "${pkg}/launchd/"
+          cp README.md LICENSE "${pkg}/"
+          tar -czf "dist/${pkg}.tar.gz" "${pkg}"
+          cd dist
+          shasum -a 256 "${pkg}.tar.gz" > "${pkg}.sha256"
+          ls -lh
+
+      - name: Upload macOS Artifact
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/open-cisco-zta-v*-macos-x86_64.tar.gz
+            dist/open-cisco-zta-v*-macos-x86_64.sha256

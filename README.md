@@ -127,6 +127,9 @@ sudo install -m 755 open-cisco-zta /usr/local/bin/
 ### Windows Standalone (`.zip`)
 Download `open-cisco-zta-v0.1.0-windows-x86_64.zip`, extract `open-cisco-zta.exe`, and run directly in PowerShell.
 
+### macOS Standalone (`.tar.gz`, x86_64)
+Download `open-cisco-zta-v0.1.0-macos-x86_64.tar.gz`, extract `open-cisco-zta`, and run `open-cisco-zta run --proxy-only`. The tarball also carries the LaunchAgent template (`launchd/com.open-cisco-zta.agent.plist`) for running it as a login daemon (see [Configuration §4](docs/configuration.md#4-launchagent-macos-background-daemon)). On Apple Silicon build from source (`cargo build --release`) — the release job builds the Intel binary on the macOS Intel runner.
+
 ---
 
 ### ⚙️ Optional Systemd Background Service (Linux)

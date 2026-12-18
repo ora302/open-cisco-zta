@@ -58,6 +58,8 @@ pub struct WatchGuard {
     _win: Option<win::WinWatch>,
     #[cfg(target_os = "linux")]
     link: Option<tokio::process::Child>,
+    #[cfg(target_os = "macos")]
+    _mac: Option<nwi::MacWatch>,
 }
 
 impl Drop for WatchGuard {
@@ -67,6 +69,8 @@ impl Drop for WatchGuard {
         if let Some(mut child) = self.link.take() {
             let _ = child.start_kill();
         }
+        // The macOS poller is a tokio task; `MacWatch`'s Drop aborts it when
+        // the Option is dropped at the end of scope.
     }
 }
 
@@ -83,6 +87,8 @@ where
     let win = Some(win::register(tx.clone())?);
     #[cfg(target_os = "linux")]
     let link = Some(link::register(tx.clone())?);
+    #[cfg(target_os = "macos")]
+    let mac = Some(nwi::register(tx.clone())?);
 
     let clock = tokio::spawn(watch_clock_jump(tx.clone()));
 
@@ -93,6 +99,8 @@ where
         _win: win,
         #[cfg(target_os = "linux")]
         link,
+        #[cfg(target_os = "macos")]
+        _mac: mac,
     })
 }
 
@@ -159,6 +167,30 @@ fn is_clock_jump(wall: Duration, monotonic: Duration) -> bool {
     wall > monotonic + CLOCK_JUMP_THRESHOLD
 }
 
+/// Normalise `scutil --nwi` output into a stable fingerprint: every
+/// `address :` line (sorted, so interface reordering does not count) plus the
+/// active interface list after `Network interfaces:`. Only an actual address
+/// or interface-set change counts as an `InterfaceChanged`; reach-flag and
+/// cosmetic text differences are ignored.
+#[cfg(any(target_os = "macos", test))]
+fn nwi_fingerprint(output: &str) -> String {
+    let mut addrs: Vec<&str> = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.starts_with("address :") {
+            addrs.push(line);
+        }
+    }
+    addrs.sort_unstable();
+    let mut fp = addrs.join("\n");
+    if let Some(rest) = output.split("Network interfaces:").nth(1) {
+        let ifaces: Vec<&str> = rest.split_whitespace().collect();
+        fp.push('#');
+        fp.push_str(&ifaces.join(" "));
+    }
+    fp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +223,56 @@ mod tests {
         // Just under the threshold is still not a resume.
         assert!(!is_clock_jump(secs(89), secs(30)));
         assert!(is_clock_jump(secs(91), secs(30)));
+    }
+
+    /// Sample `scutil --nwi` output, trimmed to what the fingerprint reads.
+    const NWI_A: &str = "Network information\n\
+        \n\
+        IPv4 network interface information\n\
+        \tnetwork address : 192.168.1.161\n\
+        \taddress : 192.168.1.161\n\
+        \treach : 0x00000002 (Reachable)\n\
+        \n\
+        Network interfaces: en0 en1 utun5\n";
+
+    #[test]
+    fn nwi_fingerprint_is_stable_and_ignores_irrelevant_differences() {
+        // Identical input -> identical fingerprint.
+        assert_eq!(nwi_fingerprint(NWI_A), nwi_fingerprint(NWI_A));
+        // Reachability text and interface ordering do not count as a change:
+        // only the address set and the active interface list matter.
+        let reordered = "IPv4 network interface information\n\
+            \taddress : 192.168.1.161\n\
+            \treach : 0x00000001 (Not Reachable)\n\
+            \n\
+            Network interfaces: en0 en1 utun5\n";
+        assert_eq!(nwi_fingerprint(NWI_A), nwi_fingerprint(reordered));
+    }
+
+    #[test]
+    fn nwi_fingerprint_changes_on_roam_or_interface_set_change() {
+        // DHCP lease change: same interface, new address.
+        let new_addr = "IPv4 network interface information\n\
+            \taddress : 10.0.0.7\n\
+            \treach : 0x00000002 (Reachable)\n\
+            \n\
+            Network interfaces: en0 en1 utun5\n";
+        assert_ne!(nwi_fingerprint(NWI_A), nwi_fingerprint(new_addr));
+        // Interface set changes even when the address stays the same.
+        let new_iface = "IPv4 network interface information\n\
+            \taddress : 192.168.1.161\n\
+            \treach : 0x00000002 (Reachable)\n\
+            \n\
+            Network interfaces: en0 utun5\n";
+        assert_ne!(nwi_fingerprint(NWI_A), nwi_fingerprint(new_iface));
+        // Extra address (e.g. a VPN tunnel coming up) is a change.
+        let extra_addr = "IPv4 network interface information\n\
+            \taddress : 192.168.1.161\n\
+            \taddress : 10.8.0.2\n\
+            \treach : 0x00000002 (Reachable)\n\
+            \n\
+            Network interfaces: en0 en1 utun5\n";
+        assert_ne!(nwi_fingerprint(NWI_A), nwi_fingerprint(extra_addr));
     }
 }
 
@@ -361,5 +443,75 @@ mod link {
 
         tracing::info!("network watch: subscribed to `ip monitor link`");
         Ok(child)
+    }
+}
+
+/// macOS has no `ip monitor link` / `NotifyIpInterfaceChange` equivalent that
+/// does not pull in SystemConfiguration bindings. `scutil --nwi` prints the
+/// current network information (per-interface addresses and reachability plus
+/// the active interface list), so a cheap periodic poll + diff gives the same
+/// signal. Polling also covers a subtle thing the Linux watcher misses: a
+/// DHCP lease change that keeps the interface up but swaps its address.
+#[cfg(target_os = "macos")]
+mod nwi {
+    use super::{NetEvent, Result};
+    use std::time::Duration;
+
+    /// Poll cadence. `scutil --nwi` is a tiny CLI; 10 s is cheap and well
+    /// inside the debounce window so a roam still produces one event.
+    const POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+    pub(super) struct MacWatch {
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MacWatch {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn probe() -> Option<String> {
+        let out = std::process::Command::new("scutil")
+            .args(["--nwi"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(super::nwi_fingerprint(&String::from_utf8_lossy(
+            &out.stdout,
+        )))
+    }
+
+    pub(super) fn register(tx: tokio::sync::mpsc::UnboundedSender<NetEvent>) -> Result<MacWatch> {
+        let task = tokio::spawn(async move {
+            let mut last = probe();
+            tracing::info!(
+                "network watch: polling `scutil --nwi` every {:?} for interface changes",
+                POLL_INTERVAL
+            );
+            let mut ticker = tokio::time::interval(POLL_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // the first tick is immediate
+            loop {
+                ticker.tick().await;
+                let now = probe();
+                if let (Some(prev), Some(cur)) = (last.as_deref(), now.as_deref()) {
+                    if prev != cur {
+                        tracing::info!(
+                            "network watch: scutil --nwi changed; emitting InterfaceChanged"
+                        );
+                        let _ = tx.send(NetEvent::InterfaceChanged);
+                        last = Some(cur.to_string());
+                    }
+                } else if last.is_none() {
+                    // First probe may have raced a transient scutil failure;
+                    // adopt whatever the next successful read returns.
+                    last = now;
+                }
+            }
+        });
+        Ok(MacWatch { task })
     }
 }
