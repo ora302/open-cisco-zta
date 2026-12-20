@@ -800,7 +800,8 @@ impl Http2MuxTransport {
         let use_store_identity = false;
 
         let server_policy = self.server_policy.clone();
-        let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt);
+        let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt)
+            .with_server_policy(self.server_policy.clone());
         // The remote identity has no local private key: an OpenSSL connector
         // built from `client_key.pem` would fail before the remote branch runs.
         let remote_identity = crate::crypto::remote_sign::get().is_some();

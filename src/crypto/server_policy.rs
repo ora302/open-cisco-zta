@@ -42,7 +42,30 @@ impl ServerCertPolicy {
         Self::default()
     }
 
-    fn check_leaf(&self, leaf_der: &[u8]) -> Result<()> {
+    /// Extract the policy a proxy applies to server certificates from the
+    /// pushed `ztnaConfig`. Every TLS backend must build its policy through
+    /// this single function so `certMatchPolicy` / `trusted_cert_pins` cannot
+    /// mean different things on different identity paths.
+    pub fn from_ztna_config(cfg: &crate::config::schema::ZtnaConfig) -> Self {
+        let dn_rules = cfg
+            .cert_match_policy
+            .as_ref()
+            .map(|p| {
+                p.rules
+                    .iter()
+                    .map(|r| (r.attribute.clone(), r.value.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self {
+            dn_rules,
+            spki_pins: cfg.trusted_cert_pins.clone(),
+        }
+    }
+
+    /// Apply the policy to one leaf certificate. Callers must already have
+    /// completed ordinary chain + hostname validation; this only adds checks.
+    pub(crate) fn check_leaf(&self, leaf_der: &[u8]) -> Result<()> {
         if !self.dn_rules.is_empty() {
             let subject = subject_dn_string(leaf_der)?;
             for (attr, want) in &self.dn_rules {
@@ -331,5 +354,37 @@ mod tests {
     fn empty_policy_is_a_noop() {
         assert!(ServerCertPolicy::none().check_leaf(&self_signed("x")).is_ok());
         assert!(ServerCertPolicy::none().is_empty());
+    }
+
+    #[test]
+    fn policy_is_built_from_the_pushed_ztna_config() {
+        let cfg: crate::config::schema::ZtnaConfig = serde_json::from_value(serde_json::json!({
+            "cert_match_policy": {
+                "rules": [
+                    {"attribute": "CN", "value": "ztna-"},
+                    {"attribute": "O", "value": "Cisco Systems"}
+                ]
+            },
+            "trusted_cert_pins": ["pin-one", "pin-two"]
+        }))
+        .unwrap();
+        let policy = ServerCertPolicy::from_ztna_config(&cfg);
+        assert_eq!(
+            policy.dn_rules,
+            vec![
+                ("CN".to_string(), "ztna-".to_string()),
+                ("O".to_string(), "Cisco Systems".to_string())
+            ]
+        );
+        assert_eq!(
+            policy.spki_pins,
+            vec!["pin-one".to_string(), "pin-two".to_string()]
+        );
+        assert!(!policy.is_empty());
+
+        let empty = ServerCertPolicy::from_ztna_config(
+            &serde_json::from_value(serde_json::json!({})).unwrap(),
+        );
+        assert!(empty.is_empty());
     }
 }

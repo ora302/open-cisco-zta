@@ -42,6 +42,22 @@ impl ConfigSync {
         let enrollment = self.config_mgr.load_enrollment()
             .context("Failed to load enrollment state for ConfigSync")?;
 
+        // A 304/200 sync response comes from the same proxy fleet as the data
+        // plane, so the policy pushed for that fleet applies here too. During
+        // first-time bootstrap there is no cached config yet; the policy is
+        // empty then and the next sync picks it up from the cached file.
+        let server_policy = match self.config_mgr.load_ztna_config() {
+            Ok(cfg) => crate::crypto::server_policy::ServerCertPolicy::from_ztna_config(&cfg),
+            Err(_) => crate::crypto::server_policy::ServerCertPolicy::none(),
+        };
+        if !server_policy.is_empty() {
+            tracing::info!(
+                "ConfigSync server certificate policy: {} DN rule(s), {} pin(s)",
+                server_policy.dn_rules.len(),
+                server_policy.spki_pins.len()
+            );
+        }
+
         // `cert_source = "remote"`: ConfigSync uses the same delegated
         // CertificateVerify signature as the data plane. `run` usually
         // initializes this already; `sync` as a standalone command does not.
@@ -76,7 +92,8 @@ impl ConfigSync {
         #[cfg(not(target_os = "windows"))]
         let use_store_identity = false;
 
-        let tls_cfg = TlsConfig::for_http1(cert_opt, key_opt);
+        let tls_cfg =
+            TlsConfig::for_http1(cert_opt, key_opt).with_server_policy(server_policy.clone());
         // `cert_source = "remote"` has no local private key, so skip the
         // OpenSSL connector and let the rustls remote signer handle TLS.
         let remote_identity = crate::crypto::remote_sign::get().is_some();
@@ -138,11 +155,12 @@ impl ConfigSync {
                     tracing::info!(
                         "Using remote (SSH-delegated) TPM identity for ConfigSync mTLS"
                     );
-                    let s = crate::crypto::remote_sign::connect(
+                    let s = crate::crypto::remote_sign::connect_with_policy(
                         &sync_host,
                         tcp,
                         b"http/1.1",
                         remote_cfg,
+                        &server_policy,
                     )
                     .await?;
                     Box::pin(s)
@@ -164,10 +182,11 @@ impl ConfigSync {
                     tracing::info!(
                         "Using Windows certificate-store (TPM) identity via rustls + CNG signer for ConfigSync mTLS"
                     );
-                    let s = crate::crypto::rustls_cng::connect(
+                    let s = crate::crypto::rustls_cng::connect_with_policy(
                         &sync_host,
                         tcp,
                         b"http/1.1",
+                        &server_policy,
                     )
                     .await?;
                     Box::pin(s)

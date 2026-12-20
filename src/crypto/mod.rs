@@ -20,7 +20,7 @@ use anyhow::bail;
 use foreign_types::ForeignType;
 #[cfg(target_os = "linux")]
 use openssl::pkey::{PKey, Private};
-use openssl::ssl::{SslConnector, SslFiletype, SslMethod};
+use openssl::ssl::{SslConnector, SslFiletype, SslMethod, SslVerifyMode};
 #[cfg(target_os = "linux")]
 use openssl::ssl::SslConnectorBuilder;
 #[cfg(target_os = "linux")]
@@ -80,6 +80,9 @@ pub struct TlsConfig {
     pub cert_path: Option<std::path::PathBuf>,
     pub key_path: Option<std::path::PathBuf>,
     pub alpn_protocols: Vec<u8>,
+    /// Additive server-certificate policy from `ztnaConfig`
+    /// (`certMatchPolicy` + `trusted_cert_pins`). Empty means plain WebPKI.
+    pub server_policy: crate::crypto::server_policy::ServerCertPolicy,
 }
 
 impl TlsConfig {
@@ -88,6 +91,7 @@ impl TlsConfig {
             cert_path: cert_path.map(|p| p.to_path_buf()),
             key_path: key_path.map(|p| p.to_path_buf()),
             alpn_protocols: b"\x02h2".to_vec(),
+            server_policy: crate::crypto::server_policy::ServerCertPolicy::none(),
         }
     }
 
@@ -96,7 +100,18 @@ impl TlsConfig {
             cert_path: cert_path.map(|p| p.to_path_buf()),
             key_path: key_path.map(|p| p.to_path_buf()),
             alpn_protocols: b"\x08http/1.1".to_vec(),
+            server_policy: crate::crypto::server_policy::ServerCertPolicy::none(),
         }
+    }
+
+    /// Attach the proxy's additive server-certificate policy. Used by every
+    /// caller that terminates TLS through the OpenSSL backend.
+    pub fn with_server_policy(
+        mut self,
+        policy: crate::crypto::server_policy::ServerCertPolicy,
+    ) -> Self {
+        self.server_policy = policy;
+        self
     }
 }
 
@@ -455,6 +470,10 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls_client())
         .context("Failed to create OpenSSL SslConnector builder")?;
 
+    if !config.server_policy.is_empty() {
+        install_server_cert_policy(&mut builder, &config.server_policy);
+    }
+
     // Enable TLS 1.2 and TLS 1.3
     builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
     builder.set_max_proto_version(Some(openssl::ssl::SslVersion::TLS1_3))?;
@@ -628,6 +647,60 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
     }
 
     Ok(builder.build())
+}
+
+/// Install the additive `certMatchPolicy` / `trusted_cert_pins` check on an
+/// OpenSSL connector builder. OpenSSL performs chain + hostname validation
+/// first (`preverify_ok`); only a successful result reaches the leaf policy.
+/// This is the OpenSSL twin of `server_policy::PolicyVerifier` on rustls.
+///
+/// Kept as a free function so the handshake tests can add their own test root
+/// to the builder and exercise the exact callback `create_ssl_connector` uses.
+fn install_server_cert_policy(
+    builder: &mut openssl::ssl::SslConnectorBuilder,
+    policy: &crate::crypto::server_policy::ServerCertPolicy,
+) {
+    let policy = policy.clone();
+    tracing::info!(
+        "Server certificate policy active on OpenSSL backend: {} DN rule(s), {} pin(s)",
+        policy.dn_rules.len(),
+        policy.spki_pins.len()
+    );
+    builder.set_verify_callback(
+        SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+        move |preverify_ok, ctx| {
+            if !preverify_ok {
+                return false;
+            }
+            // The callback runs once per chain element; the policy applies to
+            // the end-entity certificate (depth 0) only.
+            if ctx.error_depth() != 0 {
+                return true;
+            }
+            let Some(leaf) = ctx.current_cert() else {
+                tracing::warn!(
+                    "OpenSSL server-certificate policy: no leaf certificate to inspect"
+                );
+                return false;
+            };
+            let der = match leaf.to_der() {
+                Ok(der) => der,
+                Err(e) => {
+                    tracing::warn!(
+                        "OpenSSL server-certificate policy: cannot encode leaf certificate: {e}"
+                    );
+                    return false;
+                }
+            };
+            match policy.check_leaf(&der) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("Rejecting TLS server certificate: {e:#}");
+                    false
+                }
+            }
+        },
+    );
 }
 
 pub fn inspect_certificate(cert_path: &Path) -> Result<CertInfo> {
@@ -821,5 +894,138 @@ mod tests {
         let pem = x.to_pem().unwrap();
         assert_eq!(cert_pem_to_der(&pem).unwrap(), der);
         let _ = PKey::from_rsa(Rsa::generate(512).unwrap()).unwrap();
+    }
+
+    /// Self-signed server identity for the callback tests, with CN and SAN
+    /// `localhost`, plus its SPKI pin.
+    fn test_identity(
+        cn: &str,
+    ) -> (
+        openssl::x509::X509,
+        openssl::pkey::PKey<openssl::pkey::Private>,
+        String,
+    ) {
+        use rcgen::{CertificateParams, DnType, DnValue, KeyPair, SanType};
+
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, DnValue::Utf8String(cn.to_string()));
+        params.subject_alt_names.push(SanType::DnsName(
+            "localhost".to_string().try_into().unwrap(),
+        ));
+        let cert = params.self_signed(&key).unwrap();
+        let pin = crate::crypto::server_policy::spki_sha256_b64(cert.der()).unwrap();
+        let x509 = openssl::x509::X509::from_der(cert.der()).unwrap();
+        let pkey =
+            openssl::pkey::PKey::private_key_from_pem(key.serialize_pem().as_bytes()).unwrap();
+        (x509, pkey, pin)
+    }
+
+    /// Run one real TLS handshake against a server presenting `identity`.
+    /// The client trusts the leaf as its root, uses the production
+    /// `install_server_cert_policy` callback when `policy` is non-empty and
+    /// then probes the connection: the server reads one byte and echoes it
+    /// back, so the probe succeeds only after a completed handshake.
+    fn handshake_with_policy(
+        server_name: &str,
+        identity: &(
+            openssl::x509::X509,
+            openssl::pkey::PKey<openssl::pkey::Private>,
+            String,
+        ),
+        policy: &crate::crypto::server_policy::ServerCertPolicy,
+    ) -> std::result::Result<(), String> {
+        use openssl::ssl::{SslAcceptor, SslConnector, SslMethod};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let (cert, key, _pin) = identity.clone();
+        let mut acceptor_builder = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        acceptor_builder.set_private_key(&key).unwrap();
+        acceptor_builder.set_certificate(&cert).unwrap();
+        acceptor_builder.check_private_key().unwrap();
+        let acceptor = acceptor_builder.build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(mut ssl) = acceptor.accept(stream) else {
+                return;
+            };
+            let mut byte = [0u8; 1];
+            if ssl.read_exact(&mut byte).is_ok() {
+                let _ = ssl.write_all(&byte);
+            }
+        });
+
+        let mut client_builder = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        if !policy.is_empty() {
+            install_server_cert_policy(&mut client_builder, policy);
+        }
+        client_builder.cert_store_mut().add_cert(cert).unwrap();
+        let connector = client_builder.build();
+        let tcp = TcpStream::connect(addr).map_err(|e| format!("{e:?}"))?;
+        let probe = (|| -> std::result::Result<(), String> {
+            let ssl = connector
+                .configure()
+                .map_err(|e| format!("{e:?}"))?
+                .into_ssl(server_name)
+                .map_err(|e| format!("{e:?}"))?;
+            let mut ssl = ssl.connect(tcp).map_err(|e| format!("{e:?}"))?;
+            ssl.write_all(b"x").map_err(|e| format!("{e:?}"))?;
+            let mut echoed = [0u8; 1];
+            ssl.read_exact(&mut echoed).map_err(|e| format!("{e:?}"))?;
+            Ok(())
+        })();
+        if probe.is_ok() {
+            let _ = server.join();
+        }
+        probe
+    }
+
+    #[test]
+    fn openssl_backend_enforces_dn_rules_and_spki_pins_after_pki() {
+        use crate::crypto::server_policy::ServerCertPolicy;
+
+        let identity = test_identity("ztna-proxy-test");
+
+        let matching = ServerCertPolicy {
+            dn_rules: vec![("CN".into(), "ztna-".into())],
+            spki_pins: vec![identity.2.clone()],
+        };
+        assert!(
+            handshake_with_policy("localhost", &identity, &matching).is_ok(),
+            "matching policy must be admitted"
+        );
+
+        let wrong_dn = ServerCertPolicy {
+            dn_rules: vec![("CN".into(), "other-tenant".into())],
+            spki_pins: vec![identity.2.clone()],
+        };
+        assert!(
+            handshake_with_policy("localhost", &identity, &wrong_dn).is_err(),
+            "wrong DN rule must be rejected"
+        );
+
+        let wrong_pin = ServerCertPolicy {
+            dn_rules: vec![("CN".into(), "ztna-".into())],
+            spki_pins: vec!["not-the-configured-pin".into()],
+        };
+        assert!(
+            handshake_with_policy("localhost", &identity, &wrong_pin).is_err(),
+            "wrong SPKI pin must be rejected"
+        );
+
+        // Ordinary hostname validation still runs first: a matching DN rule
+        // must not admit a certificate issued for a different name.
+        assert!(
+            handshake_with_policy("wrong.example", &identity, &matching).is_err(),
+            "hostname mismatch must be rejected before the policy"
+        );
     }
 }

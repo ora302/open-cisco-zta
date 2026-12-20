@@ -304,31 +304,15 @@ pub(crate) async fn cmd_run(
     // certMatchPolicy + trusted_cert_pins. Both are additive to WebPKI
     // validation: a valid chain for the *wrong* tenant is still rejected by the
     // DN rules, and a compromised cert with the right CN is caught by the pin.
-    let server_policy = {
-        let dn_rules = ztna_config
-            .cert_match_policy
-            .as_ref()
-            .map(|p| {
-                p.rules
-                    .iter()
-                    .map(|r| (r.attribute.clone(), r.value.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let spki_pins = ztna_config.trusted_cert_pins.clone();
-        let policy = open_cisco_zta::crypto::server_policy::ServerCertPolicy {
-            dn_rules,
-            spki_pins,
-        };
-        if !policy.is_empty() {
-            tracing::info!(
-                "Server certificate policy: {} DN rule(s), {} pin(s) from ztnaConfig",
-                policy.dn_rules.len(),
-                policy.spki_pins.len()
-            );
-        }
-        policy
-    };
+    let server_policy =
+        open_cisco_zta::crypto::server_policy::ServerCertPolicy::from_ztna_config(&ztna_config);
+    if !server_policy.is_empty() {
+        tracing::info!(
+            "Server certificate policy: {} DN rule(s), {} pin(s) from ztnaConfig",
+            server_policy.dn_rules.len(),
+            server_policy.spki_pins.len()
+        );
+    }
     let cert_path_for_mux = cert_path.clone();
     let key_path_for_mux = key_path.clone();
     let policy_for_mux = server_policy.clone();

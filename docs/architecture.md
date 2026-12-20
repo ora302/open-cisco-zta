@@ -186,7 +186,7 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
 - On Windows (where statically linked `vendored-openssl` has no default trust store), loads trusted root certificates from the Windows system certificate stores (`ROOT` for `CurrentUser` and `LocalMachine` via `schannel`).
 - Automatically loads client certificate chains and P-256 private keys from the configuration directory.
 - Inspects client certificates to verify expiration dates, issuer CAs, and Subject Alternative Names (`SAN URIs`).
-- **Server-certificate policy (`server_policy.rs`).** `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI) are enforced by wrapping the rustls `WebPkiServerVerifier`, never replacing it: full chain + hostname validation runs first, so a matching DN or a pin can only reject, never admit. On the Windows-store identity path the same policy is applied through `connect_with_policy`, so both TLS backends agree. Subject DNs are parsed with escaping-aware helpers — `O=Cisco Systems, Inc.` contains a comma and must not be split on it.
+- **Server-certificate policy (`server_policy.rs`).** `ServerCertPolicy::from_ztna_config` is the single extractor for `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI). The checks are additive to normal PKI validation on every data-plane and ConfigSync backend: rustls wraps the `WebPkiServerVerifier` with `PolicyVerifier` (CNG and remote-sign paths), and the OpenSSL/PEM connector installs the same leaf check via `set_verify_callback`, which runs only when OpenSSL's own chain + hostname verification already returned `preverify_ok`. A matching DN or pin can therefore only reject, never admit. The policy snapshot is taken when a mux transport is built (data-plane startup) or when `sync_once` starts (ConfigSync); a config push that changes the policy is picked up by the next ConfigSync run and takes full effect on the data plane after a mux rebuild/process restart. Subject DNs are parsed with escaping-aware helpers — `O=Cisco Systems, Inc.` contains a comma and must not be split on it.
 
 ### 2.4 Remote mTLS Identity (`remote_sign.rs`)
 
@@ -261,7 +261,8 @@ All corporate traffic is multiplexed across an mTLS HTTP/2 connection to the ass
   - **Zero-Latency Sleep & Network Change Detection:** Before reusing a cached HTTP/2 connection, `Http2MuxTransport` performs a non-blocking pre-flight viability check (`CachedH2Client::check_viability`):
     1. **Route Source-IP Verification:** Queries the OS routing table via an unbound UDP socket (`connect` + `local_addr`, zero wire packets) to verify that the local source IP used to reach the proxy matches the cached TCP socket's local IP (instantly catching Wi-Fi DHCP lease changes or interface roaming).
     2. **Wall-Clock `PONG` Age Check:** Compares `SystemTime::now()` against the timestamp of the last received HTTP/2 `PONG` (`H2_MAX_PONG_AGE = 75s`), immediately catching system suspend/resume (`s2idle`/`S3`) where `CLOCK_MONOTONIC` (`tokio::time::Instant`) was frozen while the remote proxy or NAT dropped the connection.
-  - **Bounded Handshake & Stream Timeouts with Driver Abort:** Outer TCP/mTLS/HTTP/2 handshakes (`15s`) and `CONNECT` / `CONNECT-UDP` response headers (`10s`) are strictly bounded across up to 3 attempts (`H2_MAX_CONNECT_ATTEMPTS = 3`). Transient upstream ZTA Connector gateway failures (`502 Bad Gateway`, `503 Service Unavailable`, `504 Gateway Timeout`) are automatically retried on a fresh HTTP/2 stream without tearing down the healthy outer mTLS connection. When a connection is invalidated (by pre-flight check, `PING` timeout, or transport `CONNECT` error/timeout), dropping `CachedH2Client` immediately aborts the background `h2` driver task, closing the underlying OS TCP socket and waking any other in-flight streams so they can retry on the new connection generation.
+  - **Bounded Handshake & Stream Timeouts with Driver Abort:** Outer TCP/mTLS/HTTP/2 handshakes are bounded at `15s`. `CONNECT` / `CONNECT-UDP` response headers use a per-attempt timeout: `12s` on the first attempt, `30s` on intermediate retries and `90s` on the final attempt. IO errors, stream resets and transient upstream ZTA Connector gateway failures (`502 Bad Gateway`, `503 Service Unavailable`, `504 Gateway Timeout`) share a 3-attempt error budget (`H2_MAX_CONNECT_ATTEMPTS = 3`) and are retried on a fresh HTTP/2 stream; `RST_STREAM` does not invalidate the shared connection. When a connection is invalidated (by pre-flight check, `PING` timeout, or transport error/timeout), dropping `CachedH2Client` immediately aborts the background `h2` driver task, closing the underlying OS TCP socket and waking any other in-flight streams so they can retry on the new connection generation.
+  - **407 Is a Retry Hint, Not a Verdict (`open_h2_stream` / `persist_through_407`):** A `407 Proxy Authentication Required` first gets five free fast retries (120/240/480/960/960 ms) with the *same* credential, then a slow phase that retries the same request every `5s` for `180s` (`ZTA_407_SLOW_SECS`, `0` disables). These retries are independent of the 3-attempt IO/gateway budget. Only after the slow window closes does the client invalidate/record the challenge, feed `auto_reauth`, and optionally hold the request up to `ZTA_REPLAY_HOLD_SECS` (default `300s`) for a refreshed token. A `403` carries structured `block_alert` data and is cached for `60s` by `verdict_cache`; `200 OK` clears that cached verdict. Both slow-phase and normal CONNECT sends pass `end_of_stream=false` — a CONNECT with `END_STREAM` on its HEADERS is rejected by the proxy as `400 Bad Request`.
   - **Degraded ZTA Connector Stream Replay (`relay_bidirectional_with_retry`):** When an on-premises ZTA Connector in a load-balanced Connector Group accepts an HTTP/2 `CONNECT` stream (`200 OK`) but subsequently closes the stream with 0 bytes (`EOF`) or blackholes the initial client handshake payload (e.g., TLS ClientHello, HTTP request, or database pre-login) without returning a single server response byte within `2.5s` (`FIRST_RESPONSE_TIMEOUT`), `Http2MuxTransport::relay_tcp_stream` transparently opens a fresh HTTP/2 stream (up to 3 retries) and replays the buffered initial client bytes (`<= 16 KiB`) so applications never see premature connection resets or pre-login failures.
   - Because `netstack-smoltcp` terminates OS-level TCP keep-alive probes locally on the TUN interface, individual `H2TunnelStream` instances (`Stream ID > 0`) emit a 0-byte HTTP/2 `DATA` frame every 28 seconds when idle (`STREAM_KEEPALIVE_INTERVAL`). This resets the Cisco ZPC Envoy proxy's per-stream `stream_idle_timeout` without injecting payload bytes into the application TCP stream (critical for long-lived idle TCP sessions such as database connections or SSH).
   - Tunnel relaying (`relay_bidirectional`) bounds half-close drain to 5 seconds (`HALF_CLOSE_TIMEOUT`) so that local sockets left in `CLOSE-WAIT` do not hang `netstack-smoltcp` shutdown or leak HTTP/2 streams.
@@ -332,6 +333,16 @@ rather than stripping `=`, which would corrupt the final quantum. Alerts are
 de-duplicated by `(category, code)` with a `count` and `MAX_ALERTS = 32`
 least-recently-seen eviction, and `status` lists them.
 
+### 4.1c Proxy Session, Auth Caches & Native Posture (`proxy_auth.rs`, `token_cache.rs`, `proxy_cookies.rs`, `verdict_cache.rs`, `keepalive.rs`, `posture_*.rs`)
+
+The Windows/macOS reliability work added a state layer around the data plane. It is process-global (`OnceLock`) and persisted as flat files under the config directory, because `reauth` runs as a separate CLI process while the daemon keeps its own memory:
+
+- **Credentials.** `proxy_auth` stores the SSO-issued proxy token (`proxy_auth_token`), parses the `407` challenge (`scope`, `resource`, `tokenurl`, `authorizeurl`) and exchanges a one-shot authorization code over mTLS. `token_cache` keeps per-`(scope, resource)` entries in `proxy_auth_cache.json`; the scope is `sse-zta-sso-reauth`, the resource is the CONNECT authority, entries expire 60 s early, and `reload_from_disk` lets a long-running daemon observe a token written by `reauth`. A token only counts as refreshed when its `iat` is newer, not merely different.
+- **Cookies and verdicts.** `proxy_cookies` captures `Set-Cookie` per headend (`proxy_cookies.json`, 45 min default TTL, 24 h cap) and echoes it on later CONNECTs so the `posture-cookie` session stays attached. `verdict_cache` remembers authored refusals such as `403` by authority for `60s` (`ZTA_BLOCK_VERDICT_TTL_SECS`, `0` disables) and any `200 OK` clears the entry. Transport failures, `407` and gateway `5xx` are never cached as verdicts.
+- **Zero-touch re-auth.** `control/auto_reauth.rs` is a supervisor state machine: one browser attempt per 407 flow, failure backoff 5/10/20/30 min, and `ZTA_AUTO_REAUTH=0` disables it. Proactive refresh prefers the session clock (`time-of-authn` + 24 h, computed by `time_until_session_end`) and falls back to the token's `exp` (`time_until_expiry`), minus `ZTA_REAUTH_MARGIN_MINS` (default 5 min). A Windows LocalSystem service runs in session 0 with no desktop, so the child `reauth` is launched into the logged-on user's session with `WTSQueryUserToken` + `CreateProcessAsUserW`; macOS LaunchAgent and Linux proxy-only spawn it directly. `proxy_reauth_gave_up.txt` records an exhausted flow across restarts.
+- **Session keepalive.** `keepalive.rs` opens a lightweight CONNECT through the `MuxSet` every `600s` (`ZTA_KEEPALIVE_SECS`) using rotating candidate authorities (up to `MAX_PROBES_PER_TICK = 4` per tick), because the proxy treats a device as offline after roughly 15 minutes without a refreshed posture-cookie. This is separate from the HTTP/2 PING keepalive and the per-stream 28 s DATA keepalive.
+- **Native posture.** `posture_inventory.rs` collects real host facts (OS build, machine GUID, firewall/encryption state, TPM, security agents, screen lock, `.NET` runtimes); `posture_payload.rs` builds Duo `HealthCheckData`; `posture_report.rs` signs it with the registered device key and POSTs every `320s` (`ZTA_POSTURE_INTERVAL_SECS`, minimum `310`), retrying transient `400 INVALID_BASE64_PAYLOAD` replication lag. `posture_health.rs` marks posture stale after 2 failures / 660 s and provides retry backoff. This path is distinct from the `plugins/acidex.rs` `x-acidex-*` profile metadata attached to every flow.
+
 ### 4.2 Local SOCKS5h Proxy Server (`socks5.rs`)
 
 For unprivileged environments (Windows and non-root Linux):
@@ -345,9 +356,9 @@ For unprivileged environments (Windows and non-root Linux):
 ### 4.3 Routing & Policy Matching Engine (`router.rs`)
 
 The `RouteMatcher` performs deterministic routing checks:
-- **CIDR Rules:** Uses an in-memory prefix tree of corporate subnets (`ipnet::IpNet`).
-- **Domain Rules:** Matches FQDNs with support for wildcard prefixes (e.g., `*.corp.domain.com`).
-- **Exclusion Rules:** Evaluates exclusion exceptions (such as `*.sse.cisco.com` or specific public subnets) to prevent routing loops.
+- **CIDR Rules:** Linearly scans `Vec<IpNet>` include/exclude lists (no prefix tree); exclusion wins over inclusion.
+- **Domain Rules:** Matches FQDNs with support for wildcard suffixes (e.g., `*.corp.domain.com`); exclusion wins over inclusion.
+- **Live updates:** `update_from_resource_configs` builds a fresh matcher and publishes it through an `Arc<RwLock<Option<Arc<RouteMatcher>>>>` overlay, so DNS, SOCKS5 and TUN readers observe policy changes atomically without rebuilding their state.
 
 ---
 
@@ -409,6 +420,7 @@ open-cisco-zta/
 │   └── enrollment.md         # Enrollment lifecycle & authentication protocol
 ├── packaging/                # Package templates (.deb, .rpm, Arch PKGBUILD, Windows PowerShell helpers)
 ├── scripts/                  # Build and release automation scripts
+├── patches/windows/          # Incremental patch series + replay.sh on top of upstream v0.2.4
 ├── launchd/                  # macOS LaunchAgent plist template (user-session proxy daemon)
 ├── systemd/                  # Background systemd service unit template
 ├── src/
@@ -427,34 +439,51 @@ open-cisco-zta/
 │   │   ├── mod.rs            # ConfigManager (cross-platform path resolution)
 │   │   └── schema.rs         # EnrollmentState, ZtnaConfig, ResourceConfig
 │   ├── control/              # Control plane operations
+│   │   ├── auto_reauth.rs    # Zero-touch re-auth supervisor; Windows session-0 -> user-session hand-off
 │   │   ├── browser.rs        # Browser detection/launch and SSO token capture
 │   │   ├── cdp.rs            # Built-in DevTools Protocol WebSocket client
 │   │   ├── enroll.rs         # Bootstrap, device registration, and DHA posture
 │   │   ├── cert_install.rs   # Backup + import a renewed pair into LocalMachine\MY
+│   │   ├── import_official.rs # Import official enrollment/config, mark cert_source=windows-store
 │   │   ├── renewal.rs        # Expiry watch, ACME renewal, install, backoff state
 │   │   ├── sync.rs           # ConfigSync client with ETag validation
 │   │   ├── system_check.rs   # Pre-flight privilege and daemon conflict checks
 │   │   └── update_check.rs   # Background release check & caching
 │   ├── crypto/               # Cryptography and ACME client
 │   │   ├── acme.rs           # RFC 8555 client with ZtnaUriList & ztna-jwt
-│   │   ├── dpop.rs           # RFC 9449 DPoP proof generator (ES256)
-│   │   ├── server_policy.rs  # certMatchPolicy DN rules + SPKI pinning verifier
-│   │   └── mod.rs            # OpenSSL mTLS engine & certificate inspection
+│   │   ├── cng_sign.rs       # Windows CNG ECDSA signing / key export (cfg windows)
+│   │   ├── dpop.rs           # RFC 9449 DPoP proof generator (ES256, Local or CNG backend)
+│   │   ├── keychain.rs       # macOS Keychain identity storage (cfg macos)
+│   │   ├── remote_sign.rs    # SSH-delegated CNG CertificateVerify for cert_source=remote
+│   │   ├── rustls_cng.rs     # Windows cert-store mTLS: rustls + in-place CNG signer
+│   │   ├── schannel_identity.rs # Locate ZTNA cert / CNG key in Windows store
+│   │   ├── server_policy.rs  # certMatchPolicy DN rules + SPKI pinning, shared by OpenSSL and rustls
+│   │   ├── tpm_sign.rs       # Duo TPM key blobs and signing (cfg windows)
+│   │   └── mod.rs            # OpenSSL mTLS engine, TlsConfig, certificate inspection
 │   ├── dataplane/            # Data plane tunneling and routing
 │   │   ├── block_alert.rs    # 403 policy-alert parsing (alert_category / alert_code)
 │   │   ├── captive_portal.rs # connecttest.txt probes; pauses interception behind a portal
 │   │   ├── flowlog.rs        # JSONL flow log + process attribution + verdict counters
+│   │   ├── keepalive.rs      # Periodic lightweight CONNECT to refresh posture-cookie session
 │   │   ├── masque.rs         # RFC 9297/9298 MASQUE DATAGRAM capsules & QUIC varint codec (H2UdpStream)
 │   │   ├── mux.rs            # Http2MuxTransport (h2 connection pool, CONNECT, CONNECT-UDP failover)
+│   │   ├── posture_inventory.rs # Local host/security inventory for native posture reports
+│   │   ├── posture_payload.rs   # Duo HealthCheckData payload construction
+│   │   ├── posture_report.rs    # Signed periodic posture attestation POST (320s default)
 │   │   ├── posture_health.rs # Posture freshness, stale detection and retry back-off
+│   │   ├── proxy_auth.rs     # 407 challenge parsing, OAuth code exchange, Proxy-Authorization
+│   │   ├── proxy_cookies.rs  # Per-headend posture-cookie store and replay
 │   │   ├── relay.rs          # Bidirectional stream relay with CLOSE-WAIT bound & initial handshake replay
 │   │   ├── router.rs         # CIDR and wildcard domain RouteMatcher (with live atomic policy updates)
 │   │   ├── socks5.rs         # Local SOCKS5h proxy server
 │   │   ├── steering.rs       # Multi-headend selection + per-proxy_config pause state (MuxSet)
-│   │   └── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
+│   │   ├── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
+│   │   ├── token_cache.rs    # Per-(scope, resource) proxy token cache + disk reload
+│   │   └── verdict_cache.rs  # Short-lived 403 verdict cache (60s default, cleared by 200)
 │   ├── net/                  # Network stack and routing
 │   │   ├── doh.rs            # RFC 8484 DoH resolver + TTL/negative DNS cache
 │   │   ├── fakeip.rs         # Fake-IP pools (198.18.0.0/15, fd00:64::/96) & micro-DNS server
+│   │   ├── http_client.rs    # HTTP client builder helper (system proxy aware)
 │   │   ├── netwatch.rs       # Interface-change, suspend/resume and clock-jump notifications
 │   │   ├── sys_route.rs      # System route & Split-DNS manager (Linux systemd-resolved/ip, Windows NRPT/netsh)
 │   │   └── tun_device.rs     # Virtual TUN interface (Linux TUN / Windows Wintun) & netstack-smoltcp bridge
