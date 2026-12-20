@@ -1,0 +1,616 @@
+From 7fa130b4ebb3d1b9265fb8768c9ef19263652e06 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Sun, 20 Dec 2026 12:22:26 +0800
+Subject: [PATCH] fix(crypto): enforce the server-certificate policy on every
+ TLS backend
+
+`certMatchPolicy` DN rules and `trusted_cert_pins` were only applied on the
+rustls paths (`rustls_cng::connect_with_policy`, `remote_sign::connect_with_policy`).
+The OpenSSL/PEM connector and ConfigSync never saw them, so a certificate for
+the right host but the wrong Cisco tenant (or outside the pin set) was accepted
+whenever the PEM identity path was in use.
+
+- `TlsConfig` gains `server_policy` (default empty = plain WebPKI) and
+  `with_server_policy`; `create_ssl_connector` installs the check through
+  `set_verify_callback`, which runs OpenSSL's chain + hostname verification
+  first (`preverify_ok`) and then applies `ServerCertPolicy::check_leaf` to
+  the depth-0 leaf. A matching DN or pin can still only reject.
+- `ServerCertPolicy::from_ztna_config` is now the single extractor (run.rs
+  used to build the struct by hand); `check_leaf` becomes `pub(crate)` for
+  the OpenSSL callback.
+- ConfigSync loads the cached ztnaConfig and passes the policy to all three
+  backends: OpenSSL connector, remote-sign rustls and cert-store rustls. The
+  data-plane mux passes its policy to the OpenSSL connector too. On first
+  bootstrap there is no cached config yet, so the policy is empty until the
+  next sync.
+- Tests: a real loopback TLS handshake against `install_server_cert_policy`
+  (matching policy admitted; wrong DN, wrong pin, wrong hostname rejected),
+  and `from_ztna_config` extraction from JSON.
+- docs/architecture.md: document the OpenSSL callback and the policy
+  snapshot/refresh behaviour; align the file tree spacing for the new entries.
+---
+ docs/architecture.md        |  47 ++++++--
+ src/commands/run.rs         |  34 ++----
+ src/control/sync.rs         |  25 ++++-
+ src/crypto/mod.rs           | 208 +++++++++++++++++++++++++++++++++++-
+ src/crypto/server_policy.rs |  57 +++++++++-
+ src/dataplane/mux.rs        |   3 +-
+ 6 files changed, 334 insertions(+), 40 deletions(-)
+
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 3b5786f..e5b7a3a 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -186,7 +186,7 @@ Cisco uses an RFC 8555 ACME server with proprietary zero-trust extensions:
+ - On Windows (where statically linked `vendored-openssl` has no default trust store), loads trusted root certificates from the Windows system certificate stores (`ROOT` for `CurrentUser` and `LocalMachine` via `schannel`).
+ - Automatically loads client certificate chains and P-256 private keys from the configuration directory.
+ - Inspects client certificates to verify expiration dates, issuer CAs, and Subject Alternative Names (`SAN URIs`).
+-- **Server-certificate policy (`server_policy.rs`).** `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI) are enforced by wrapping the rustls `WebPkiServerVerifier`, never replacing it: full chain + hostname validation runs first, so a matching DN or a pin can only reject, never admit. On the Windows-store identity path the same policy is applied through `connect_with_policy`, so both TLS backends agree. Subject DNs are parsed with escaping-aware helpers — `O=Cisco Systems, Inc.` contains a comma and must not be split on it.
++- **Server-certificate policy (`server_policy.rs`).** `ServerCertPolicy::from_ztna_config` is the single extractor for `certMatchPolicy` DN rules and `trusted_cert_pins` (base64 SHA-256 SPKI). The checks are additive to normal PKI validation on every data-plane and ConfigSync backend: rustls wraps the `WebPkiServerVerifier` with `PolicyVerifier` (CNG and remote-sign paths), and the OpenSSL/PEM connector installs the same leaf check via `set_verify_callback`, which runs only when OpenSSL's own chain + hostname verification already returned `preverify_ok`. A matching DN or pin can therefore only reject, never admit. The policy snapshot is taken when a mux transport is built (data-plane startup) or when `sync_once` starts (ConfigSync); a config push that changes the policy is picked up by the next ConfigSync run and takes full effect on the data plane after a mux rebuild/process restart. Subject DNs are parsed with escaping-aware helpers — `O=Cisco Systems, Inc.` contains a comma and must not be split on it.
+ 
+ ### 2.4 Remote mTLS Identity (`remote_sign.rs`)
+ 
+@@ -261,7 +261,8 @@ All corporate traffic is multiplexed across an mTLS HTTP/2 connection to the ass
+   - **Zero-Latency Sleep & Network Change Detection:** Before reusing a cached HTTP/2 connection, `Http2MuxTransport` performs a non-blocking pre-flight viability check (`CachedH2Client::check_viability`):
+     1. **Route Source-IP Verification:** Queries the OS routing table via an unbound UDP socket (`connect` + `local_addr`, zero wire packets) to verify that the local source IP used to reach the proxy matches the cached TCP socket's local IP (instantly catching Wi-Fi DHCP lease changes or interface roaming).
+     2. **Wall-Clock `PONG` Age Check:** Compares `SystemTime::now()` against the timestamp of the last received HTTP/2 `PONG` (`H2_MAX_PONG_AGE = 75s`), immediately catching system suspend/resume (`s2idle`/`S3`) where `CLOCK_MONOTONIC` (`tokio::time::Instant`) was frozen while the remote proxy or NAT dropped the connection.
+-  - **Bounded Handshake & Stream Timeouts with Driver Abort:** Outer TCP/mTLS/HTTP/2 handshakes (`15s`) and `CONNECT` / `CONNECT-UDP` response headers (`10s`) are strictly bounded across up to 3 attempts (`H2_MAX_CONNECT_ATTEMPTS = 3`). Transient upstream ZTA Connector gateway failures (`502 Bad Gateway`, `503 Service Unavailable`, `504 Gateway Timeout`) are automatically retried on a fresh HTTP/2 stream without tearing down the healthy outer mTLS connection. When a connection is invalidated (by pre-flight check, `PING` timeout, or transport `CONNECT` error/timeout), dropping `CachedH2Client` immediately aborts the background `h2` driver task, closing the underlying OS TCP socket and waking any other in-flight streams so they can retry on the new connection generation.
++  - **Bounded Handshake & Stream Timeouts with Driver Abort:** Outer TCP/mTLS/HTTP/2 handshakes are bounded at `15s`. `CONNECT` / `CONNECT-UDP` response headers use a per-attempt timeout: `12s` on the first attempt, `30s` on intermediate retries and `90s` on the final attempt. IO errors, stream resets and transient upstream ZTA Connector gateway failures (`502 Bad Gateway`, `503 Service Unavailable`, `504 Gateway Timeout`) share a 3-attempt error budget (`H2_MAX_CONNECT_ATTEMPTS = 3`) and are retried on a fresh HTTP/2 stream; `RST_STREAM` does not invalidate the shared connection. When a connection is invalidated (by pre-flight check, `PING` timeout, or transport error/timeout), dropping `CachedH2Client` immediately aborts the background `h2` driver task, closing the underlying OS TCP socket and waking any other in-flight streams so they can retry on the new connection generation.
++  - **407 Is a Retry Hint, Not a Verdict (`open_h2_stream` / `persist_through_407`):** A `407 Proxy Authentication Required` first gets five free fast retries (120/240/480/960/960 ms) with the *same* credential, then a slow phase that retries the same request every `5s` for `180s` (`ZTA_407_SLOW_SECS`, `0` disables). These retries are independent of the 3-attempt IO/gateway budget. Only after the slow window closes does the client invalidate/record the challenge, feed `auto_reauth`, and optionally hold the request up to `ZTA_REPLAY_HOLD_SECS` (default `300s`) for a refreshed token. A `403` carries structured `block_alert` data and is cached for `60s` by `verdict_cache`; `200 OK` clears that cached verdict. Both slow-phase and normal CONNECT sends pass `end_of_stream=false` — a CONNECT with `END_STREAM` on its HEADERS is rejected by the proxy as `400 Bad Request`.
+   - **Degraded ZTA Connector Stream Replay (`relay_bidirectional_with_retry`):** When an on-premises ZTA Connector in a load-balanced Connector Group accepts an HTTP/2 `CONNECT` stream (`200 OK`) but subsequently closes the stream with 0 bytes (`EOF`) or blackholes the initial client handshake payload (e.g., TLS ClientHello, HTTP request, or database pre-login) without returning a single server response byte within `2.5s` (`FIRST_RESPONSE_TIMEOUT`), `Http2MuxTransport::relay_tcp_stream` transparently opens a fresh HTTP/2 stream (up to 3 retries) and replays the buffered initial client bytes (`<= 16 KiB`) so applications never see premature connection resets or pre-login failures.
+   - Because `netstack-smoltcp` terminates OS-level TCP keep-alive probes locally on the TUN interface, individual `H2TunnelStream` instances (`Stream ID > 0`) emit a 0-byte HTTP/2 `DATA` frame every 28 seconds when idle (`STREAM_KEEPALIVE_INTERVAL`). This resets the Cisco ZPC Envoy proxy's per-stream `stream_idle_timeout` without injecting payload bytes into the application TCP stream (critical for long-lived idle TCP sessions such as database connections or SSH).
+   - Tunnel relaying (`relay_bidirectional`) bounds half-close drain to 5 seconds (`HALF_CLOSE_TIMEOUT`) so that local sockets left in `CLOSE-WAIT` do not hang `netstack-smoltcp` shutdown or leak HTTP/2 streams.
+@@ -332,6 +333,16 @@ rather than stripping `=`, which would corrupt the final quantum. Alerts are
+ de-duplicated by `(category, code)` with a `count` and `MAX_ALERTS = 32`
+ least-recently-seen eviction, and `status` lists them.
+ 
++### 4.1c Proxy Session, Auth Caches & Native Posture (`proxy_auth.rs`, `token_cache.rs`, `proxy_cookies.rs`, `verdict_cache.rs`, `keepalive.rs`, `posture_*.rs`)
++
++The Windows/macOS reliability work added a state layer around the data plane. It is process-global (`OnceLock`) and persisted as flat files under the config directory, because `reauth` runs as a separate CLI process while the daemon keeps its own memory:
++
++- **Credentials.** `proxy_auth` stores the SSO-issued proxy token (`proxy_auth_token`), parses the `407` challenge (`scope`, `resource`, `tokenurl`, `authorizeurl`) and exchanges a one-shot authorization code over mTLS. `token_cache` keeps per-`(scope, resource)` entries in `proxy_auth_cache.json`; the scope is `sse-zta-sso-reauth`, the resource is the CONNECT authority, entries expire 60 s early, and `reload_from_disk` lets a long-running daemon observe a token written by `reauth`. A token only counts as refreshed when its `iat` is newer, not merely different.
++- **Cookies and verdicts.** `proxy_cookies` captures `Set-Cookie` per headend (`proxy_cookies.json`, 45 min default TTL, 24 h cap) and echoes it on later CONNECTs so the `posture-cookie` session stays attached. `verdict_cache` remembers authored refusals such as `403` by authority for `60s` (`ZTA_BLOCK_VERDICT_TTL_SECS`, `0` disables) and any `200 OK` clears the entry. Transport failures, `407` and gateway `5xx` are never cached as verdicts.
++- **Zero-touch re-auth.** `control/auto_reauth.rs` is a supervisor state machine: one browser attempt per 407 flow, failure backoff 5/10/20/30 min, and `ZTA_AUTO_REAUTH=0` disables it. Proactive refresh prefers the session clock (`time-of-authn` + 24 h, computed by `time_until_session_end`) and falls back to the token's `exp` (`time_until_expiry`), minus `ZTA_REAUTH_MARGIN_MINS` (default 5 min). A Windows LocalSystem service runs in session 0 with no desktop, so the child `reauth` is launched into the logged-on user's session with `WTSQueryUserToken` + `CreateProcessAsUserW`; macOS LaunchAgent and Linux proxy-only spawn it directly. `proxy_reauth_gave_up.txt` records an exhausted flow across restarts.
++- **Session keepalive.** `keepalive.rs` opens a lightweight CONNECT through the `MuxSet` every `600s` (`ZTA_KEEPALIVE_SECS`) using rotating candidate authorities (up to `MAX_PROBES_PER_TICK = 4` per tick), because the proxy treats a device as offline after roughly 15 minutes without a refreshed posture-cookie. This is separate from the HTTP/2 PING keepalive and the per-stream 28 s DATA keepalive.
++- **Native posture.** `posture_inventory.rs` collects real host facts (OS build, machine GUID, firewall/encryption state, TPM, security agents, screen lock, `.NET` runtimes); `posture_payload.rs` builds Duo `HealthCheckData`; `posture_report.rs` signs it with the registered device key and POSTs every `320s` (`ZTA_POSTURE_INTERVAL_SECS`, minimum `310`), retrying transient `400 INVALID_BASE64_PAYLOAD` replication lag. `posture_health.rs` marks posture stale after 2 failures / 660 s and provides retry backoff. This path is distinct from the `plugins/acidex.rs` `x-acidex-*` profile metadata attached to every flow.
++
+ ### 4.2 Local SOCKS5h Proxy Server (`socks5.rs`)
+ 
+ For unprivileged environments (Windows and non-root Linux):
+@@ -345,9 +356,9 @@ For unprivileged environments (Windows and non-root Linux):
+ ### 4.3 Routing & Policy Matching Engine (`router.rs`)
+ 
+ The `RouteMatcher` performs deterministic routing checks:
+-- **CIDR Rules:** Uses an in-memory prefix tree of corporate subnets (`ipnet::IpNet`).
+-- **Domain Rules:** Matches FQDNs with support for wildcard prefixes (e.g., `*.corp.domain.com`).
+-- **Exclusion Rules:** Evaluates exclusion exceptions (such as `*.sse.cisco.com` or specific public subnets) to prevent routing loops.
++- **CIDR Rules:** Linearly scans `Vec<IpNet>` include/exclude lists (no prefix tree); exclusion wins over inclusion.
++- **Domain Rules:** Matches FQDNs with support for wildcard suffixes (e.g., `*.corp.domain.com`); exclusion wins over inclusion.
++- **Live updates:** `update_from_resource_configs` builds a fresh matcher and publishes it through an `Arc<RwLock<Option<Arc<RouteMatcher>>>>` overlay, so DNS, SOCKS5 and TUN readers observe policy changes atomically without rebuilding their state.
+ 
+ ---
+ 
+@@ -409,6 +420,7 @@ open-cisco-zta/
+ │   └── enrollment.md         # Enrollment lifecycle & authentication protocol
+ ├── packaging/                # Package templates (.deb, .rpm, Arch PKGBUILD, Windows PowerShell helpers)
+ ├── scripts/                  # Build and release automation scripts
++├── patches/windows/          # Incremental patch series + replay.sh on top of upstream v0.2.4
+ ├── launchd/                  # macOS LaunchAgent plist template (user-session proxy daemon)
+ ├── systemd/                  # Background systemd service unit template
+ ├── src/
+@@ -427,34 +439,51 @@ open-cisco-zta/
+ │   │   ├── mod.rs            # ConfigManager (cross-platform path resolution)
+ │   │   └── schema.rs         # EnrollmentState, ZtnaConfig, ResourceConfig
+ │   ├── control/              # Control plane operations
++│   │   ├── auto_reauth.rs    # Zero-touch re-auth supervisor; Windows session-0 -> user-session hand-off
+ │   │   ├── browser.rs        # Browser detection/launch and SSO token capture
+ │   │   ├── cdp.rs            # Built-in DevTools Protocol WebSocket client
+ │   │   ├── enroll.rs         # Bootstrap, device registration, and DHA posture
+ │   │   ├── cert_install.rs   # Backup + import a renewed pair into LocalMachine\MY
++│   │   ├── import_official.rs # Import official enrollment/config, mark cert_source=windows-store
+ │   │   ├── renewal.rs        # Expiry watch, ACME renewal, install, backoff state
+ │   │   ├── sync.rs           # ConfigSync client with ETag validation
+ │   │   ├── system_check.rs   # Pre-flight privilege and daemon conflict checks
+ │   │   └── update_check.rs   # Background release check & caching
+ │   ├── crypto/               # Cryptography and ACME client
+ │   │   ├── acme.rs           # RFC 8555 client with ZtnaUriList & ztna-jwt
+-│   │   ├── dpop.rs           # RFC 9449 DPoP proof generator (ES256)
+-│   │   ├── server_policy.rs  # certMatchPolicy DN rules + SPKI pinning verifier
+-│   │   └── mod.rs            # OpenSSL mTLS engine & certificate inspection
++│   │   ├── cng_sign.rs       # Windows CNG ECDSA signing / key export (cfg windows)
++│   │   ├── dpop.rs           # RFC 9449 DPoP proof generator (ES256, Local or CNG backend)
++│   │   ├── keychain.rs       # macOS Keychain identity storage (cfg macos)
++│   │   ├── remote_sign.rs    # SSH-delegated CNG CertificateVerify for cert_source=remote
++│   │   ├── rustls_cng.rs     # Windows cert-store mTLS: rustls + in-place CNG signer
++│   │   ├── schannel_identity.rs # Locate ZTNA cert / CNG key in Windows store
++│   │   ├── server_policy.rs  # certMatchPolicy DN rules + SPKI pinning, shared by OpenSSL and rustls
++│   │   ├── tpm_sign.rs       # Duo TPM key blobs and signing (cfg windows)
++│   │   └── mod.rs            # OpenSSL mTLS engine, TlsConfig, certificate inspection
+ │   ├── dataplane/            # Data plane tunneling and routing
+ │   │   ├── block_alert.rs    # 403 policy-alert parsing (alert_category / alert_code)
+ │   │   ├── captive_portal.rs # connecttest.txt probes; pauses interception behind a portal
+ │   │   ├── flowlog.rs        # JSONL flow log + process attribution + verdict counters
++│   │   ├── keepalive.rs      # Periodic lightweight CONNECT to refresh posture-cookie session
+ │   │   ├── masque.rs         # RFC 9297/9298 MASQUE DATAGRAM capsules & QUIC varint codec (H2UdpStream)
+ │   │   ├── mux.rs            # Http2MuxTransport (h2 connection pool, CONNECT, CONNECT-UDP failover)
++│   │   ├── posture_inventory.rs # Local host/security inventory for native posture reports
++│   │   ├── posture_payload.rs   # Duo HealthCheckData payload construction
++│   │   ├── posture_report.rs    # Signed periodic posture attestation POST (320s default)
+ │   │   ├── posture_health.rs # Posture freshness, stale detection and retry back-off
++│   │   ├── proxy_auth.rs     # 407 challenge parsing, OAuth code exchange, Proxy-Authorization
++│   │   ├── proxy_cookies.rs  # Per-headend posture-cookie store and replay
+ │   │   ├── relay.rs          # Bidirectional stream relay with CLOSE-WAIT bound & initial handshake replay
+ │   │   ├── router.rs         # CIDR and wildcard domain RouteMatcher (with live atomic policy updates)
+ │   │   ├── socks5.rs         # Local SOCKS5h proxy server
+ │   │   ├── steering.rs       # Multi-headend selection + per-proxy_config pause state (MuxSet)
+-│   │   └── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
++│   │   ├── stream.rs         # H2TunnelStream (flow-control release & 28s 0-byte DATA keepalives)
++│   │   ├── token_cache.rs    # Per-(scope, resource) proxy token cache + disk reload
++│   │   └── verdict_cache.rs  # Short-lived 403 verdict cache (60s default, cleared by 200)
+ │   ├── net/                  # Network stack and routing
+ │   │   ├── doh.rs            # RFC 8484 DoH resolver + TTL/negative DNS cache
+ │   │   ├── fakeip.rs         # Fake-IP pools (198.18.0.0/15, fd00:64::/96) & micro-DNS server
++│   │   ├── http_client.rs    # HTTP client builder helper (system proxy aware)
+ │   │   ├── netwatch.rs       # Interface-change, suspend/resume and clock-jump notifications
+ │   │   ├── sys_route.rs      # System route & Split-DNS manager (Linux systemd-resolved/ip, Windows NRPT/netsh)
+ │   │   └── tun_device.rs     # Virtual TUN interface (Linux TUN / Windows Wintun) & netstack-smoltcp bridge
+diff --git a/src/commands/run.rs b/src/commands/run.rs
+index ae15eb4..866ade3 100644
+--- a/src/commands/run.rs
++++ b/src/commands/run.rs
+@@ -304,31 +304,15 @@ pub(crate) async fn cmd_run(
+     // certMatchPolicy + trusted_cert_pins. Both are additive to WebPKI
+     // validation: a valid chain for the *wrong* tenant is still rejected by the
+     // DN rules, and a compromised cert with the right CN is caught by the pin.
+-    let server_policy = {
+-        let dn_rules = ztna_config
+-            .cert_match_policy
+-            .as_ref()
+-            .map(|p| {
+-                p.rules
+-                    .iter()
+-                    .map(|r| (r.attribute.clone(), r.value.clone()))
+-                    .collect::<Vec<_>>()
+-            })
+-            .unwrap_or_default();
+-        let spki_pins = ztna_config.trusted_cert_pins.clone();
+-        let policy = open_cisco_zta::crypto::server_policy::ServerCertPolicy {
+-            dn_rules,
+-            spki_pins,
+-        };
+-        if !policy.is_empty() {
+-            tracing::info!(
+-                "Server certificate policy: {} DN rule(s), {} pin(s) from ztnaConfig",
+-                policy.dn_rules.len(),
+-                policy.spki_pins.len()
+-            );
+-        }
+-        policy
+-    };
++    let server_policy =
++        open_cisco_zta::crypto::server_policy::ServerCertPolicy::from_ztna_config(&ztna_config);
++    if !server_policy.is_empty() {
++        tracing::info!(
++            "Server certificate policy: {} DN rule(s), {} pin(s) from ztnaConfig",
++            server_policy.dn_rules.len(),
++            server_policy.spki_pins.len()
++        );
++    }
+     let cert_path_for_mux = cert_path.clone();
+     let key_path_for_mux = key_path.clone();
+     let policy_for_mux = server_policy.clone();
+diff --git a/src/control/sync.rs b/src/control/sync.rs
+index 77c82fa..1eb06d5 100644
+--- a/src/control/sync.rs
++++ b/src/control/sync.rs
+@@ -42,6 +42,22 @@ impl ConfigSync {
+         let enrollment = self.config_mgr.load_enrollment()
+             .context("Failed to load enrollment state for ConfigSync")?;
+ 
++        // A 304/200 sync response comes from the same proxy fleet as the data
++        // plane, so the policy pushed for that fleet applies here too. During
++        // first-time bootstrap there is no cached config yet; the policy is
++        // empty then and the next sync picks it up from the cached file.
++        let server_policy = match self.config_mgr.load_ztna_config() {
++            Ok(cfg) => crate::crypto::server_policy::ServerCertPolicy::from_ztna_config(&cfg),
++            Err(_) => crate::crypto::server_policy::ServerCertPolicy::none(),
++        };
++        if !server_policy.is_empty() {
++            tracing::info!(
++                "ConfigSync server certificate policy: {} DN rule(s), {} pin(s)",
++                server_policy.dn_rules.len(),
++                server_policy.spki_pins.len()
++            );
++        }
++
+         // `cert_source = "remote"`: ConfigSync uses the same delegated
+         // CertificateVerify signature as the data plane. `run` usually
+         // initializes this already; `sync` as a standalone command does not.
+@@ -76,7 +92,8 @@ impl ConfigSync {
+         #[cfg(not(target_os = "windows"))]
+         let use_store_identity = false;
+ 
+-        let tls_cfg = TlsConfig::for_http1(cert_opt, key_opt);
++        let tls_cfg =
++            TlsConfig::for_http1(cert_opt, key_opt).with_server_policy(server_policy.clone());
+         // `cert_source = "remote"` has no local private key, so skip the
+         // OpenSSL connector and let the rustls remote signer handle TLS.
+         let remote_identity = crate::crypto::remote_sign::get().is_some();
+@@ -138,11 +155,12 @@ impl ConfigSync {
+                     tracing::info!(
+                         "Using remote (SSH-delegated) TPM identity for ConfigSync mTLS"
+                     );
+-                    let s = crate::crypto::remote_sign::connect(
++                    let s = crate::crypto::remote_sign::connect_with_policy(
+                         &sync_host,
+                         tcp,
+                         b"http/1.1",
+                         remote_cfg,
++                        &server_policy,
+                     )
+                     .await?;
+                     Box::pin(s)
+@@ -164,10 +182,11 @@ impl ConfigSync {
+                     tracing::info!(
+                         "Using Windows certificate-store (TPM) identity via rustls + CNG signer for ConfigSync mTLS"
+                     );
+-                    let s = crate::crypto::rustls_cng::connect(
++                    let s = crate::crypto::rustls_cng::connect_with_policy(
+                         &sync_host,
+                         tcp,
+                         b"http/1.1",
++                        &server_policy,
+                     )
+                     .await?;
+                     Box::pin(s)
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index c42db39..e29ad46 100644
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -20,7 +20,7 @@ use anyhow::bail;
+ use foreign_types::ForeignType;
+ #[cfg(target_os = "linux")]
+ use openssl::pkey::{PKey, Private};
+-use openssl::ssl::{SslConnector, SslFiletype, SslMethod};
++use openssl::ssl::{SslConnector, SslFiletype, SslMethod, SslVerifyMode};
+ #[cfg(target_os = "linux")]
+ use openssl::ssl::SslConnectorBuilder;
+ #[cfg(target_os = "linux")]
+@@ -80,6 +80,9 @@ pub struct TlsConfig {
+     pub cert_path: Option<std::path::PathBuf>,
+     pub key_path: Option<std::path::PathBuf>,
+     pub alpn_protocols: Vec<u8>,
++    /// Additive server-certificate policy from `ztnaConfig`
++    /// (`certMatchPolicy` + `trusted_cert_pins`). Empty means plain WebPKI.
++    pub server_policy: crate::crypto::server_policy::ServerCertPolicy,
+ }
+ 
+ impl TlsConfig {
+@@ -88,6 +91,7 @@ impl TlsConfig {
+             cert_path: cert_path.map(|p| p.to_path_buf()),
+             key_path: key_path.map(|p| p.to_path_buf()),
+             alpn_protocols: b"\x02h2".to_vec(),
++            server_policy: crate::crypto::server_policy::ServerCertPolicy::none(),
+         }
+     }
+ 
+@@ -96,8 +100,19 @@ impl TlsConfig {
+             cert_path: cert_path.map(|p| p.to_path_buf()),
+             key_path: key_path.map(|p| p.to_path_buf()),
+             alpn_protocols: b"\x08http/1.1".to_vec(),
++            server_policy: crate::crypto::server_policy::ServerCertPolicy::none(),
+         }
+     }
++
++    /// Attach the proxy's additive server-certificate policy. Used by every
++    /// caller that terminates TLS through the OpenSSL backend.
++    pub fn with_server_policy(
++        mut self,
++        policy: crate::crypto::server_policy::ServerCertPolicy,
++    ) -> Self {
++        self.server_policy = policy;
++        self
++    }
+ }
+ 
+ /// Unseals `/opt/.cisco/certificates/pkcs11/keystoreblob.bin` via TPM2 and derives
+@@ -455,6 +470,10 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
+     let mut builder = SslConnector::builder(SslMethod::tls_client())
+         .context("Failed to create OpenSSL SslConnector builder")?;
+ 
++    if !config.server_policy.is_empty() {
++        install_server_cert_policy(&mut builder, &config.server_policy);
++    }
++
+     // Enable TLS 1.2 and TLS 1.3
+     builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
+     builder.set_max_proto_version(Some(openssl::ssl::SslVersion::TLS1_3))?;
+@@ -630,6 +649,60 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
+     Ok(builder.build())
+ }
+ 
++/// Install the additive `certMatchPolicy` / `trusted_cert_pins` check on an
++/// OpenSSL connector builder. OpenSSL performs chain + hostname validation
++/// first (`preverify_ok`); only a successful result reaches the leaf policy.
++/// This is the OpenSSL twin of `server_policy::PolicyVerifier` on rustls.
++///
++/// Kept as a free function so the handshake tests can add their own test root
++/// to the builder and exercise the exact callback `create_ssl_connector` uses.
++fn install_server_cert_policy(
++    builder: &mut openssl::ssl::SslConnectorBuilder,
++    policy: &crate::crypto::server_policy::ServerCertPolicy,
++) {
++    let policy = policy.clone();
++    tracing::info!(
++        "Server certificate policy active on OpenSSL backend: {} DN rule(s), {} pin(s)",
++        policy.dn_rules.len(),
++        policy.spki_pins.len()
++    );
++    builder.set_verify_callback(
++        SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
++        move |preverify_ok, ctx| {
++            if !preverify_ok {
++                return false;
++            }
++            // The callback runs once per chain element; the policy applies to
++            // the end-entity certificate (depth 0) only.
++            if ctx.error_depth() != 0 {
++                return true;
++            }
++            let Some(leaf) = ctx.current_cert() else {
++                tracing::warn!(
++                    "OpenSSL server-certificate policy: no leaf certificate to inspect"
++                );
++                return false;
++            };
++            let der = match leaf.to_der() {
++                Ok(der) => der,
++                Err(e) => {
++                    tracing::warn!(
++                        "OpenSSL server-certificate policy: cannot encode leaf certificate: {e}"
++                    );
++                    return false;
++                }
++            };
++            match policy.check_leaf(&der) {
++                Ok(()) => true,
++                Err(e) => {
++                    tracing::warn!("Rejecting TLS server certificate: {e:#}");
++                    false
++                }
++            }
++        },
++    );
++}
++
+ pub fn inspect_certificate(cert_path: &Path) -> Result<CertInfo> {
+     let data = fs::read(cert_path)
+         .with_context(|| format!("Failed to read certificate at {:?}", cert_path))?;
+@@ -822,4 +895,137 @@ mod tests {
+         assert_eq!(cert_pem_to_der(&pem).unwrap(), der);
+         let _ = PKey::from_rsa(Rsa::generate(512).unwrap()).unwrap();
+     }
++
++    /// Self-signed server identity for the callback tests, with CN and SAN
++    /// `localhost`, plus its SPKI pin.
++    fn test_identity(
++        cn: &str,
++    ) -> (
++        openssl::x509::X509,
++        openssl::pkey::PKey<openssl::pkey::Private>,
++        String,
++    ) {
++        use rcgen::{CertificateParams, DnType, DnValue, KeyPair, SanType};
++
++        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
++        let mut params = CertificateParams::default();
++        params
++            .distinguished_name
++            .push(DnType::CommonName, DnValue::Utf8String(cn.to_string()));
++        params.subject_alt_names.push(SanType::DnsName(
++            "localhost".to_string().try_into().unwrap(),
++        ));
++        let cert = params.self_signed(&key).unwrap();
++        let pin = crate::crypto::server_policy::spki_sha256_b64(cert.der()).unwrap();
++        let x509 = openssl::x509::X509::from_der(cert.der()).unwrap();
++        let pkey =
++            openssl::pkey::PKey::private_key_from_pem(key.serialize_pem().as_bytes()).unwrap();
++        (x509, pkey, pin)
++    }
++
++    /// Run one real TLS handshake against a server presenting `identity`.
++    /// The client trusts the leaf as its root, uses the production
++    /// `install_server_cert_policy` callback when `policy` is non-empty and
++    /// then probes the connection: the server reads one byte and echoes it
++    /// back, so the probe succeeds only after a completed handshake.
++    fn handshake_with_policy(
++        server_name: &str,
++        identity: &(
++            openssl::x509::X509,
++            openssl::pkey::PKey<openssl::pkey::Private>,
++            String,
++        ),
++        policy: &crate::crypto::server_policy::ServerCertPolicy,
++    ) -> std::result::Result<(), String> {
++        use openssl::ssl::{SslAcceptor, SslConnector, SslMethod};
++        use std::io::{Read, Write};
++        use std::net::{TcpListener, TcpStream};
++
++        let (cert, key, _pin) = identity.clone();
++        let mut acceptor_builder = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
++        acceptor_builder.set_private_key(&key).unwrap();
++        acceptor_builder.set_certificate(&cert).unwrap();
++        acceptor_builder.check_private_key().unwrap();
++        let acceptor = acceptor_builder.build();
++
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = listener.local_addr().unwrap();
++        let server = std::thread::spawn(move || {
++            let Ok((stream, _)) = listener.accept() else {
++                return;
++            };
++            let Ok(mut ssl) = acceptor.accept(stream) else {
++                return;
++            };
++            let mut byte = [0u8; 1];
++            if ssl.read_exact(&mut byte).is_ok() {
++                let _ = ssl.write_all(&byte);
++            }
++        });
++
++        let mut client_builder = SslConnector::builder(SslMethod::tls_client()).unwrap();
++        if !policy.is_empty() {
++            install_server_cert_policy(&mut client_builder, policy);
++        }
++        client_builder.cert_store_mut().add_cert(cert).unwrap();
++        let connector = client_builder.build();
++        let tcp = TcpStream::connect(addr).map_err(|e| format!("{e:?}"))?;
++        let probe = (|| -> std::result::Result<(), String> {
++            let ssl = connector
++                .configure()
++                .map_err(|e| format!("{e:?}"))?
++                .into_ssl(server_name)
++                .map_err(|e| format!("{e:?}"))?;
++            let mut ssl = ssl.connect(tcp).map_err(|e| format!("{e:?}"))?;
++            ssl.write_all(b"x").map_err(|e| format!("{e:?}"))?;
++            let mut echoed = [0u8; 1];
++            ssl.read_exact(&mut echoed).map_err(|e| format!("{e:?}"))?;
++            Ok(())
++        })();
++        if probe.is_ok() {
++            let _ = server.join();
++        }
++        probe
++    }
++
++    #[test]
++    fn openssl_backend_enforces_dn_rules_and_spki_pins_after_pki() {
++        use crate::crypto::server_policy::ServerCertPolicy;
++
++        let identity = test_identity("ztna-proxy-test");
++
++        let matching = ServerCertPolicy {
++            dn_rules: vec![("CN".into(), "ztna-".into())],
++            spki_pins: vec![identity.2.clone()],
++        };
++        assert!(
++            handshake_with_policy("localhost", &identity, &matching).is_ok(),
++            "matching policy must be admitted"
++        );
++
++        let wrong_dn = ServerCertPolicy {
++            dn_rules: vec![("CN".into(), "other-tenant".into())],
++            spki_pins: vec![identity.2.clone()],
++        };
++        assert!(
++            handshake_with_policy("localhost", &identity, &wrong_dn).is_err(),
++            "wrong DN rule must be rejected"
++        );
++
++        let wrong_pin = ServerCertPolicy {
++            dn_rules: vec![("CN".into(), "ztna-".into())],
++            spki_pins: vec!["not-the-configured-pin".into()],
++        };
++        assert!(
++            handshake_with_policy("localhost", &identity, &wrong_pin).is_err(),
++            "wrong SPKI pin must be rejected"
++        );
++
++        // Ordinary hostname validation still runs first: a matching DN rule
++        // must not admit a certificate issued for a different name.
++        assert!(
++            handshake_with_policy("wrong.example", &identity, &matching).is_err(),
++            "hostname mismatch must be rejected before the policy"
++        );
++    }
+ }
+diff --git a/src/crypto/server_policy.rs b/src/crypto/server_policy.rs
+index b282559..0dd29eb 100644
+--- a/src/crypto/server_policy.rs
++++ b/src/crypto/server_policy.rs
+@@ -42,7 +42,30 @@ impl ServerCertPolicy {
+         Self::default()
+     }
+ 
+-    fn check_leaf(&self, leaf_der: &[u8]) -> Result<()> {
++    /// Extract the policy a proxy applies to server certificates from the
++    /// pushed `ztnaConfig`. Every TLS backend must build its policy through
++    /// this single function so `certMatchPolicy` / `trusted_cert_pins` cannot
++    /// mean different things on different identity paths.
++    pub fn from_ztna_config(cfg: &crate::config::schema::ZtnaConfig) -> Self {
++        let dn_rules = cfg
++            .cert_match_policy
++            .as_ref()
++            .map(|p| {
++                p.rules
++                    .iter()
++                    .map(|r| (r.attribute.clone(), r.value.clone()))
++                    .collect::<Vec<_>>()
++            })
++            .unwrap_or_default();
++        Self {
++            dn_rules,
++            spki_pins: cfg.trusted_cert_pins.clone(),
++        }
++    }
++
++    /// Apply the policy to one leaf certificate. Callers must already have
++    /// completed ordinary chain + hostname validation; this only adds checks.
++    pub(crate) fn check_leaf(&self, leaf_der: &[u8]) -> Result<()> {
+         if !self.dn_rules.is_empty() {
+             let subject = subject_dn_string(leaf_der)?;
+             for (attr, want) in &self.dn_rules {
+@@ -332,4 +355,36 @@ mod tests {
+         assert!(ServerCertPolicy::none().check_leaf(&self_signed("x")).is_ok());
+         assert!(ServerCertPolicy::none().is_empty());
+     }
++
++    #[test]
++    fn policy_is_built_from_the_pushed_ztna_config() {
++        let cfg: crate::config::schema::ZtnaConfig = serde_json::from_value(serde_json::json!({
++            "cert_match_policy": {
++                "rules": [
++                    {"attribute": "CN", "value": "ztna-"},
++                    {"attribute": "O", "value": "Cisco Systems"}
++                ]
++            },
++            "trusted_cert_pins": ["pin-one", "pin-two"]
++        }))
++        .unwrap();
++        let policy = ServerCertPolicy::from_ztna_config(&cfg);
++        assert_eq!(
++            policy.dn_rules,
++            vec![
++                ("CN".to_string(), "ztna-".to_string()),
++                ("O".to_string(), "Cisco Systems".to_string())
++            ]
++        );
++        assert_eq!(
++            policy.spki_pins,
++            vec!["pin-one".to_string(), "pin-two".to_string()]
++        );
++        assert!(!policy.is_empty());
++
++        let empty = ServerCertPolicy::from_ztna_config(
++            &serde_json::from_value(serde_json::json!({})).unwrap(),
++        );
++        assert!(empty.is_empty());
++    }
+ }
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 4fab2a3..7593f31 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -800,7 +800,8 @@ impl Http2MuxTransport {
+         let use_store_identity = false;
+ 
+         let server_policy = self.server_policy.clone();
+-        let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt);
++        let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt)
++            .with_server_policy(self.server_policy.clone());
+         // The remote identity has no local private key: an OpenSSL connector
+         // built from `client_key.pem` would fail before the remote branch runs.
+         let remote_identity = crate::crypto::remote_sign::get().is_some();
+-- 
+2.55.0.windows.3
+
