@@ -4,22 +4,10 @@ use open_cisco_zta::control::{ConfigSync, SyncResult};
 use open_cisco_zta::dataplane::mux::Http2MuxTransport;
 use open_cisco_zta::dataplane::router::RouteMatcher;
 use open_cisco_zta::dataplane::socks5::Socks5Server;
-use open_cisco_zta::net::{DnsServer, FakeIpPool, SystemRouteManager, TunDevice};
+use open_cisco_zta::net::{DnsServer, FakeIpPool};
 use open_cisco_zta::plugins::OsProfile;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-
-fn split_dns_target(tun_ip: Ipv4Addr) -> String {
-    #[cfg(target_os = "windows")]
-    {
-        tun_ip.to_string()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = tun_ip;
-        "127.0.0.1".to_string()
-    }
-}
 
 async fn wait_for_shutdown_signal() -> Result<()> {
     #[cfg(unix)]
@@ -57,7 +45,9 @@ pub(crate) async fn cmd_run(
     os_profile: Option<OsProfile>,
     force: bool,
 ) -> Result<()> {
-    open_cisco_zta::control::check_run_privileges(proxy_only)?;
+    // Socket-only mode binds loopback proxy/DNS sockets and never creates a
+    // TUN interface or edits system routes, so it must work without sudo.
+    open_cisco_zta::control::check_run_privileges(true)?;
 
     // Name the directory actually in use, not the Unix default. With
     // `--config-dir` the literal sent the user to a path they had just
@@ -86,7 +76,11 @@ pub(crate) async fn cmd_run(
         enrollment.cert_source.as_deref(),
         Some("windows-store") | Some("remote")
     );
-    open_cisco_zta::control::check_conflicting_cisco_agents(force || store_identity)?;
+    // The old conflict gate exists for TUN/kernel-filter takeover. A local
+    // SOCKS/HTTP socket proxy can coexist with the official daemons, and the
+    // `cert_source = windows-store` path intentionally relies on their TPM
+    // identity. Only log the identity mode here; never block socket mode.
+    let _ = force;
     if store_identity {
         if remote_identity {
             tracing::info!(
@@ -190,8 +184,7 @@ pub(crate) async fn cmd_run(
         }
     });
 
-    let tun_supported = cfg!(any(target_os = "linux", target_os = "windows"));
-    let effective_proxy_only = proxy_only || !tun_supported;
+    let _ = (proxy_only, tun_name, tun_ip, tun_ipv6, no_ipv6);
 
     // Spawn periodic ConfigSync background task
     let mut current_interval_mins = enrollment
@@ -202,8 +195,6 @@ pub(crate) async fn cmd_run(
         .max(1);
     let sync_base_dir = mgr.base_dir().to_path_buf();
     let sync_router = Arc::clone(&router);
-    let sync_tun_name = tun_name.clone();
-    let sync_split_dns_ip = split_dns_target(tun_ip);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(
             current_interval_mins * 60,
@@ -227,20 +218,6 @@ pub(crate) async fn cmd_run(
                         etag
                     );
                     sync_router.update_from_resource_configs(&new_config.resource_configs);
-                    if !effective_proxy_only {
-                        let route_mgr = SystemRouteManager::new(&sync_tun_name);
-                        if let Err(e) =
-                            route_mgr.apply_routes(&sync_router.effective_included_cidrs())
-                        {
-                            tracing::warn!("Failed to re-apply routes after policy sync: {:#}", e);
-                        }
-                        if let Err(e) = route_mgr.configure_split_dns(
-                            &sync_split_dns_ip,
-                            &sync_router.pruned_search_domains(),
-                        ) {
-                            tracing::warn!("Failed to re-apply split DNS after policy sync: {:#}", e);
-                        }
-                    }
                     if let Some(new_mins) = new_interval {
                         let clamped_mins = (new_mins as u64).max(1);
                         if clamped_mins != current_interval_mins {
@@ -385,186 +362,39 @@ pub(crate) async fn cmd_run(
         .and_then(|g| g.captive_probe_url.clone());
     spawn_captive_portal_watch(Arc::clone(&mux), captive_probe_url);
 
-    // Start SOCKS5h server
-    let socks_server = Socks5Server::new(socks_addr, Arc::clone(&router), Arc::clone(&mux));
+    // Start the local socket proxy (SOCKS5h + HTTP CONNECT).
+    let socks_server = Socks5Server::new(socks_addr, Arc::clone(&router), Arc::clone(&mux))
+        .with_fake_pool(fake_pool.clone());
     tokio::spawn(async move {
         if let Err(e) = socks_server.run().await {
-            tracing::error!("SOCKS5 server terminated with error: {:?}", e);
+            tracing::error!("SOCKS5/HTTP proxy terminated with error: {:?}", e);
         }
     });
 
-    if !tun_supported && !proxy_only {
-        println!("Note: Kernel TUN interface and system routes are currently supported on Linux and Windows.");
-        println!("Automatically running in `--proxy-only` mode (SOCKS5h proxy).");
-    }
-
-    if effective_proxy_only {
-        // In proxy-only mode, DNS runs on dns_addr (e.g. 127.0.0.1:1053)
-        let dns_server = DnsServer::new(dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
-            .with_doh(doh_url.clone());
-        tokio::spawn(async move {
-            if let Err(e) = dns_server.run().await {
-                tracing::error!("DNS server error: {:?}", e);
-            }
-        });
-
-        tracing::info!("Running in PROXY-ONLY mode on {}", socks_addr);
-        println!("ZTNA SOCKS5h proxy running on socks5h://{}", socks_addr);
-        println!("Press Ctrl+C to stop.");
-        wait_for_shutdown_signal().await?;
-        println!("\nShutting down.");
-        return Ok(());
-    }
-
-    // Step 1: Create TUN Device first so the IP (100.64.0.1) is available to bind
-    let netmask = Ipv4Addr::new(255, 255, 255, 0);
-    let tun_dev = TunDevice::new(
-        &tun_name,
-        tun_ip,
-        netmask,
-        1400,
-        Arc::clone(&router),
-        fake_pool.clone(),
-        Arc::clone(&mux),
-        upstream_dns,
-        doh_url.clone(),
-    );
-
-    tun_dev.run().await
-        .with_context(|| format!("Failed to create TUN interface '{}'. Ensure you run with 'sudo' (Linux) or as administrator with wintun.dll next to the executable (Windows).", tun_name))?;
-
-    // Step 2: Start Fake-IP DNS servers
-    // Primary on 127.0.0.1:53 for reliable systemd-resolved Split-DNS over loopback (no firewalld/rp_filter drops)
-    let loopback_dns_addr = "127.0.0.1:53".parse::<SocketAddr>().unwrap();
-    let dns_server_loopback = DnsServer::new(loopback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
+    // A pure socket client: no TUN, no system routes, no admin privileges.
+    // DNS runs on the configured loopback address.
+    let dns_server = DnsServer::new(dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
         .with_doh(doh_url.clone());
     tokio::spawn(async move {
-        if let Err(e) = dns_server_loopback.run().await {
-            tracing::warn!("Failed to bind loopback DNS server on {}: {:?}", loopback_dns_addr, e);
+        if let Err(e) = dns_server.run().await {
+            tracing::error!("DNS server error: {:?}", e);
         }
     });
 
-    // Also bind on TUN IP (100.64.0.1:53)
-    let primary_dns_addr = SocketAddr::new(IpAddr::V4(tun_ip), 53);
-    let dns_server_primary = DnsServer::new(primary_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
-        .with_doh(doh_url.clone());
-    // The TUN address may not be bindable right after the interface is created (Windows assigns it asynchronously).
-    // run() returns once the sockets are bound, so wait here before routes and Split-DNS are configured.
-    let mut last_err = None;
-    for _ in 0..20 {
-        match dns_server_primary.run().await {
-            Ok(()) => {
-                last_err = None;
-                break;
-            }
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-        }
-    }
-    if let Some(e) = last_err {
-        tracing::warn!("Failed to bind DNS server on {}: {:?}", primary_dns_addr, e);
-    }
-
-    // Also run local DNS listener on 127.0.0.1:1053 for manual test queries
-    let fallback_dns_addr = dns_addr;
-    if fallback_dns_addr != primary_dns_addr && fallback_dns_addr != loopback_dns_addr {
-        let dns_server_local = DnsServer::new(fallback_dns_addr, upstream_dns, Arc::clone(&router), fake_pool.clone())
-            .with_doh(doh_url.clone());
-        tokio::spawn(async move {
-            let _ = dns_server_local.run().await;
-        });
-    }
-
-    // Step 3: Apply system routing and Split-DNS in systemd-resolved
-    let route_mgr = SystemRouteManager::new(&tun_name);
-    let included_cidrs = router.effective_included_cidrs();
-
-    // IPv6 takeover. Without the synthetic AAAA range a resource with a real
-    // AAAA record is reached *directly*, bypassing ZTA entirely — a policy hole
-    // even when IPv4 steering looks healthy. Assigning the ULA plus the
-    // fd00:64::/96 route keeps those flows inside the tunnel.
-    let v6_enabled = !no_ipv6;
-    if v6_enabled {
-        if let Err(e) = route_mgr.configure_ipv6(&tun_ipv6.to_string()) {
-            tracing::warn!(
-                "IPv6 takeover disabled: could not assign {} to {}: {:#}",
-                tun_ipv6,
-                tun_name,
-                e
-            );
-        }
-    } else {
-        tracing::info!("IPv6 takeover disabled (--no-ipv6): AAAA for corporate names stays NODATA");
-    }
-
-    if let Err(e) = route_mgr.apply_routes(&included_cidrs) {
-        tracing::error!("Failed to install TUN routes: {:#}", e);
-    }
-    let v6_cidrs = included_cidrs.iter().filter(|c| matches!(c, ipnet::IpNet::V6(_))).count();
-    if v6_enabled {
-        tracing::info!(
-            "IPv6 takeover active: {}::/96 routes in bind, {} policy IPv6 prefix(es) applied",
-            open_cisco_zta::net::fakeip::FAKE_V6_NET.trim_end_matches("/96"),
-            v6_cidrs
-        );
-    } else if v6_cidrs > 0 {
-        tracing::warn!(
-            "Policy carries {} IPv6 CIDR(s) but --no-ipv6 is set; those prefixes are NOT routed. \
-             Corporate AAAA answers stay NODATA to avoid a silent bypass.",
-            v6_cidrs
-        );
-    }
-
-    let search_domains = router.pruned_search_domains();
-
-    // Point systemd-resolved to 127.0.0.1 for instant, reliable resolution over loopback.
-    // Windows NRPT rules need a routable resolver address, so use the TUN IP there.
-    let split_dns_ip = split_dns_target(tun_ip);
-    if let Err(e) = route_mgr.configure_split_dns(&split_dns_ip, &search_domains) {
-        tracing::error!("Failed to configure split DNS: {:#}", e);
-    }
-
-    // Step 4: Recover from network changes and system resume.
-    //
-    // The official client owns this via `NetworkChangeService` and
-    // `PowerEventMonitor`. Without it, a Wi-Fi roam / DHCP lease change leaves
-    // the TUN routes and NRPT rules bound to the old interface, and a resume
-    // leaves the cached HTTP/2 mux socket bound to a dead local address —
-    // both surface as "connected but nothing loads" until the next policy sync
-    // happens to arrive. Rebuild all three, then refresh the proxy session so
-    // the posture cookie is re-attached to the new connection.
+    // Network changes / sleep resume invalidate the cached HTTP/2 connection.
+    // Without TUN there are no routes to rebuild; drop only the mux connection
+    // and refresh session keepalive/posture.
     let watch_runtime = tokio::runtime::Handle::current();
-    let watch_router = Arc::clone(&router);
     let watch_mux = Arc::clone(&mux);
-    let watch_tun = tun_name.clone();
-    let watch_dns_ip = split_dns_ip.clone();
     let _net_watch = match open_cisco_zta::net::netwatch::spawn(move |event| {
         let runtime = watch_runtime.clone();
-        let router = Arc::clone(&watch_router);
         let mux = Arc::clone(&watch_mux);
-        let tun = watch_tun.clone();
-        let dns_ip = watch_dns_ip.clone();
         runtime.spawn(async move {
             let reason = match event {
-                open_cisco_zta::net::netwatch::NetEvent::Resumed => {
-                    "system resumed from sleep"
-                }
-                open_cisco_zta::net::netwatch::NetEvent::InterfaceChanged => {
-                    "network interface changed"
-                }
+                open_cisco_zta::net::netwatch::NetEvent::Resumed => "system resumed from sleep",
+                open_cisco_zta::net::netwatch::NetEvent::InterfaceChanged => "network interface changed",
             };
-            tracing::warn!("{}: rebuilding routes, Split-DNS and proxy connection", reason);
-
-            let route_mgr = SystemRouteManager::new(&tun);
-            if let Err(e) = route_mgr.apply_routes(&router.effective_included_cidrs()) {
-                tracing::warn!("Failed to rebuild routes after {}: {:#}", reason, e);
-            }
-            if let Err(e) = route_mgr.configure_split_dns(&dns_ip, &router.pruned_search_domains()) {
-                tracing::warn!("Failed to rebuild split DNS after {}: {:#}", reason, e);
-            }
-
+            tracing::warn!("{}: resetting proxy connections", reason);
             mux.reset_connections(reason).await;
             open_cisco_zta::dataplane::keepalive::trigger();
             open_cisco_zta::dataplane::posture_report::trigger();
@@ -572,23 +402,22 @@ pub(crate) async fn cmd_run(
     }) {
         Ok(guard) => Some(guard),
         Err(e) => {
-            tracing::warn!(
-                "Network-change recovery disabled: {:#} — routes will only be rebuilt on config sync",
-                e
-            );
+            tracing::warn!("Network-change recovery disabled: {:#}", e);
             None
         }
     };
 
-    println!("Open Cisco ZTNA All-in-One is active!");
-    println!("  - Interface : {} ({})", tun_name, tun_ip);
-    println!("  - DNS       : {}:53 (UDP/TCP) -> Split-DNS for {:?}", tun_ip, search_domains);
-    println!("  - SOCKS5h   : socks5h://{}", socks_addr);
+    tracing::info!(
+        "Running socket-only mode: proxies on {}, DNS on {}",
+        socks_addr,
+        dns_addr
+    );
+    println!("ZTNA socket proxy running");
+    println!("  - SOCKS5h : socks5h://{}", socks_addr);
+    println!("  - HTTP    : http://{} (CONNECT)", socks_addr);
+    println!("  - DNS     : udp/tcp://{}", dns_addr);
     println!("Press Ctrl+C to stop.");
     wait_for_shutdown_signal().await?;
-
-    println!("\nShutting down. Cleaning up network routes...");
-    let _ = route_mgr.cleanup();
     println!("Done.");
 
     Ok(())
