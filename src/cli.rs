@@ -313,6 +313,15 @@ pub(crate) enum Commands {
                     server-side device record (and the DHA key binding) stable across re-runs."
         )]
         new_id: bool,
+
+        #[arg(
+            long,
+            help = "Explicitly allow a new DHA registration even though this config directory \
+                    already contains an enrollment. Each DHA enrollInit creates a new server-side \
+                    device record; only use this for a genuinely new identity or after an \
+                    administrator cleaned the tenant's device records."
+        )]
+        force_reregister: bool,
     },
 
     #[command(about = "Import enrollment & config from an installed official Cisco Secure Client, reusing its Windows certificate-store (TPM) mTLS identity")]

@@ -142,6 +142,7 @@ async fn main() -> Result<()> {
             os_profile,
             allow_root,
             new_id,
+            force_reregister,
         } => {
             commands::enrollment::cmd_enroll(
                 &config_mgr,
@@ -150,6 +151,7 @@ async fn main() -> Result<()> {
                 os_profile,
                 allow_root,
                 new_id,
+                force_reregister,
             )
             .await
         }

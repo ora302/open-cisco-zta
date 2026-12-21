@@ -37,6 +37,7 @@ open-cisco-zta enroll [OPTIONS]
 | `--token <JWT>` | String | *None* | Pass corporate SSO JWT token directly to bypass automated browser login. |
 | `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | `auto` | OS posture profile (`auto`, `linux`, `windows`, `macos`). |
 | `--allow-root` | Flag | `false` | Allow running enrollment as root/sudo (normally blocked to protect browser cookies and user permissions). |
+| `--force-reregister` | Flag | `false` | Explicitly allow DHA enrollment when the config directory already contains enrollment state. Each DHA `enrollInit` creates a new server-side device record; use only for a genuinely new identity or after cleaning orphan records. |
 | `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom directory to save configuration and certificates. |
 
 #### Examples
@@ -182,7 +183,7 @@ open-cisco-zta renewal-status [OPTIONS]
 | Variable | Meaning | Default |
 | :--- | :--- | :--- |
 | `ZTA_RENEW_WINDOW_DAYS` | Days before expiry the window opens | `30` |
-| `ZTA_AUTO_RENEW` | `1` = daemon renews automatically inside the window | off |
+| `ZTA_AUTO_RENEW` | `1` = daemon renews automatically inside the window (PEM identities renew via `client_key.pem`; Windows-store identities use the CNG/TPM key) | off |
 | `ZTA_AUTO_INSTALL_RENEWED` | `1`/`0` = install the renewed pair into `LocalMachine\MY` | follows `ZTA_AUTO_RENEW` |
 
 The daemon checks expiry every hour (and once at startup). Inside the window, with `ZTA_AUTO_RENEW=1`, it:

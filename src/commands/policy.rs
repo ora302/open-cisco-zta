@@ -211,5 +211,5 @@ pub(crate) async fn cmd_reenroll(
     // The identity files were just deleted, so there is nothing to reuse and the
     // user asked for a fresh enrollment: force a new client_generated_id rather
     // than depending on what happens to survive on disk.
-    super::enrollment::cmd_enroll(mgr, token, None, os_profile, allow_root, true).await
+    super::enrollment::cmd_enroll(mgr, token, None, os_profile, allow_root, true, true).await
 }

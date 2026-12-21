@@ -109,6 +109,7 @@ pub(crate) async fn cmd_enroll(
     os_profile: OsProfile,
     allow_root: bool,
     new_id: bool,
+    force_reregister: bool,
 ) -> Result<()> {
     open_cisco_zta::control::check_enroll_privileges(allow_root)?;
 
@@ -119,6 +120,60 @@ pub(crate) async fn cmd_enroll(
     use std::io::{self, Write};
     use std::process::Command;
     use uuid::Uuid;
+
+    // `dhaEnrollInit` is INSERT-only on the server: every call creates a new
+    // device record, even when the same DHA public key is reused. Repeated
+    // enrollment attempts therefore leave orphan records under one key hash
+    // and make subsequent ACME issuance fail with rejectedIdentifier. Never
+    // start that flow implicitly when this config directory already has an
+    // enrollment; make the operator opt in explicitly after cleaning the
+    // tenant-side records or when intentionally creating a new device.
+    let dir_for_guard = mgr.base_dir();
+    let existing_enrollment = dir_for_guard.join("enrollment.json").exists();
+    let existing_markers = [
+        "enrollment.json",
+        "dr_jwt.txt",
+        "done_jwt.txt",
+        "dpop_key.pem",
+        "dha_dpop_key.pem",
+        "client_cert.pem",
+    ]
+    .iter()
+    .filter(|name| dir_for_guard.join(name).exists())
+    .copied()
+    .collect::<Vec<_>>();
+    if !existing_markers.is_empty() && !force_reregister {
+        let where_ = dir_for_guard.display();
+        let mut msg = format!(
+            "Refusing to run a full enrollment: {} already contains identity state ({}).\n\
+             Each dhaEnrollInit call creates a NEW server-side device record; repeating enroll \
+             can pile up orphan records under one key and cause ACME rejectedIdentifier.\n\
+             Use one of these instead:\n\
+               - existing identity is working: run `open-cisco-zta -c <dir> run`\n\
+               - identity is expired but still valid: use ACME renewal (acme-renew) or keep it as-is\n\
+               - genuinely new device or tenant records were cleaned: add --force-reregister\n\
+               - keep a separate config per identity: pass a different -c/--config-dir",
+            where_,
+            existing_markers.join(", "),
+        );
+        if existing_enrollment {
+            if let Ok(state) = mgr.load_enrollment() {
+                msg.push_str(&format!(
+                    "\nCurrent enrollment: device={} cert_source={}",
+                    state.ztna_device_id,
+                    state.cert_source.as_deref().unwrap_or("pem")
+                ));
+            }
+        }
+        anyhow::bail!(msg);
+    }
+    if force_reregister && !existing_markers.is_empty() {
+        println!(
+            "[!] --force-reregister set: existing identity state in {} will be used for a new DHA \
+             registration. This may create another server-side device record.",
+            dir_for_guard.display()
+        );
+    }
 
     println!("================================================================================");
     println!("                     Open Cisco ZTNA Client Enrollment                         ");
@@ -637,11 +692,9 @@ pub(crate) async fn cmd_enroll(
     println!("Configuration directory: {:?}", mgr.base_dir());
     println!("You can now run:");
     #[cfg(target_os = "windows")]
-    println!("  open-cisco-zta.exe run\n");
-    #[cfg(target_os = "macos")]
-    println!("  open-cisco-zta run --proxy-only\n");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    println!("  sudo open-cisco-zta run\n");
+    println!("  open-cisco-zta.exe -c {:?} run\n", mgr.base_dir());
+    #[cfg(not(target_os = "windows"))]
+    println!("  open-cisco-zta -c {:?} run\n", mgr.base_dir());
 
     Ok(())
 }
