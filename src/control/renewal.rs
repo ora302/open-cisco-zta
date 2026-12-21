@@ -26,7 +26,7 @@
 //! * Installing is on by default once `ZTA_AUTO_RENEW=1`, and can be disabled
 //!   with `ZTA_AUTO_INSTALL_RENEWED=0` to keep generating candidates only.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -438,7 +438,49 @@ async fn renew_once(base_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Replace the active PEM identity with a renewed pair, keeping the previous
+/// pair as timestamped backups. PEM renewal needs no Windows certificate store.
+fn install_renewed_pem(base_dir: &Path, cert: &Path, key: &Path) -> Result<String> {
+    let cert_bytes = std::fs::read(cert).with_context(|| format!("read {}", cert.display()))?;
+    let key_bytes = std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
+    let der = crate::crypto::cert_pem_to_der(&cert_bytes)?;
+    let leaf = openssl::x509::X509::from_der(&der).context("parse renewed leaf certificate")?;
+    let device_id = leaf
+        .subject_name()
+        .entries()
+        .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
+        .and_then(|e| e.data().to_string().ok())
+        .and_then(|cn| cn.strip_prefix("urn:cisco:sse:ztna:deviceid:").map(str::to_string))
+        .context("renewed PEM leaf has no ZTNA device-id CN")?;
+    if crate::crypto::days_until_expiry(&der)? <= 0 {
+        bail!("renewed PEM certificate is already expired");
+    }
+    let signing_key = openssl::pkey::PKey::private_key_from_pem(&key_bytes)
+        .context("parse renewed PEM private key")?;
+    if !leaf.public_key()?.public_eq(&signing_key) {
+        bail!("renewed PEM certificate and key do not match");
+    }
+    let cert_dst = base_dir.join("client_cert.pem");
+    let key_dst = base_dir.join("client_key.pem");
+    let stamp = now_unix();
+    if cert_dst.exists() {
+        std::fs::copy(&cert_dst, base_dir.join(format!("client_cert.pem.bak-{stamp}")))?;
+    }
+    if key_dst.exists() {
+        std::fs::copy(&key_dst, base_dir.join(format!("client_key.pem.bak-{stamp}")))?;
+    }
+    crate::config::write_private(&key_dst, &key_bytes)?;
+    std::fs::write(&cert_dst, &cert_bytes)?;
+    tracing::info!(
+        "renew-watch: installed renewed PEM identity for device {} ({} days left)",
+        device_id,
+        crate::crypto::days_until_expiry(&der)?
+    );
+    Ok(crate::crypto::sha1_thumbprint_hex(&der))
+}
+
 /// Imports the renewed pair into the store and returns the new thumbprint.
+/// PEM identities keep the renewed pair as the live client_cert/client_key.
 fn install_renewed(base_dir: &Path) -> Result<String> {
     let cert = base_dir.join(RENEWED_CERT);
     let key = base_dir.join(RENEWED_KEY);
@@ -450,13 +492,25 @@ fn install_renewed(base_dir: &Path) -> Result<String> {
             RENEWED_KEY
         );
     }
-    crate::control::cert_install::install_renewed_pair(&cert, &key, base_dir)
+    let is_pem_identity = crate::config::ConfigManager::with_dir(base_dir)
+        .load_enrollment()
+        .map(|e| e.cert_source.as_deref() == Some("pem"))
+        .unwrap_or(false);
+    if is_pem_identity {
+        install_renewed_pem(base_dir, &cert, &key)
+    } else {
+        crate::control::cert_install::install_renewed_pair(&cert, &key, base_dir)
+    }
 }
 
 /// Official parity for `ZtnaEnrollmentService::UpdateEnrollmentAfterCertRenewal`:
 /// the enrollment file records the certificate now in force.
 fn refresh_enrollment_metadata(base_dir: &Path) -> Result<()> {
     let mgr = crate::config::ConfigManager::with_dir(base_dir);
+    let is_pem_identity = mgr
+        .load_enrollment()
+        .map(|e| e.cert_source.as_deref() == Some("pem"))
+        .unwrap_or(false);
 
     // Re-read the live identity through the same lookup the data plane uses, so
     // the recorded values are observed rather than assumed.
@@ -468,11 +522,26 @@ fn refresh_enrollment_metadata(base_dir: &Path) -> Result<()> {
     let mut not_after: Option<String> = None;
 
     #[cfg(windows)]
-    {
+    if !is_pem_identity {
         if let Ok(id) = crate::crypto::schannel_identity::locate_ztna_cng_identity(None) {
             device_id = Some(id.device_id.clone());
             thumbprint = Some(crate::crypto::sha1_thumbprint_hex(&id.leaf_der));
             not_after = crate::crypto::not_after_rfc3339(&id.leaf_der).ok();
+        }
+    }
+    if is_pem_identity {
+        if let Ok(bytes) = std::fs::read(base_dir.join("client_cert.pem")) {
+            if let Ok(der) = crate::crypto::cert_pem_to_der(&bytes) {
+                thumbprint = Some(crate::crypto::sha1_thumbprint_hex(&der));
+                not_after = crate::crypto::not_after_rfc3339(&der).ok();
+                device_id = crate::crypto::inspect_certificate(&base_dir.join("client_cert.pem"))
+                    .ok()
+                    .and_then(|i| {
+                        i.san_entries
+                            .iter()
+                            .find_map(|s| s.strip_prefix("urn:cisco:sse:ztna:deviceid:").map(str::to_string))
+                    });
+            }
         }
     }
     #[cfg(target_os = "macos")]

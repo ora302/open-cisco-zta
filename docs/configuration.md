@@ -221,7 +221,7 @@ Key fields:
 - `config_sync_url`: Cloud URL used for dynamic policy sync via HTTP/1.1 mTLS.
 - `config_etag`: ETag string received during the last successful policy sync.
 - `os_profile`: OS posture profile selected during enrollment (`auto`, `linux`, `windows`, `macos`).
-- `cert_source`: `pem` (default, `client_cert.pem` + `client_key.pem`), `windows-store` (Windows CNG/TPM key used in place), or `remote` (delegate TLS signatures to another host over SSH; see [macos-remote-identity.md](macos-remote-identity.md)).
+- `cert_source`: `pem` (default, `client_cert.pem` + `client_key.pem`; includes self-enrolled ACME identities), `windows-store` (Windows CNG/TPM key used in place), or `remote` (delegate TLS signatures to another host over SSH; see [macos-remote-identity.md](macos-remote-identity.md)).
 - `cert_thumbprint`: SHA-1 thumbprint of the identity the data plane uses; also the default key selector for `cert_source = "remote"`.
 - `remote_signer`: `user@host:port` running `signer-serve.ps1`; required when `cert_source = "remote"`.
 - `remote_signer_script`: helper path on the remote host (default `C:\ProgramData\open-cisco-zta\signer-serve.ps1`).

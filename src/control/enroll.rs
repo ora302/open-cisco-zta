@@ -9,6 +9,64 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+/// Build the `ztna-renew` JWT with an already-loaded signing key. This is
+/// deliberately shared by the Windows CNG path and the PEM/P256 path: the CA
+/// accepts the proof only when the certificate key itself signs the challenge,
+/// regardless of whether that key lives in TPM/CNG or a local PEM file.
+pub fn build_renewal_jwt_with_signer(
+    token: &str,
+    x5c: &[String],
+    signer: &DpopSigner,
+) -> Result<String> {
+    let header = serde_json::json!({
+        "typ": "JWT",
+        "alg": "ES256",
+        "kid": "2019-01-01",
+        "x5c": x5c
+    });
+    let payload = serde_json::json!({ "token": token });
+
+    let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
+    let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?);
+    let input = format!("{h}.{p}");
+    let sig = signer.sign_jwt_es256(&input)?;
+    Ok(format!("{input}.{sig}"))
+}
+
+/// Build the renewal `x5c` chain from a PEM leaf certificate: leaf first, then
+/// every remaining certificate in the PEM bundle (normally the intermediate).
+/// The official client keeps the chain it received at issuance, and the CA
+/// expects the leaf key to sign the challenge. This helper also works for a
+/// self-enrolled PEM identity that has no CNG key container.
+pub fn renewal_x5c_from_pem(cert_pem: &str) -> Result<Vec<String>> {
+    let certs = openssl::x509::X509::stack_from_pem(cert_pem.as_bytes())
+        .context("parse client certificate PEM bundle")?;
+    if certs.is_empty() {
+        bail!("client certificate PEM contains no CERTIFICATE block");
+    }
+    let mut out = Vec::with_capacity(certs.len());
+    for cert in certs {
+        out.push(URL_SAFE_NO_PAD.encode(cert.to_der()?));
+    }
+    Ok(out)
+}
+
+/// Recover the leaf key's device id from a PEM certificate.
+pub fn device_id_from_pem_cert(cert_pem: &str) -> Result<String> {
+    let leaf = openssl::x509::X509::from_pem(cert_pem.as_bytes())
+        .context("parse client certificate leaf PEM")?;
+    let cn = leaf
+        .subject_name()
+        .entries()
+        .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
+        .and_then(|e| e.data().to_string().ok())
+        .context("client certificate has no subject CN")?;
+    cn.strip_prefix("urn:cisco:sse:ztna:deviceid:")
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .context("client certificate CN is not urn:cisco:sse:ztna:deviceid:<id>")
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct EnrollInitResponse {
     #[serde(rename = "sso-begin-url")]
@@ -1220,15 +1278,20 @@ impl EnrollmentService {
     /// Renewal-mode ACME issuance against an existing (official) enrollment:
     /// same order flow, but answers the `ztna-renew` challenge with the
     /// certificate-key-signed renewal JWT (see respond_challenge_renewal).
-    #[cfg(target_os = "windows")]
-    pub async fn issue_certificate_renewal(
+    ///
+    /// `signer` is the certificate-bound P-256 key used to build the renewal
+    /// JWT. For the Windows official-store path it is a CNG-backed signer; for
+    /// a self-enrolled PEM identity it is the local `client_key.pem` signer.
+    /// Keeping the parameter explicit avoids silently falling back to a DPoP
+    /// enrollment key, which the CA rejects for renewal.
+    pub async fn issue_certificate_renewal_with_signer(
         &self,
         acme_dir_url: &str,
         device_id: &str,
         enrollment_id: &str,
         san_map: &HashMap<String, String>,
         dpop: &DpopSigner,
-        key_container: &str,
+        renewal_signer: &DpopSigner,
         x5c: &[String],
         output_dir: &Path,
         challenge_type: &str,
@@ -1236,10 +1299,9 @@ impl EnrollmentService {
         let mut san_uris: Vec<String> = san_map.iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
         san_uris.sort();
 
-        // ---- Experiment line 2: CSR key reuse ----
-        // ZTA_ACME_CSR_KEY=<pem path>: build the CSR from an existing key
-        // instead of a fresh random one (tests server check that CSR pubkey
-        // matches the device's persisted key).
+        // CSR key reuse is retained for A/B experiments. For PEM renewal the
+        // caller can keep the current client key by setting ZTA_ACME_CSR_KEY;
+        // otherwise a fresh P-256 key is generated.
         let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("ZTA_ACME_CSR_KEY") {
             let pem = std::fs::read_to_string(&path)?;
             let csr = AcmeClient::generate_csr_from_key_pem(&san_uris, device_id, &pem)?;
@@ -1256,11 +1318,6 @@ impl EnrollmentService {
             acme.set_account_key_pem(&pem)?;
             println!("  ACME account key: {}", path);
         }
-        // ---- Experiment line 1: CNG-backed account key ----
-        // ZTA_ACME_ACCOUNT_CNG=<container>: sign ACME JWS with a persisted
-        // hardware key (official-agent parity). Provider defaults to the
-        // Microsoft Platform Crypto Provider; override with
-        // ZTA_ACME_ACCOUNT_CNG_PROVIDER.
         #[cfg(target_os = "windows")]
         if let Ok(container) = std::env::var("ZTA_ACME_ACCOUNT_CNG") {
             let provider = std::env::var("ZTA_ACME_ACCOUNT_CNG_PROVIDER")
@@ -1288,7 +1345,6 @@ impl EnrollmentService {
             .await
             .context("Failed to submit ACME order")?;
 
-        // ---- Experiment line 3: list all server-offered challenge types ----
         if std::env::var("ZTA_ACME_LIST_CHALLENGES").is_ok() {
             for authz_url in &order.authorizations {
                 match acme.list_challenge_types(authz_url, &dir.new_nonce).await {
@@ -1300,22 +1356,12 @@ impl EnrollmentService {
             }
         }
 
-        // ---- Experiment line 3: prefer ztna-c-renew when offered ----
-        // ZTA_ACME_PREFER_C_RENEW=1: if the server offers ztna-c-renew, answer
-        // that instead of ztna-renew (both use the same renewal JWT path in
-        // the official HandleChallenge handler).
         let prefer_c_renew = std::env::var("ZTA_ACME_PREFER_C_RENEW")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        println!("  [ACME 4/5] Answering renewal challenge with renewal JWT...");
+        println!("  [ACME 4/5] Answering renewal challenge with certificate-bound JWT...");
         let mut answered_renew: Vec<String> = Vec::new();
         for authz_url in &order.authorizations {
-            // The normal path always answers `ztna-renew`. `--challenge-type`
-            // exists solely so a diagnosis run can answer the *other*
-            // challenge on the same authorization (`ztna-jwt`) with the same
-            // renewal JWT. If that one is accepted while `ztna-renew` is
-            // rejected, the refusal belongs to the ztna-renew branch and not
-            // to the JWT, the certificate, or the identifier.
             let explicit = !challenge_type.eq_ignore_ascii_case("ztna-renew");
             let wanted = if explicit {
                 challenge_type
@@ -1344,36 +1390,15 @@ impl EnrollmentService {
             };
             println!("  answering challenge type: {}", chall.r#type);
             let token = chall.token.clone().unwrap_or_default();
-            let renewal_jwt = Self::build_renewal_jwt(&token, x5c, key_container)
-                .context("Failed to build renewal JWT")?;
+            let renewal_jwt = build_renewal_jwt_with_signer(&token, x5c, renewal_signer)
+                .context("Failed to build renewal JWT with certificate key")?;
             println!("  renewal JWT: {}...", renewal_jwt.chars().take(60).collect::<String>());
-            // Opt-in full dump: the truncation above hides the header, and the
-            // header is exactly what has to be compared against the official
-            // agent's generateRenewalJwt output when a challenge is refused.
-            if std::env::var("ZTA_DUMP_RENEWAL_JWT").ok().as_deref() == Some("1") {
-                let parts: Vec<&str> = renewal_jwt.split('.').collect();
-                for (label, idx) in [("header", 0usize), ("payload", 1)] {
-                    if let Some(seg) = parts.get(idx) {
-                        if let Ok(raw) =
-                            base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(seg)
-                        {
-                            println!("  renewal JWT {label}: {}", String::from_utf8_lossy(&raw));
-                        }
-                    }
-                }
-                if let Some(sig) = parts.get(2) {
-                    println!("  renewal JWT signature: {} chars", sig.len());
-                }
-            }
-
             acme.respond_challenge_renewal(&chall.url, &dir.new_nonce, &renewal_jwt, dpop)
                 .await
                 .context("Failed to respond to ztna-renew challenge")?;
             answered_renew.push(chall.url.clone());
         }
 
-        // Official alignment: poll the challenge status until "valid" before
-        // finalizing (RespondToChallengeHandler 0x90c985).
         println!("  [ACME 4b/5] Polling challenge status until valid (official flow)...");
         for chall_url in &answered_renew {
             acme.poll_challenge_valid(chall_url, &dir.new_nonce, 20)
@@ -1386,7 +1411,6 @@ impl EnrollmentService {
             .finalize_order(&order.finalize, &dir.new_nonce, &der_csr)
             .await
             .context("Failed to finalize ACME order")?;
-
         let valid_order = if finalized.status == "valid" && finalized.certificate.is_some() {
             finalized
         } else {
@@ -1394,11 +1418,9 @@ impl EnrollmentService {
                 .await
                 .context("Failed waiting for ACME order validation")?
         };
-
         let cert_url = valid_order
             .certificate
             .context("ACME order has no certificate URL")?;
-
         let cert_chain_pem = acme
             .download_certificate(&cert_url, &dir.new_nonce)
             .await
@@ -1406,7 +1428,6 @@ impl EnrollmentService {
 
         let cert_file = output_dir.join("client_cert_renewed.pem");
         let key_file = output_dir.join("client_key_renewed.pem");
-
         fs::create_dir_all(output_dir)
             .with_context(|| format!("Failed to create output directory {:?}", output_dir))?;
         crate::config::write_private(&key_file, priv_key_pem.as_bytes())?;
@@ -1415,6 +1436,65 @@ impl EnrollmentService {
 
         println!("  [+] Renewal challenge accepted — certificate chain downloaded!");
         Ok(())
+    }
+
+    /// PEM/software certificate renewal for a self-enrolled identity.
+    pub async fn issue_certificate_renewal_with_pem(
+        &self,
+        acme_dir_url: &str,
+        device_id: &str,
+        enrollment_id: &str,
+        san_map: &HashMap<String, String>,
+        _dpop: &DpopSigner,
+        key_pem: &str,
+        x5c: &[String],
+        output_dir: &Path,
+        challenge_type: &str,
+    ) -> Result<()> {
+        let renewal_signer = DpopSigner::from_pem(key_pem)
+            .context("parse client_key.pem for renewal challenge")?;
+        self.issue_certificate_renewal_with_signer(
+            acme_dir_url,
+            device_id,
+            enrollment_id,
+            san_map,
+            &renewal_signer,
+            &renewal_signer,
+            x5c,
+            output_dir,
+            challenge_type,
+        )
+        .await
+    }
+
+    /// Compatibility wrapper for callers that have a CNG key container.
+    #[cfg(target_os = "windows")]
+    pub async fn issue_certificate_renewal(
+        &self,
+        acme_dir_url: &str,
+        device_id: &str,
+        enrollment_id: &str,
+        san_map: &HashMap<String, String>,
+        dpop: &DpopSigner,
+        key_container: &str,
+        x5c: &[String],
+        output_dir: &Path,
+        challenge_type: &str,
+    ) -> Result<()> {
+        let renewal_signer =
+            DpopSigner::from_cng(key_container).context("CNG renewal signer unavailable")?;
+        self.issue_certificate_renewal_with_signer(
+            acme_dir_url,
+            device_id,
+            enrollment_id,
+            san_map,
+            dpop,
+            &renewal_signer,
+            x5c,
+            output_dir,
+            challenge_type,
+        )
+        .await
     }
 }
 
@@ -1669,11 +1749,31 @@ impl EnrollmentService {
     ) -> Result<()> {
         bail!("certificate renewal with the CNG key is only available on Windows")
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renewal_jwt_uses_certificate_key_es256() {
+        let signer = DpopSigner::new_random();
+        let jwt = build_renewal_jwt_with_signer(
+            "challenge-token",
+            &["leaf-der-base64".to_string()],
+            &signer,
+        )
+        .unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "ES256");
+        assert_eq!(header["kid"], "2019-01-01");
+        assert_eq!(header["x5c"][0], "leaf-der-base64");
+        assert!(!parts[2].is_empty());
+    }
 
     /// The non-Windows Duo fallback must persist one software key and produce
     /// a signature the server can verify over SHA256(SHA256(payload)).

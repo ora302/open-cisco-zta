@@ -80,6 +80,30 @@ pub struct DpopSigner {
 }
 
 impl DpopSigner {
+    /// Sign an arbitrary JWT-like signing input with this P-256 signer and
+    /// return the JOSE ES256 (raw r||s) signature as base64url. Used for the
+    /// certificate-bound `ztna-renew` JWT, which is not a DPoP proof but is
+    /// signed by the same client identity key.
+    pub fn sign_jwt_es256(&self, signing_input: &str) -> Result<String> {
+        let raw_sig: Vec<u8> = match &self.backend {
+            DpopBackend::Local(signing_key) => {
+                let signature: Signature = signing_key.sign(signing_input.as_bytes());
+                signature.to_bytes().to_vec()
+            }
+            #[cfg(windows)]
+            DpopBackend::Cng(ext) => {
+                let digest = Sha256::digest(signing_input.as_bytes());
+                crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov(
+                    &ext.key_name,
+                    &digest,
+                    &ext.provider,
+                )
+                .context("CNG JWT signature failed")?
+            }
+        };
+        Ok(URL_SAFE_NO_PAD.encode(raw_sig))
+    }
+
     pub fn new_random() -> Self {
         let mut rng = rand::thread_rng();
         let signing_key = SigningKey::random(&mut rng);

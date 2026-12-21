@@ -314,6 +314,90 @@ pub(crate) async fn cmd_acme_renew(
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| mgr.base_dir().to_path_buf());
 
+    // Self-enrolled PEM identities do not have a CNG key container. Renew with
+    // the local client_key.pem: the CA binds the renewal challenge to the
+    // certificate key, and the challenge JWT is signed by a signer loaded from
+    // that same certificate key. Keep the Windows store/TPM path below for
+    // official identities.
+    let pem_cert_path = mgr.base_dir().join("client_cert.pem");
+    let pem_key_path = mgr.base_dir().join("client_key.pem");
+    let use_pem_identity = leaf_cert_override.is_none()
+        && key_container_override.is_none()
+        && pem_cert_path.exists()
+        && pem_key_path.exists()
+        && mgr
+            .load_enrollment()
+            .map(|e| e.cert_source.as_deref() == Some("pem"))
+            .unwrap_or(false);
+    if use_pem_identity {
+        let cert_pem = fs::read_to_string(&pem_cert_path)
+            .with_context(|| format!("read {}", pem_cert_path.display()))?;
+        let key_pem = fs::read_to_string(&pem_key_path)
+            .with_context(|| format!("read {}", pem_key_path.display()))?;
+        let leaf_der = open_cisco_zta::crypto::cert_pem_to_der(cert_pem.as_bytes())?;
+        let device_id = open_cisco_zta::control::enroll::device_id_from_pem_cert(&cert_pem)?;
+        let x5c = open_cisco_zta::control::enroll::renewal_x5c_from_pem(&cert_pem)?;
+        if x5c.len() < 2 {
+            anyhow::bail!(
+                "{} contains only a leaf certificate; renewal requires the intermediate \
+                 certificate too (append the CA chain to client_cert.pem)",
+                pem_cert_path.display()
+            );
+        }
+        let mut san_map = HashMap::new();
+        let leaf = openssl::x509::X509::from_der(&leaf_der).context("parse client leaf")?;
+        if let Some(sans) = leaf.subject_alt_names() {
+            for name in sans {
+                if let Some(uri) = name.uri() {
+                    if let Some((k, v)) = uri.rsplit_once(':') {
+                        if k.starts_with("urn:") && !v.is_empty() {
+                            san_map.insert(k.to_string(), v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if san_map.is_empty() {
+            anyhow::bail!("client_cert.pem has no urn:* SAN URIs");
+        }
+        let enrollment_id = enrollment_id_override
+            .map(str::to_string)
+            .or_else(|| {
+                fs::read_to_string(mgr.base_dir().join("done_jwt.txt"))
+                    .ok()
+                    .and_then(|t| acme_enrollment_id_from_done_jwt(&t))
+            })
+            .unwrap_or_else(|| device_id.clone());
+        let mut acme_dir_url =
+            "https://prod.acme.sse.cisco.com/acme/acme/directory".to_string();
+        if let Ok(e) = mgr.load_enrollment() {
+            if let Some(u) = e.acme_dir_url {
+                acme_dir_url = u;
+            }
+        }
+        // The renewal wrapper signs both the certificate-bound renewal JWT
+        // and the DPoP proof with client_key.pem; no enrollment DPoP key is
+        // involved in this path.
+        let dpop = DpopSigner::from_pem(&key_pem)
+            .context("parse client_key.pem for renewal proof")?;
+        println!("  PEM identity renewal: device={} cert={}", device_id, pem_cert_path.display());
+        let svc = EnrollmentService::new();
+        return svc
+            .issue_certificate_renewal_with_pem(
+                &acme_dir_url,
+                &device_id,
+                &enrollment_id,
+                &san_map,
+                &dpop,
+                &key_pem,
+                &x5c,
+                &out_dir,
+                challenge_type,
+            )
+            .await
+            .context("PEM ACME renewal failed");
+    }
+
     // --- Leaf certificate + device id -----------------------------------
     let (leaf_der, device_id, container, provider) = match leaf_cert_override {
         Some(p) => {
