@@ -1,0 +1,26 @@
+From 0ff9fc98f4e5f953f0273e3bb40010f158e8b7d2 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Fri, 25 Dec 2026 00:18:00 +0800
+Subject: [PATCH] docs: align architecture with 60 min re-auth margin and retry
+ behaviour
+
+---
+ docs/architecture.md | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/docs/architecture.md b/docs/architecture.md
+index e5b7a3a..1d347a6 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -339,7 +339,7 @@ The Windows/macOS reliability work added a state layer around the data plane. It
+ 
+ - **Credentials.** `proxy_auth` stores the SSO-issued proxy token (`proxy_auth_token`), parses the `407` challenge (`scope`, `resource`, `tokenurl`, `authorizeurl`) and exchanges a one-shot authorization code over mTLS. `token_cache` keeps per-`(scope, resource)` entries in `proxy_auth_cache.json`; the scope is `sse-zta-sso-reauth`, the resource is the CONNECT authority, entries expire 60 s early, and `reload_from_disk` lets a long-running daemon observe a token written by `reauth`. A token only counts as refreshed when its `iat` is newer, not merely different.
+ - **Cookies and verdicts.** `proxy_cookies` captures `Set-Cookie` per headend (`proxy_cookies.json`, 45 min default TTL, 24 h cap) and echoes it on later CONNECTs so the `posture-cookie` session stays attached. `verdict_cache` remembers authored refusals such as `403` by authority for `60s` (`ZTA_BLOCK_VERDICT_TTL_SECS`, `0` disables) and any `200 OK` clears the entry. Transport failures, `407` and gateway `5xx` are never cached as verdicts.
+-- **Zero-touch re-auth.** `control/auto_reauth.rs` is a supervisor state machine: one browser attempt per 407 flow, failure backoff 5/10/20/30 min, and `ZTA_AUTO_REAUTH=0` disables it. Proactive refresh prefers the session clock (`time-of-authn` + 24 h, computed by `time_until_session_end`) and falls back to the token's `exp` (`time_until_expiry`), minus `ZTA_REAUTH_MARGIN_MINS` (default 5 min). A Windows LocalSystem service runs in session 0 with no desktop, so the child `reauth` is launched into the logged-on user's session with `WTSQueryUserToken` + `CreateProcessAsUserW`; macOS LaunchAgent and Linux proxy-only spawn it directly. `proxy_reauth_gave_up.txt` records an exhausted flow across restarts.
++- **Zero-touch re-auth.** `control/auto_reauth.rs` is a supervisor state machine: one browser attempt per 407 burst (`BASE_INTERVAL`), failure backoff 5/10/20/30 min with no give-up so a missed Duo approval is retried, and `ZTA_AUTO_REAUTH=0` disables it. The child `reauth` gets a 15 min cookie-capture timeout (`CHILD_TIMEOUT_SECS=900`) and exits directly on timeout instead of falling back to stdin, since a service-launched child has no interactive input. Proactive refresh prefers the session clock (`time-of-authn` + 24 h, computed by `time_until_session_end`) and falls back to the token's `exp` (`time_until_expiry`), minus `ZTA_REAUTH_MARGIN_MINS` (default 60 min), so the browser window opens an hour before the 24 h cliff for a human-paced Duo approval. A Windows LocalSystem service runs in session 0 with no desktop, so the child `reauth` is launched into the logged-on user's session with `WTSQueryUserToken` + `CreateProcessAsUserW`; macOS LaunchAgent and Linux proxy-only spawn it directly.
+ - **Session keepalive.** `keepalive.rs` opens a lightweight CONNECT through the `MuxSet` every `600s` (`ZTA_KEEPALIVE_SECS`) using rotating candidate authorities (up to `MAX_PROBES_PER_TICK = 4` per tick), because the proxy treats a device as offline after roughly 15 minutes without a refreshed posture-cookie. This is separate from the HTTP/2 PING keepalive and the per-stream 28 s DATA keepalive.
+ - **Native posture.** `posture_inventory.rs` collects real host facts (OS build, machine GUID, firewall/encryption state, TPM, security agents, screen lock, `.NET` runtimes); `posture_payload.rs` builds Duo `HealthCheckData`; `posture_report.rs` signs it with the registered device key and POSTs every `320s` (`ZTA_POSTURE_INTERVAL_SECS`, minimum `310`), retrying transient `400 INVALID_BASE64_PAYLOAD` replication lag. `posture_health.rs` marks posture stale after 2 failures / 660 s and provides retry backoff. This path is distinct from the `plugins/acidex.rs` `x-acidex-*` profile metadata attached to every flow.
+ 
+-- 
+2.55.0.windows.3
+
