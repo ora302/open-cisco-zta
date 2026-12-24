@@ -136,3 +136,9 @@
 0137-dpop-backend-enum.patch
 0138-hide-experimental-subcommands.patch
 0139-server-policy-all-backends.patch
+0140-socket-only-proxy-http-connect.patch
+0141-pem-identity-renewal.patch
+0142-force-reregister-guard.patch
+0143-macos-acidex-payload-device-id.patch
+0144-macos-keychain-renewal-consistency.patch
+0145-release-0.2.7.patch

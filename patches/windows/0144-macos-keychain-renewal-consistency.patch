@@ -1,0 +1,83 @@
+From 377f33cdb22659ad5a522b7267165f29652ff056 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Thu, 24 Dec 2026 09:46:04 +0800
+Subject: [PATCH] fix(macos): keep Keychain identity consistent after PEM
+ renewal
+
+install_renewed_pem now seals the renewed cert/key pair into the login Keychain when keychain is enabled, so the live TLS handshake and renewal status use the new certificate. In create_ssl_connector, skip loading a PEM private key when a complete Keychain identity was already loaded, avoiding a mismatched Keychain leaf plus fresh PEM key pair.
+
+Verified: cargo test --locked (lib 233 passed/1 ignored, bin 21 passed).
+Revert: git revert this commit.
+---
+ src/control/renewal.rs | 13 +++++++++++++
+ src/crypto/mod.rs      | 30 ++++++++++++++++--------------
+ 2 files changed, 29 insertions(+), 14 deletions(-)
+
+diff --git a/src/control/renewal.rs b/src/control/renewal.rs
+index f40caa2..4900dbf 100644
+--- a/src/control/renewal.rs
++++ b/src/control/renewal.rs
+@@ -471,6 +471,19 @@ fn install_renewed_pem(base_dir: &Path, cert: &Path, key: &Path) -> Result<Strin
+     }
+     crate::config::write_private(&key_dst, &key_bytes)?;
+     std::fs::write(&cert_dst, &cert_bytes)?;
++    // On macOS the TLS layer prefers the login-Keychain copy. Renewing only
++    // the PEM files would leave the live handshake on the old certificate (and
++    // renewal-status would keep reporting the old expiry). Seal the renewed
++    // pair into the same Keychain item that enrollment created.
++    #[cfg(target_os = "macos")]
++    if crate::crypto::keychain::enabled() {
++        let cert_pem = std::str::from_utf8(&cert_bytes)
++            .context("renewed certificate PEM is not UTF-8")?;
++        let key_pem = std::str::from_utf8(&key_bytes)
++            .context("renewed private key PEM is not UTF-8")?;
++        crate::crypto::keychain::store(cert_pem, key_pem)
++            .context("update macOS Keychain after PEM renewal")?;
++    }
+     tracing::info!(
+         "renew-watch: installed renewed PEM identity for device {} ({} days left)",
+         device_id,
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index e29ad46..f8d5c78 100644
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -561,20 +561,22 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
+         }
+     }
+ 
+-    // Load Client Key
+-    // `key_loaded` is only read by the Linux TPM/PKCS#11 and macOS Keychain
+-    // fallbacks below; keep it cfg-gated so Windows has no dead variable.
+-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+-    let mut key_loaded = false;
+-    if let Some(ref key_path) = config.key_path {
+-        if key_path.exists() {
+-            builder
+-                .set_private_key_file(key_path, SslFiletype::PEM)
+-                .with_context(|| format!("Failed to load client private key from {:?}", key_path))?;
+-            tracing::info!("Loaded client private key from {:?}", key_path);
+-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+-            {
+-                key_loaded = true;
++    // Load Client Key. On macOS a successfully loaded Keychain identity is a
++    // complete cert+key pair; overwriting its key with a PEM file (which may
++    // belong to a newer renewal) would pair the old Keychain leaf with a new
++    // private key and break the handshake. Keep the previously computed
++    // `key_loaded` flag instead of shadowing it.
++    if !key_loaded {
++        if let Some(ref key_path) = config.key_path {
++            if key_path.exists() {
++                builder
++                    .set_private_key_file(key_path, SslFiletype::PEM)
++                    .with_context(|| format!("Failed to load client private key from {:?}", key_path))?;
++                tracing::info!("Loaded client private key from {:?}", key_path);
++                #[cfg(target_os = "linux")]
++                {
++                    key_loaded = true;
++                }
+             }
+         }
+     }
+-- 
+2.55.0.windows.3
+

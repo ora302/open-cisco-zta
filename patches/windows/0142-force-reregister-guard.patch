@@ -1,0 +1,185 @@
+From da92514283a073cc81dc76c1c3dfe69159fdaf20 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 21 Dec 2026 11:24:29 +0800
+Subject: [PATCH] feat(enroll): require --force-reregister when identity state
+ exists
+
+dhaEnrollInit is INSERT-only; repeat enrollment piles up orphan device
+records and causes ACME rejectedIdentifier. Refuse a full enrollment when the
+config dir already holds identity markers, unless the operator opts in with
+--force-reregister. Also print the actual -c dir in the next-step hint and
+unify the non-Windows run hint.
+
+Verified: cargo test --locked (lib 231 passed/1 ignored, bin 20 passed).
+Revert: git revert this commit.
+---
+ docs/cli-reference.md      |  3 +-
+ src/cli.rs                 |  9 ++++++
+ src/commands/enrollment.rs | 63 +++++++++++++++++++++++++++++++++++---
+ src/commands/policy.rs     |  2 +-
+ src/main.rs                |  2 ++
+ 5 files changed, 72 insertions(+), 7 deletions(-)
+
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index 752168b..ab180ed 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -37,6 +37,7 @@ open-cisco-zta enroll [OPTIONS]
+ | `--token <JWT>` | String | *None* | Pass corporate SSO JWT token directly to bypass automated browser login. |
+ | `--os-profile <PROFILE>`<br>*(alias: `--spoof-os`)* | String | `auto` | OS posture profile (`auto`, `linux`, `windows`, `macos`). |
+ | `--allow-root` | Flag | `false` | Allow running enrollment as root/sudo (normally blocked to protect browser cookies and user permissions). |
++| `--force-reregister` | Flag | `false` | Explicitly allow DHA enrollment when the config directory already contains enrollment state. Each DHA `enrollInit` creates a new server-side device record; use only for a genuinely new identity or after cleaning orphan records. |
+ | `-c, --config-dir <PATH>` | Path | `~/.config/open-cisco-zta` | Custom directory to save configuration and certificates. |
+ 
+ #### Examples
+@@ -182,7 +183,7 @@ open-cisco-zta renewal-status [OPTIONS]
+ | Variable | Meaning | Default |
+ | :--- | :--- | :--- |
+ | `ZTA_RENEW_WINDOW_DAYS` | Days before expiry the window opens | `30` |
+-| `ZTA_AUTO_RENEW` | `1` = daemon renews automatically inside the window | off |
++| `ZTA_AUTO_RENEW` | `1` = daemon renews automatically inside the window (PEM identities renew via `client_key.pem`; Windows-store identities use the CNG/TPM key) | off |
+ | `ZTA_AUTO_INSTALL_RENEWED` | `1`/`0` = install the renewed pair into `LocalMachine\MY` | follows `ZTA_AUTO_RENEW` |
+ 
+ The daemon checks expiry every hour (and once at startup). Inside the window, with `ZTA_AUTO_RENEW=1`, it:
+diff --git a/src/cli.rs b/src/cli.rs
+index bea7d5d..a985a05 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -313,6 +313,15 @@ pub(crate) enum Commands {
+                     server-side device record (and the DHA key binding) stable across re-runs."
+         )]
+         new_id: bool,
++
++        #[arg(
++            long,
++            help = "Explicitly allow a new DHA registration even though this config directory \
++                    already contains an enrollment. Each DHA enrollInit creates a new server-side \
++                    device record; only use this for a genuinely new identity or after an \
++                    administrator cleaned the tenant's device records."
++        )]
++        force_reregister: bool,
+     },
+ 
+     #[command(about = "Import enrollment & config from an installed official Cisco Secure Client, reusing its Windows certificate-store (TPM) mTLS identity")]
+diff --git a/src/commands/enrollment.rs b/src/commands/enrollment.rs
+index 682bbb0..2ea74a1 100644
+--- a/src/commands/enrollment.rs
++++ b/src/commands/enrollment.rs
+@@ -109,6 +109,7 @@ pub(crate) async fn cmd_enroll(
+     os_profile: OsProfile,
+     allow_root: bool,
+     new_id: bool,
++    force_reregister: bool,
+ ) -> Result<()> {
+     open_cisco_zta::control::check_enroll_privileges(allow_root)?;
+ 
+@@ -120,6 +121,60 @@ pub(crate) async fn cmd_enroll(
+     use std::process::Command;
+     use uuid::Uuid;
+ 
++    // `dhaEnrollInit` is INSERT-only on the server: every call creates a new
++    // device record, even when the same DHA public key is reused. Repeated
++    // enrollment attempts therefore leave orphan records under one key hash
++    // and make subsequent ACME issuance fail with rejectedIdentifier. Never
++    // start that flow implicitly when this config directory already has an
++    // enrollment; make the operator opt in explicitly after cleaning the
++    // tenant-side records or when intentionally creating a new device.
++    let dir_for_guard = mgr.base_dir();
++    let existing_enrollment = dir_for_guard.join("enrollment.json").exists();
++    let existing_markers = [
++        "enrollment.json",
++        "dr_jwt.txt",
++        "done_jwt.txt",
++        "dpop_key.pem",
++        "dha_dpop_key.pem",
++        "client_cert.pem",
++    ]
++    .iter()
++    .filter(|name| dir_for_guard.join(name).exists())
++    .copied()
++    .collect::<Vec<_>>();
++    if !existing_markers.is_empty() && !force_reregister {
++        let where_ = dir_for_guard.display();
++        let mut msg = format!(
++            "Refusing to run a full enrollment: {} already contains identity state ({}).\n\
++             Each dhaEnrollInit call creates a NEW server-side device record; repeating enroll \
++             can pile up orphan records under one key and cause ACME rejectedIdentifier.\n\
++             Use one of these instead:\n\
++               - existing identity is working: run `open-cisco-zta -c <dir> run`\n\
++               - identity is expired but still valid: use ACME renewal (acme-renew) or keep it as-is\n\
++               - genuinely new device or tenant records were cleaned: add --force-reregister\n\
++               - keep a separate config per identity: pass a different -c/--config-dir",
++            where_,
++            existing_markers.join(", "),
++        );
++        if existing_enrollment {
++            if let Ok(state) = mgr.load_enrollment() {
++                msg.push_str(&format!(
++                    "\nCurrent enrollment: device={} cert_source={}",
++                    state.ztna_device_id,
++                    state.cert_source.as_deref().unwrap_or("pem")
++                ));
++            }
++        }
++        anyhow::bail!(msg);
++    }
++    if force_reregister && !existing_markers.is_empty() {
++        println!(
++            "[!] --force-reregister set: existing identity state in {} will be used for a new DHA \
++             registration. This may create another server-side device record.",
++            dir_for_guard.display()
++        );
++    }
++
+     println!("================================================================================");
+     println!("                     Open Cisco ZTNA Client Enrollment                         ");
+     println!("================================================================================\n");
+@@ -637,11 +692,9 @@ pub(crate) async fn cmd_enroll(
+     println!("Configuration directory: {:?}", mgr.base_dir());
+     println!("You can now run:");
+     #[cfg(target_os = "windows")]
+-    println!("  open-cisco-zta.exe run\n");
+-    #[cfg(target_os = "macos")]
+-    println!("  open-cisco-zta run --proxy-only\n");
+-    #[cfg(all(unix, not(target_os = "macos")))]
+-    println!("  sudo open-cisco-zta run\n");
++    println!("  open-cisco-zta.exe -c {:?} run\n", mgr.base_dir());
++    #[cfg(not(target_os = "windows"))]
++    println!("  open-cisco-zta -c {:?} run\n", mgr.base_dir());
+ 
+     Ok(())
+ }
+diff --git a/src/commands/policy.rs b/src/commands/policy.rs
+index 8df2462..77aac39 100644
+--- a/src/commands/policy.rs
++++ b/src/commands/policy.rs
+@@ -211,5 +211,5 @@ pub(crate) async fn cmd_reenroll(
+     // The identity files were just deleted, so there is nothing to reuse and the
+     // user asked for a fresh enrollment: force a new client_generated_id rather
+     // than depending on what happens to survive on disk.
+-    super::enrollment::cmd_enroll(mgr, token, None, os_profile, allow_root, true).await
++    super::enrollment::cmd_enroll(mgr, token, None, os_profile, allow_root, true, true).await
+ }
+diff --git a/src/main.rs b/src/main.rs
+index b69ce05..28c423f 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -142,6 +142,7 @@ async fn main() -> Result<()> {
+             os_profile,
+             allow_root,
+             new_id,
++            force_reregister,
+         } => {
+             commands::enrollment::cmd_enroll(
+                 &config_mgr,
+@@ -150,6 +151,7 @@ async fn main() -> Result<()> {
+                 os_profile,
+                 allow_root,
+                 new_id,
++                force_reregister,
+             )
+             .await
+         }
+-- 
+2.55.0.windows.3
+

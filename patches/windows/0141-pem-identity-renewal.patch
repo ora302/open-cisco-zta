@@ -1,0 +1,604 @@
+From 0fff1f71be0787568fdabbe4c23a708bab98f8be Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 21 Dec 2026 11:24:21 +0800
+Subject: [PATCH] feat(crypto): renew self-enrolled PEM identities with the
+ certificate key
+
+Generalize the ztna-renew JWT to be signed by an explicit certificate-bound
+signer, shared by the Windows CNG path and a new local client_key.pem path.
+Added PEM x5c/device-id helpers, install_renewed_pem with timestamped backups,
+and PEM-aware enrollment metadata refresh.
+
+Verified: cargo test --locked (lib 231 passed/1 ignored, bin 20 passed).
+Revert: git revert this commit.
+---
+ docs/configuration.md  |   2 +-
+ src/commands/acme.rs   |  84 +++++++++++++++++
+ src/control/enroll.rs  | 202 ++++++++++++++++++++++++++++++-----------
+ src/control/renewal.rs |  75 ++++++++++++++-
+ src/crypto/dpop.rs     |  24 +++++
+ 5 files changed, 332 insertions(+), 55 deletions(-)
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 14ba630..25b0453 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -221,7 +221,7 @@ Key fields:
+ - `config_sync_url`: Cloud URL used for dynamic policy sync via HTTP/1.1 mTLS.
+ - `config_etag`: ETag string received during the last successful policy sync.
+ - `os_profile`: OS posture profile selected during enrollment (`auto`, `linux`, `windows`, `macos`).
+-- `cert_source`: `pem` (default, `client_cert.pem` + `client_key.pem`), `windows-store` (Windows CNG/TPM key used in place), or `remote` (delegate TLS signatures to another host over SSH; see [macos-remote-identity.md](macos-remote-identity.md)).
++- `cert_source`: `pem` (default, `client_cert.pem` + `client_key.pem`; includes self-enrolled ACME identities), `windows-store` (Windows CNG/TPM key used in place), or `remote` (delegate TLS signatures to another host over SSH; see [macos-remote-identity.md](macos-remote-identity.md)).
+ - `cert_thumbprint`: SHA-1 thumbprint of the identity the data plane uses; also the default key selector for `cert_source = "remote"`.
+ - `remote_signer`: `user@host:port` running `signer-serve.ps1`; required when `cert_source = "remote"`.
+ - `remote_signer_script`: helper path on the remote host (default `C:\ProgramData\open-cisco-zta\signer-serve.ps1`).
+diff --git a/src/commands/acme.rs b/src/commands/acme.rs
+index e712988..f4d24ff 100644
+--- a/src/commands/acme.rs
++++ b/src/commands/acme.rs
+@@ -314,6 +314,90 @@ pub(crate) async fn cmd_acme_renew(
+         .map(|p| p.to_path_buf())
+         .unwrap_or_else(|| mgr.base_dir().to_path_buf());
+ 
++    // Self-enrolled PEM identities do not have a CNG key container. Renew with
++    // the local client_key.pem: the CA binds the renewal challenge to the
++    // certificate key, and the challenge JWT is signed by a signer loaded from
++    // that same certificate key. Keep the Windows store/TPM path below for
++    // official identities.
++    let pem_cert_path = mgr.base_dir().join("client_cert.pem");
++    let pem_key_path = mgr.base_dir().join("client_key.pem");
++    let use_pem_identity = leaf_cert_override.is_none()
++        && key_container_override.is_none()
++        && pem_cert_path.exists()
++        && pem_key_path.exists()
++        && mgr
++            .load_enrollment()
++            .map(|e| e.cert_source.as_deref() == Some("pem"))
++            .unwrap_or(false);
++    if use_pem_identity {
++        let cert_pem = fs::read_to_string(&pem_cert_path)
++            .with_context(|| format!("read {}", pem_cert_path.display()))?;
++        let key_pem = fs::read_to_string(&pem_key_path)
++            .with_context(|| format!("read {}", pem_key_path.display()))?;
++        let leaf_der = open_cisco_zta::crypto::cert_pem_to_der(cert_pem.as_bytes())?;
++        let device_id = open_cisco_zta::control::enroll::device_id_from_pem_cert(&cert_pem)?;
++        let x5c = open_cisco_zta::control::enroll::renewal_x5c_from_pem(&cert_pem)?;
++        if x5c.len() < 2 {
++            anyhow::bail!(
++                "{} contains only a leaf certificate; renewal requires the intermediate \
++                 certificate too (append the CA chain to client_cert.pem)",
++                pem_cert_path.display()
++            );
++        }
++        let mut san_map = HashMap::new();
++        let leaf = openssl::x509::X509::from_der(&leaf_der).context("parse client leaf")?;
++        if let Some(sans) = leaf.subject_alt_names() {
++            for name in sans {
++                if let Some(uri) = name.uri() {
++                    if let Some((k, v)) = uri.rsplit_once(':') {
++                        if k.starts_with("urn:") && !v.is_empty() {
++                            san_map.insert(k.to_string(), v.to_string());
++                        }
++                    }
++                }
++            }
++        }
++        if san_map.is_empty() {
++            anyhow::bail!("client_cert.pem has no urn:* SAN URIs");
++        }
++        let enrollment_id = enrollment_id_override
++            .map(str::to_string)
++            .or_else(|| {
++                fs::read_to_string(mgr.base_dir().join("done_jwt.txt"))
++                    .ok()
++                    .and_then(|t| acme_enrollment_id_from_done_jwt(&t))
++            })
++            .unwrap_or_else(|| device_id.clone());
++        let mut acme_dir_url =
++            "https://prod.acme.sse.cisco.com/acme/acme/directory".to_string();
++        if let Ok(e) = mgr.load_enrollment() {
++            if let Some(u) = e.acme_dir_url {
++                acme_dir_url = u;
++            }
++        }
++        // The renewal wrapper signs both the certificate-bound renewal JWT
++        // and the DPoP proof with client_key.pem; no enrollment DPoP key is
++        // involved in this path.
++        let dpop = DpopSigner::from_pem(&key_pem)
++            .context("parse client_key.pem for renewal proof")?;
++        println!("  PEM identity renewal: device={} cert={}", device_id, pem_cert_path.display());
++        let svc = EnrollmentService::new();
++        return svc
++            .issue_certificate_renewal_with_pem(
++                &acme_dir_url,
++                &device_id,
++                &enrollment_id,
++                &san_map,
++                &dpop,
++                &key_pem,
++                &x5c,
++                &out_dir,
++                challenge_type,
++            )
++            .await
++            .context("PEM ACME renewal failed");
++    }
++
+     // --- Leaf certificate + device id -----------------------------------
+     let (leaf_der, device_id, container, provider) = match leaf_cert_override {
+         Some(p) => {
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index 349a86e..95d747d 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -9,6 +9,64 @@ use std::collections::HashMap;
+ use std::fs;
+ use std::path::Path;
+ 
++/// Build the `ztna-renew` JWT with an already-loaded signing key. This is
++/// deliberately shared by the Windows CNG path and the PEM/P256 path: the CA
++/// accepts the proof only when the certificate key itself signs the challenge,
++/// regardless of whether that key lives in TPM/CNG or a local PEM file.
++pub fn build_renewal_jwt_with_signer(
++    token: &str,
++    x5c: &[String],
++    signer: &DpopSigner,
++) -> Result<String> {
++    let header = serde_json::json!({
++        "typ": "JWT",
++        "alg": "ES256",
++        "kid": "2019-01-01",
++        "x5c": x5c
++    });
++    let payload = serde_json::json!({ "token": token });
++
++    let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
++    let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?);
++    let input = format!("{h}.{p}");
++    let sig = signer.sign_jwt_es256(&input)?;
++    Ok(format!("{input}.{sig}"))
++}
++
++/// Build the renewal `x5c` chain from a PEM leaf certificate: leaf first, then
++/// every remaining certificate in the PEM bundle (normally the intermediate).
++/// The official client keeps the chain it received at issuance, and the CA
++/// expects the leaf key to sign the challenge. This helper also works for a
++/// self-enrolled PEM identity that has no CNG key container.
++pub fn renewal_x5c_from_pem(cert_pem: &str) -> Result<Vec<String>> {
++    let certs = openssl::x509::X509::stack_from_pem(cert_pem.as_bytes())
++        .context("parse client certificate PEM bundle")?;
++    if certs.is_empty() {
++        bail!("client certificate PEM contains no CERTIFICATE block");
++    }
++    let mut out = Vec::with_capacity(certs.len());
++    for cert in certs {
++        out.push(URL_SAFE_NO_PAD.encode(cert.to_der()?));
++    }
++    Ok(out)
++}
++
++/// Recover the leaf key's device id from a PEM certificate.
++pub fn device_id_from_pem_cert(cert_pem: &str) -> Result<String> {
++    let leaf = openssl::x509::X509::from_pem(cert_pem.as_bytes())
++        .context("parse client certificate leaf PEM")?;
++    let cn = leaf
++        .subject_name()
++        .entries()
++        .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
++        .and_then(|e| e.data().to_string().ok())
++        .context("client certificate has no subject CN")?;
++    cn.strip_prefix("urn:cisco:sse:ztna:deviceid:")
++        .map(str::to_string)
++        .filter(|s| !s.is_empty())
++        .context("client certificate CN is not urn:cisco:sse:ztna:deviceid:<id>")
++}
++
+ #[derive(Debug, Clone, Deserialize)]
+ pub struct EnrollInitResponse {
+     #[serde(rename = "sso-begin-url")]
+@@ -1220,15 +1278,20 @@ impl EnrollmentService {
+     /// Renewal-mode ACME issuance against an existing (official) enrollment:
+     /// same order flow, but answers the `ztna-renew` challenge with the
+     /// certificate-key-signed renewal JWT (see respond_challenge_renewal).
+-    #[cfg(target_os = "windows")]
+-    pub async fn issue_certificate_renewal(
++    ///
++    /// `signer` is the certificate-bound P-256 key used to build the renewal
++    /// JWT. For the Windows official-store path it is a CNG-backed signer; for
++    /// a self-enrolled PEM identity it is the local `client_key.pem` signer.
++    /// Keeping the parameter explicit avoids silently falling back to a DPoP
++    /// enrollment key, which the CA rejects for renewal.
++    pub async fn issue_certificate_renewal_with_signer(
+         &self,
+         acme_dir_url: &str,
+         device_id: &str,
+         enrollment_id: &str,
+         san_map: &HashMap<String, String>,
+         dpop: &DpopSigner,
+-        key_container: &str,
++        renewal_signer: &DpopSigner,
+         x5c: &[String],
+         output_dir: &Path,
+         challenge_type: &str,
+@@ -1236,10 +1299,9 @@ impl EnrollmentService {
+         let mut san_uris: Vec<String> = san_map.iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
+         san_uris.sort();
+ 
+-        // ---- Experiment line 2: CSR key reuse ----
+-        // ZTA_ACME_CSR_KEY=<pem path>: build the CSR from an existing key
+-        // instead of a fresh random one (tests server check that CSR pubkey
+-        // matches the device's persisted key).
++        // CSR key reuse is retained for A/B experiments. For PEM renewal the
++        // caller can keep the current client key by setting ZTA_ACME_CSR_KEY;
++        // otherwise a fresh P-256 key is generated.
+         let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("ZTA_ACME_CSR_KEY") {
+             let pem = std::fs::read_to_string(&path)?;
+             let csr = AcmeClient::generate_csr_from_key_pem(&san_uris, device_id, &pem)?;
+@@ -1256,11 +1318,6 @@ impl EnrollmentService {
+             acme.set_account_key_pem(&pem)?;
+             println!("  ACME account key: {}", path);
+         }
+-        // ---- Experiment line 1: CNG-backed account key ----
+-        // ZTA_ACME_ACCOUNT_CNG=<container>: sign ACME JWS with a persisted
+-        // hardware key (official-agent parity). Provider defaults to the
+-        // Microsoft Platform Crypto Provider; override with
+-        // ZTA_ACME_ACCOUNT_CNG_PROVIDER.
+         #[cfg(target_os = "windows")]
+         if let Ok(container) = std::env::var("ZTA_ACME_ACCOUNT_CNG") {
+             let provider = std::env::var("ZTA_ACME_ACCOUNT_CNG_PROVIDER")
+@@ -1288,7 +1345,6 @@ impl EnrollmentService {
+             .await
+             .context("Failed to submit ACME order")?;
+ 
+-        // ---- Experiment line 3: list all server-offered challenge types ----
+         if std::env::var("ZTA_ACME_LIST_CHALLENGES").is_ok() {
+             for authz_url in &order.authorizations {
+                 match acme.list_challenge_types(authz_url, &dir.new_nonce).await {
+@@ -1300,22 +1356,12 @@ impl EnrollmentService {
+             }
+         }
+ 
+-        // ---- Experiment line 3: prefer ztna-c-renew when offered ----
+-        // ZTA_ACME_PREFER_C_RENEW=1: if the server offers ztna-c-renew, answer
+-        // that instead of ztna-renew (both use the same renewal JWT path in
+-        // the official HandleChallenge handler).
+         let prefer_c_renew = std::env::var("ZTA_ACME_PREFER_C_RENEW")
+             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+             .unwrap_or(false);
+-        println!("  [ACME 4/5] Answering renewal challenge with renewal JWT...");
++        println!("  [ACME 4/5] Answering renewal challenge with certificate-bound JWT...");
+         let mut answered_renew: Vec<String> = Vec::new();
+         for authz_url in &order.authorizations {
+-            // The normal path always answers `ztna-renew`. `--challenge-type`
+-            // exists solely so a diagnosis run can answer the *other*
+-            // challenge on the same authorization (`ztna-jwt`) with the same
+-            // renewal JWT. If that one is accepted while `ztna-renew` is
+-            // rejected, the refusal belongs to the ztna-renew branch and not
+-            // to the JWT, the certificate, or the identifier.
+             let explicit = !challenge_type.eq_ignore_ascii_case("ztna-renew");
+             let wanted = if explicit {
+                 challenge_type
+@@ -1344,36 +1390,15 @@ impl EnrollmentService {
+             };
+             println!("  answering challenge type: {}", chall.r#type);
+             let token = chall.token.clone().unwrap_or_default();
+-            let renewal_jwt = Self::build_renewal_jwt(&token, x5c, key_container)
+-                .context("Failed to build renewal JWT")?;
++            let renewal_jwt = build_renewal_jwt_with_signer(&token, x5c, renewal_signer)
++                .context("Failed to build renewal JWT with certificate key")?;
+             println!("  renewal JWT: {}...", renewal_jwt.chars().take(60).collect::<String>());
+-            // Opt-in full dump: the truncation above hides the header, and the
+-            // header is exactly what has to be compared against the official
+-            // agent's generateRenewalJwt output when a challenge is refused.
+-            if std::env::var("ZTA_DUMP_RENEWAL_JWT").ok().as_deref() == Some("1") {
+-                let parts: Vec<&str> = renewal_jwt.split('.').collect();
+-                for (label, idx) in [("header", 0usize), ("payload", 1)] {
+-                    if let Some(seg) = parts.get(idx) {
+-                        if let Ok(raw) =
+-                            base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(seg)
+-                        {
+-                            println!("  renewal JWT {label}: {}", String::from_utf8_lossy(&raw));
+-                        }
+-                    }
+-                }
+-                if let Some(sig) = parts.get(2) {
+-                    println!("  renewal JWT signature: {} chars", sig.len());
+-                }
+-            }
+-
+             acme.respond_challenge_renewal(&chall.url, &dir.new_nonce, &renewal_jwt, dpop)
+                 .await
+                 .context("Failed to respond to ztna-renew challenge")?;
+             answered_renew.push(chall.url.clone());
+         }
+ 
+-        // Official alignment: poll the challenge status until "valid" before
+-        // finalizing (RespondToChallengeHandler 0x90c985).
+         println!("  [ACME 4b/5] Polling challenge status until valid (official flow)...");
+         for chall_url in &answered_renew {
+             acme.poll_challenge_valid(chall_url, &dir.new_nonce, 20)
+@@ -1386,7 +1411,6 @@ impl EnrollmentService {
+             .finalize_order(&order.finalize, &dir.new_nonce, &der_csr)
+             .await
+             .context("Failed to finalize ACME order")?;
+-
+         let valid_order = if finalized.status == "valid" && finalized.certificate.is_some() {
+             finalized
+         } else {
+@@ -1394,11 +1418,9 @@ impl EnrollmentService {
+                 .await
+                 .context("Failed waiting for ACME order validation")?
+         };
+-
+         let cert_url = valid_order
+             .certificate
+             .context("ACME order has no certificate URL")?;
+-
+         let cert_chain_pem = acme
+             .download_certificate(&cert_url, &dir.new_nonce)
+             .await
+@@ -1406,7 +1428,6 @@ impl EnrollmentService {
+ 
+         let cert_file = output_dir.join("client_cert_renewed.pem");
+         let key_file = output_dir.join("client_key_renewed.pem");
+-
+         fs::create_dir_all(output_dir)
+             .with_context(|| format!("Failed to create output directory {:?}", output_dir))?;
+         crate::config::write_private(&key_file, priv_key_pem.as_bytes())?;
+@@ -1416,6 +1437,65 @@ impl EnrollmentService {
+         println!("  [+] Renewal challenge accepted — certificate chain downloaded!");
+         Ok(())
+     }
++
++    /// PEM/software certificate renewal for a self-enrolled identity.
++    pub async fn issue_certificate_renewal_with_pem(
++        &self,
++        acme_dir_url: &str,
++        device_id: &str,
++        enrollment_id: &str,
++        san_map: &HashMap<String, String>,
++        _dpop: &DpopSigner,
++        key_pem: &str,
++        x5c: &[String],
++        output_dir: &Path,
++        challenge_type: &str,
++    ) -> Result<()> {
++        let renewal_signer = DpopSigner::from_pem(key_pem)
++            .context("parse client_key.pem for renewal challenge")?;
++        self.issue_certificate_renewal_with_signer(
++            acme_dir_url,
++            device_id,
++            enrollment_id,
++            san_map,
++            &renewal_signer,
++            &renewal_signer,
++            x5c,
++            output_dir,
++            challenge_type,
++        )
++        .await
++    }
++
++    /// Compatibility wrapper for callers that have a CNG key container.
++    #[cfg(target_os = "windows")]
++    pub async fn issue_certificate_renewal(
++        &self,
++        acme_dir_url: &str,
++        device_id: &str,
++        enrollment_id: &str,
++        san_map: &HashMap<String, String>,
++        dpop: &DpopSigner,
++        key_container: &str,
++        x5c: &[String],
++        output_dir: &Path,
++        challenge_type: &str,
++    ) -> Result<()> {
++        let renewal_signer =
++            DpopSigner::from_cng(key_container).context("CNG renewal signer unavailable")?;
++        self.issue_certificate_renewal_with_signer(
++            acme_dir_url,
++            device_id,
++            enrollment_id,
++            san_map,
++            dpop,
++            &renewal_signer,
++            x5c,
++            output_dir,
++            challenge_type,
++        )
++        .await
++    }
+ }
+ 
+ /// Resolves the TPM computer key blobs (the device key Duo enrolled for this
+@@ -1669,12 +1749,32 @@ impl EnrollmentService {
+     ) -> Result<()> {
+         bail!("certificate renewal with the CNG key is only available on Windows")
+     }
++
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn renewal_jwt_uses_certificate_key_es256() {
++        let signer = DpopSigner::new_random();
++        let jwt = build_renewal_jwt_with_signer(
++            "challenge-token",
++            &["leaf-der-base64".to_string()],
++            &signer,
++        )
++        .unwrap();
++        let parts: Vec<&str> = jwt.split('.').collect();
++        assert_eq!(parts.len(), 3);
++        let header: serde_json::Value =
++            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
++        assert_eq!(header["alg"], "ES256");
++        assert_eq!(header["kid"], "2019-01-01");
++        assert_eq!(header["x5c"][0], "leaf-der-base64");
++        assert!(!parts[2].is_empty());
++    }
++
+     /// The non-Windows Duo fallback must persist one software key and produce
+     /// a signature the server can verify over SHA256(SHA256(payload)).
+     #[cfg(not(target_os = "windows"))]
+diff --git a/src/control/renewal.rs b/src/control/renewal.rs
+index cb6844c..f40caa2 100644
+--- a/src/control/renewal.rs
++++ b/src/control/renewal.rs
+@@ -26,7 +26,7 @@
+ //! * Installing is on by default once `ZTA_AUTO_RENEW=1`, and can be disabled
+ //!   with `ZTA_AUTO_INSTALL_RENEWED=0` to keep generating candidates only.
+ 
+-use anyhow::{Context, Result};
++use anyhow::{bail, Context, Result};
+ use std::path::{Path, PathBuf};
+ use std::time::Duration;
+ 
+@@ -438,7 +438,49 @@ async fn renew_once(base_dir: &Path) -> Result<()> {
+     Ok(())
+ }
+ 
++/// Replace the active PEM identity with a renewed pair, keeping the previous
++/// pair as timestamped backups. PEM renewal needs no Windows certificate store.
++fn install_renewed_pem(base_dir: &Path, cert: &Path, key: &Path) -> Result<String> {
++    let cert_bytes = std::fs::read(cert).with_context(|| format!("read {}", cert.display()))?;
++    let key_bytes = std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
++    let der = crate::crypto::cert_pem_to_der(&cert_bytes)?;
++    let leaf = openssl::x509::X509::from_der(&der).context("parse renewed leaf certificate")?;
++    let device_id = leaf
++        .subject_name()
++        .entries()
++        .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
++        .and_then(|e| e.data().to_string().ok())
++        .and_then(|cn| cn.strip_prefix("urn:cisco:sse:ztna:deviceid:").map(str::to_string))
++        .context("renewed PEM leaf has no ZTNA device-id CN")?;
++    if crate::crypto::days_until_expiry(&der)? <= 0 {
++        bail!("renewed PEM certificate is already expired");
++    }
++    let signing_key = openssl::pkey::PKey::private_key_from_pem(&key_bytes)
++        .context("parse renewed PEM private key")?;
++    if !leaf.public_key()?.public_eq(&signing_key) {
++        bail!("renewed PEM certificate and key do not match");
++    }
++    let cert_dst = base_dir.join("client_cert.pem");
++    let key_dst = base_dir.join("client_key.pem");
++    let stamp = now_unix();
++    if cert_dst.exists() {
++        std::fs::copy(&cert_dst, base_dir.join(format!("client_cert.pem.bak-{stamp}")))?;
++    }
++    if key_dst.exists() {
++        std::fs::copy(&key_dst, base_dir.join(format!("client_key.pem.bak-{stamp}")))?;
++    }
++    crate::config::write_private(&key_dst, &key_bytes)?;
++    std::fs::write(&cert_dst, &cert_bytes)?;
++    tracing::info!(
++        "renew-watch: installed renewed PEM identity for device {} ({} days left)",
++        device_id,
++        crate::crypto::days_until_expiry(&der)?
++    );
++    Ok(crate::crypto::sha1_thumbprint_hex(&der))
++}
++
+ /// Imports the renewed pair into the store and returns the new thumbprint.
++/// PEM identities keep the renewed pair as the live client_cert/client_key.
+ fn install_renewed(base_dir: &Path) -> Result<String> {
+     let cert = base_dir.join(RENEWED_CERT);
+     let key = base_dir.join(RENEWED_KEY);
+@@ -450,13 +492,25 @@ fn install_renewed(base_dir: &Path) -> Result<String> {
+             RENEWED_KEY
+         );
+     }
+-    crate::control::cert_install::install_renewed_pair(&cert, &key, base_dir)
++    let is_pem_identity = crate::config::ConfigManager::with_dir(base_dir)
++        .load_enrollment()
++        .map(|e| e.cert_source.as_deref() == Some("pem"))
++        .unwrap_or(false);
++    if is_pem_identity {
++        install_renewed_pem(base_dir, &cert, &key)
++    } else {
++        crate::control::cert_install::install_renewed_pair(&cert, &key, base_dir)
++    }
+ }
+ 
+ /// Official parity for `ZtnaEnrollmentService::UpdateEnrollmentAfterCertRenewal`:
+ /// the enrollment file records the certificate now in force.
+ fn refresh_enrollment_metadata(base_dir: &Path) -> Result<()> {
+     let mgr = crate::config::ConfigManager::with_dir(base_dir);
++    let is_pem_identity = mgr
++        .load_enrollment()
++        .map(|e| e.cert_source.as_deref() == Some("pem"))
++        .unwrap_or(false);
+ 
+     // Re-read the live identity through the same lookup the data plane uses, so
+     // the recorded values are observed rather than assumed.
+@@ -468,13 +522,28 @@ fn refresh_enrollment_metadata(base_dir: &Path) -> Result<()> {
+     let mut not_after: Option<String> = None;
+ 
+     #[cfg(windows)]
+-    {
++    if !is_pem_identity {
+         if let Ok(id) = crate::crypto::schannel_identity::locate_ztna_cng_identity(None) {
+             device_id = Some(id.device_id.clone());
+             thumbprint = Some(crate::crypto::sha1_thumbprint_hex(&id.leaf_der));
+             not_after = crate::crypto::not_after_rfc3339(&id.leaf_der).ok();
+         }
+     }
++    if is_pem_identity {
++        if let Ok(bytes) = std::fs::read(base_dir.join("client_cert.pem")) {
++            if let Ok(der) = crate::crypto::cert_pem_to_der(&bytes) {
++                thumbprint = Some(crate::crypto::sha1_thumbprint_hex(&der));
++                not_after = crate::crypto::not_after_rfc3339(&der).ok();
++                device_id = crate::crypto::inspect_certificate(&base_dir.join("client_cert.pem"))
++                    .ok()
++                    .and_then(|i| {
++                        i.san_entries
++                            .iter()
++                            .find_map(|s| s.strip_prefix("urn:cisco:sse:ztna:deviceid:").map(str::to_string))
++                    });
++            }
++        }
++    }
+     #[cfg(target_os = "macos")]
+     {
+         // Same lookup order as the TLS layer and `current_identity`: the
+diff --git a/src/crypto/dpop.rs b/src/crypto/dpop.rs
+index 46f1bba..fceaddd 100644
+--- a/src/crypto/dpop.rs
++++ b/src/crypto/dpop.rs
+@@ -80,6 +80,30 @@ pub struct DpopSigner {
+ }
+ 
+ impl DpopSigner {
++    /// Sign an arbitrary JWT-like signing input with this P-256 signer and
++    /// return the JOSE ES256 (raw r||s) signature as base64url. Used for the
++    /// certificate-bound `ztna-renew` JWT, which is not a DPoP proof but is
++    /// signed by the same client identity key.
++    pub fn sign_jwt_es256(&self, signing_input: &str) -> Result<String> {
++        let raw_sig: Vec<u8> = match &self.backend {
++            DpopBackend::Local(signing_key) => {
++                let signature: Signature = signing_key.sign(signing_input.as_bytes());
++                signature.to_bytes().to_vec()
++            }
++            #[cfg(windows)]
++            DpopBackend::Cng(ext) => {
++                let digest = Sha256::digest(signing_input.as_bytes());
++                crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov(
++                    &ext.key_name,
++                    &digest,
++                    &ext.provider,
++                )
++                .context("CNG JWT signature failed")?
++            }
++        };
++        Ok(URL_SAFE_NO_PAD.encode(raw_sig))
++    }
++
+     pub fn new_random() -> Self {
+         let mut rng = rand::thread_rng();
+         let signing_key = SigningKey::random(&mut rng);
+-- 
+2.55.0.windows.3
+
