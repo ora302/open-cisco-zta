@@ -168,9 +168,9 @@ certutil -store -v My <指纹>   # 期望 "密钥容器=942bacd4…" + "通过�
 
 r1 起有两层自动机制：
 
-- **auto-reauth**（`src/control/auto_reauth.rs`，默认开，`ZTA_AUTO_REAUTH=0` 关闭）：数据面收到 407 后自己去重、退避（5/10/20/30 分钟），并用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把 `open-cisco-zta.exe reauth --timeout 300` 投递到已登录用户会话执行。服务本身在 session 0 没有桌面，所以浏览器这一步必须在用户会话里跑；持久化 profile 里的 IdP 会话通常能让它静默完成，需要 MFA 时会在用户桌面弹出登录页。
+- **auto-reauth**（`src/control/auto_reauth.rs`，默认开，`ZTA_AUTO_REAUTH=0` 关闭）：数据面收到 407 后自己去重、退避（5/10/20/30 分钟），并用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把 `open-cisco-zta.exe reauth --timeout 900` 投递到已登录用户会话执行。服务本身在 session 0 没有桌面，所以浏览器这一步必须在用户会话里跑；持久化 profile 里的 IdP 会话通常能让它静默完成，需要 MFA 时会在用户桌面弹出登录页（给足 15 分钟人工操作，超时后按退避继续弹窗，不再一次性停摆）。
 - **hold + replay**（`src/dataplane/mux.rs`，`ZTA_REPLAY_HOLD_SECS` 控制挂起时长，默认 90s）：收到 407 时不再立即把用户的 CONNECT 打断，而是把这次请求挂住，等 auto-reauth 换到新 token 后**用新 token 自动重放同一请求**——成功后用户根本感知不到发生过 407。仅当 `ZTA_AUTO_REAUTH` 开启、且还有重试预算时生效；挂起超时或无交互会话才如实报错。`ZTA_REPLAY_HOLD_SECS=0` 回到旧的"立即失败"行为。每次重试的请求头都从当前 token 重建，所以重放一定带的是刷新后的 `Proxy-Authorization`。
-- **session-age refresh**（提前量默认 5 分钟，`ZTA_REAUTH_MARGIN_MINS` 改分钟数）：成功认证后读取新 token 的 `data.time-of-authn`，在 `time-of-authn + 24h - 提前量` 的时刻排一次静默 reauth。
+- **session-age refresh**（提前量默认 60 分钟，`ZTA_REAUTH_MARGIN_MINS` 改分钟数）：成功认证后读取新 token 的 `data.time-of-authn`，在 `time-of-authn + 24h - 提前量` 的时刻排一次静默 reauth，提前 1 小时弹出浏览器以便人工完成 Duo 登录。
 
   **不要再按 `exp` 排。** 早先的实现读 `exp`，这是一个实测过的错误：Cisco 下发的 `exp` 约在一年后，而代理会话在 `time-of-authn` 之后 **24 小时**就失效。现场对照 —— 最后一次成功 `21:09:41`，首次 407 `21:15:11`，`time-of-authn` 是前一天 `21:14:03`，相差 24 小时零 1 分；而此时 `exp` 仍指向 365 天后。按 `exp` 排的结果是：定时器睡到一年后，会话在 24 小时处静默死亡，直到有请求真正需要代理才暴露。`exp` 只在 token 没有 `time-of-authn` 时作为回退。
 
