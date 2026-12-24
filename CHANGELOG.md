@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.7] - 2026-12-24
+
+自 `0.2.6` 以来的稳定版，覆盖 25 个提交：数据面改为纯 socket 代理，macOS 原生注册与设备标识对齐官方客户端，并补齐身份续期与注册防护。
+
+### Added
+
+- 数据面改为纯 loopback socket 代理，同时接受 SOCKS5 与 HTTP CONNECT，移除 TUN 与系统路由；Fake-IP 地址反查回企业 FQDN，并加入握手超时与头部大小上限。
+- macOS 发布 tarball、LaunchAgent 模板（`launchd/com.open-cisco-zta.agent.plist`）和基于 CDP 的浏览器 SSO 重认证；网络接口变化改由 `scutil --nwi` 监测。
+- 自注册 PEM 身份可用证书密钥签发续期 JWT，CNG 与 PEM 双路径共用；安装续期身份时带时间戳备份并刷新 enrollment 元数据。
+
+### Changed
+
+- macOS Acidex 载荷改用官方 `5.1.20.333` 客户端词汇（`client.platform=mac-arm` 或 `mac-intel`、`os.name=Mac OS X`、`os.arch=arm64`、`os.platform=darwin`、`client.version=5.1.20.7023`、OS 版本统一为 `major.minor.patch`），主机名改用 POSIX `gethostname()`；`client_generated_id` 与 `client.global_udid` 改为 `uppercase_hex(SHA1(IOPlatformUUID))`，`system.udid` 保留原始硬件 UUID。默认 `--os-profile macos`，`--os-profile windows` 仅作诊断伪装。
+- 低层实验性子命令（`dev-reg`、`dha-init`、`acme` 等）从 `--help` 隐藏，仍可按名调用；文档新增 "Experimental / debug subcommands" 小节。
+- DPoP 签名器改用 `DpopBackend` 枚举区分本地密钥与 Windows CNG 外部签名，消除 CNG 路径的占位密钥。
+
+### Fixed
+
+- `certMatchPolicy` DN 规则与 `trusted_cert_pins` 现覆盖 OpenSSL/PEM 与 ConfigSync 等全部 TLS 后端，不再只作用于 rustls 路径。
+- 已有身份状态时重新注册必须显式加 `--force-reregister`，避免重复生成孤儿设备记录引发 `ACME rejectedIdentifier`；下一步提示改为打印实际 `-c` 目录。
+- macOS Keychain 身份在 PEM 续期后同步更新，且加载 Keychain 身份时不再用 PEM 私钥覆盖，避免叶证书与私钥错配。
+- 会话保活轮换 CONNECT 目标并加入可达回退；只记录真正完成的 enrollment；ACME 问题码可正常报出且不再打印响应体。
+
+### Verification
+
+`cargo test --locked`：lib 233 passed / 1 ignored，bin 21 passed。补丁系列回放结果见下。
+
+---
+
 ## [0.2.6] — 2026-12-15
 
 只有测试改动，没有产品代码变更，二进制行为与 `0.2.5` 一致。

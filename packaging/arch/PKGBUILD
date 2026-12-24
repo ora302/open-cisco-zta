@@ -1,6 +1,6 @@
 # Maintainer: LittleCrabby
 pkgname=open-cisco-zta
-pkgver=0.2.6
+pkgver=0.2.7
 pkgrel=1
 pkgdesc="High-performance alternative client for Cisco Secure Access ZTNA"
 arch=('x86_64')
