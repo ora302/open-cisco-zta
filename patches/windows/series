@@ -144,3 +144,4 @@
 0145-release-0.2.7.patch
 0146-changelog-replay-verification.patch
 0147-acme-base64-problem-body.patch
+0148-human-paced-sso-reauth.patch
