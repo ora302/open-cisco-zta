@@ -135,7 +135,7 @@ The client registers its hardware identity with Cisco Umbrella:
    The `Dpop` proof embeds `elb_ath` (hash of `sso_jwt`), `dr_ath` (hash of `dr_jwt`), and `body_hash`.
 6. A completed enrollment returns `DHA_ENROLL_DONE_JWT`, which contains the authoritative ACME identity URIs and serves as the bearer token for the ACME challenge.
 7. If the response is `dha-enroll-init-jwt`, the device still needs Duo's `registration/complete`. `enroll` accepts the init JWT and runs the staged flow automatically: Duo registration (TPM computer key on Windows, a persisted software P-256 key elsewhere), `dhaEnrollDone`, then ACME.
-   - The tenant's DHA service may reject an OS profile outright with `HTTP 400 unsupported OS` before any of this. On macOS, spoofing `AcidexPayload` fields does not change that verdict; enroll with `--os-profile windows` and let the software key complete Duo registration.
+   - The tenant's DHA service may reject an OS profile outright with `HTTP 400 unsupported OS` before any of this. On macOS the native profile must send the exact official vocabulary recovered from `ZtnaClientInfoRetriever` / `OsInfoRetriever` (`client.platform=mac-arm` or `mac-intel`, `client.version=5.1.20.7023`, `os.name=Mac OS X`, `os.platform=darwin`, `os.arch=arm64`); the earlier `macOS` / `aarch64` / `mac-aarch64` spelling was rejected. Use `--os-profile macos` (the default on a Mac). `--os-profile windows` remains a diagnostic spoof only and is not the supported native macOS path.
 
 ---
 

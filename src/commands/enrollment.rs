@@ -69,8 +69,8 @@ pub(crate) async fn cmd_devreg(mgr: &ConfigManager, reuse_id: bool) -> Result<()
         println!("  client_generated_id : {id} (reused from dr_jwt)");
         id
     } else {
-        let id = uuid::Uuid::new_v4().to_string();
-        println!("  client_generated_id : {id} (fresh)");
+        let id = fresh_client_generated_id();
+        println!("  client_generated_id : {id} (fresh{})", fresh_id_origin());
         id
     };
 
@@ -348,8 +348,11 @@ pub(crate) async fn cmd_enroll(
             }
             // First run on this host: there is no prior identity to reuse.
             None => {
-                let id = Uuid::new_v4().to_string();
-                println!("  client_generated_id : {id} (fresh, no dr_jwt.txt)");
+                let id = fresh_client_generated_id();
+                println!(
+                    "  client_generated_id : {id} (fresh{}, no dr_jwt.txt)",
+                    fresh_id_origin()
+                );
                 id
             }
         }
@@ -751,6 +754,29 @@ fn recorded_client_generated_id(mgr: &ConfigManager) -> Option<String> {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(String::from)
+}
+
+fn fresh_client_generated_id() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(uuid) = open_cisco_zta::plugins::acidex::macos_platform_uuid() {
+            // Official macOS parity: AnyConnectDeviceID::GetDeviceUniqueIDHash
+            // hashes the UTF-8 IOPlatformUUID (hyphens kept) with SHA-1 and
+            // prints uppercase hex (40 chars), not a UUID v4.
+            return open_cisco_zta::plugins::acidex::macos_device_id_from_uuid(&uuid);
+        }
+    }
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn fresh_id_origin() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        if open_cisco_zta::plugins::acidex::macos_platform_uuid().is_some() {
+            return ", SHA1(IOPlatformUUID)";
+        }
+    }
+    ""
 }
 
 /// Which local keypair a claim is supposed to name.
@@ -1477,6 +1503,18 @@ mod tests {
     use open_cisco_zta::crypto::dpop::DpopSigner;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn macos_device_id_matches_official_sha1_uppercase_hex() {
+        // AnyConnectDeviceID::GetDeviceUniqueIDHash: SHA-1 over the raw
+        // IOPlatformUUID string (hyphens included), uppercase hex, 40 chars.
+        assert_eq!(
+            open_cisco_zta::plugins::acidex::macos_device_id_from_uuid(
+                "7B2C9F4A-1D3E-5A6B-8C7D-9E0F1A2B3C4D"
+            ),
+            "178979CD88D60E90604B91EA29EC4E331200CB15"
+        );
+    }
 
     /// The behaviour this whole change exists for: a second `dha-init` must
     /// present the same public key, because the server derives the device ids

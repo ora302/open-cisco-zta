@@ -88,6 +88,24 @@ fn read_sys_file(path: &str) -> Option<String> {
 }
 
 fn detect_hostname() -> String {
+    // The official macOS SystemInfoRetriever starts with `gethostname()`
+    // (Boost.Asio host_name) and only falls back to sysctl kern.hostname.
+    // `scutil --get ComputerName` is the user-visible Bonjour name and can be
+    // "Alice's MacBook Pro"; sending that instead of the POSIX host name makes
+    // the endpoint record differ from the official client.
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe {
+            libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+        };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if end > 0 {
+                return String::from_utf8_lossy(&buf[..end]).to_string();
+            }
+        }
+    }
     if let Ok(h) = std::env::var("HOSTNAME") {
         if !h.is_empty() {
             return h;
@@ -101,15 +119,6 @@ fn detect_hostname() -> String {
     #[cfg(target_os = "linux")]
     {
         if let Some(h) = read_sys_file("/etc/hostname") {
-            return h;
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(h) = command_output("scutil", &["--get", "ComputerName"]) {
-            return h;
-        }
-        if let Some(h) = command_output("hostname", &[]) {
             return h;
         }
     }
@@ -454,7 +463,10 @@ fn plausible(s: &str) -> bool {
 fn detect_macos_arch() -> &'static str {
     #[cfg(target_arch = "aarch64")]
     {
-        "aarch64"
+        // Official OsInfoRetriever::identifyArch returns "arm64" on Apple
+        // Silicon. "aarch64" is the ELF/LLVM name and is not accepted by the
+        // DHA OS matcher.
+        "arm64"
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -466,14 +478,50 @@ fn detect_macos_arch() -> &'static str {
     }
 }
 
+fn macos_client_platform() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Official ZtnaClientInfoRetriever platform value (OS type 5).
+        "mac-arm"
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Official ZtnaClientInfoRetriever platform value (OS type 4).
+        "mac-intel"
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        "mac-arm"
+    }
+}
+
+/// Normalize `sw_vers -productVersion` to the major.minor.patch form emitted
+/// by Foundation's `NSProcessInfo.operatingSystemVersion` (the source used by
+/// the official macOS agent). For example `26.0` becomes `26.0.0`.
+fn normalize_macos_version(raw: &str) -> String {
+    let mut parts = raw
+        .trim()
+        .split('.')
+        .map(|p| {
+            p.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+        .filter(|p| !p.is_empty());
+    let major = parts.next().unwrap_or_else(|| "14".to_string());
+    let minor = parts.next().unwrap_or_else(|| "0".to_string());
+    let patch = parts.next().unwrap_or_else(|| "0".to_string());
+    format!("{major}.{minor}.{patch}")
+}
+
 fn detect_macos_version() -> String {
     #[cfg(target_os = "macos")]
     {
         if let Some(v) = command_output("sw_vers", &["-productVersion"]) {
-            return v;
+            return normalize_macos_version(&v);
         }
     }
-    "14.0".to_string()
+    normalize_macos_version("14.0")
 }
 
 fn detect_macos_model() -> String {
@@ -500,6 +548,38 @@ fn detect_ioreg_value(key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The Mac's hardware UUID (`IOPlatformUUID`). The official macOS client uses
+/// this exact string, including hyphens, as the input to the device identifier
+/// it registers (`uppercase_hex(SHA1(IOPlatformUUID))`). Exposing the raw
+/// lookup lets enrollment reproduce that identifier instead of minting a
+/// random UUID and registering the same Mac as a second device.
+pub fn macos_platform_uuid() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        detect_ioreg_value("IOPlatformUUID")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Official AnyConnectDeviceID algorithm: SHA-1 over the UTF-8
+/// `IOPlatformUUID` bytes (hyphens retained), rendered as 40 uppercase hex
+/// characters. The same value is used for `client_generated_id` and the
+/// Acidex `client.global_udid` field.
+pub fn macos_device_id_from_uuid(uuid: &str) -> String {
+    let digest = openssl::sha::sha1(uuid.as_bytes());
+    let mut out = String::with_capacity(40);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02X}");
+    }
+    out
 }
 
 fn detect_macos_serial() -> String {
@@ -654,19 +734,23 @@ impl AcidexPayload {
             }
             OsProfile::MacOS => {
                 let udid = detect_macos_udid(&udid);
-                let global_udid = udid.replace('-', "").to_uppercase();
+                // Official ZtnaClientInfoRetriever fills client.global_udid
+                // from AnyConnectDeviceID::GetDeviceUniqueIDHash: SHA-1 of
+                // IOPlatformUUID, uppercase hex (40 chars). Do not confuse it
+                // with system.udid below, which is the raw hardware UUID.
+                let global_udid = macos_device_id_from_uuid(&udid);
                 // Diagnostic overrides used to match the tenant's OS allow-list
                 // without a browser round-trip; unset in normal operation.
                 let arch = std::env::var("ZTA_OS_ARCH")
                     .unwrap_or_else(|_| detect_macos_arch().to_string());
                 let os_name =
-                    std::env::var("ZTA_OS_NAME").unwrap_or_else(|_| "macOS".to_string());
+                    std::env::var("ZTA_OS_NAME").unwrap_or_else(|_| "Mac OS X".to_string());
                 let os_version = std::env::var("ZTA_OS_VERSION")
                     .unwrap_or_else(|_| detect_macos_version());
                 let os_platform =
-                    std::env::var("ZTA_OS_PLATFORM").unwrap_or_else(|_| "mac".to_string());
+                    std::env::var("ZTA_OS_PLATFORM").unwrap_or_else(|_| "darwin".to_string());
                 let client_platform = std::env::var("ZTA_CLIENT_PLATFORM")
-                    .unwrap_or_else(|_| format!("mac-{arch}"));
+                    .unwrap_or_else(|_| macos_client_platform().to_string());
                 Self {
                     status: OriginStatus {
                         origin_type_name: "ztna_client".to_string(),
@@ -674,7 +758,10 @@ impl AcidexPayload {
                     acidex: AcidexDetail {
                         client: ClientDetail {
                             name: "Zero Trust Access".to_string(),
-                            version: "5.1.17.5300".to_string(),
+                            // Version carried by the official 5.1.20.333 mac
+                            // package's ZTA agent (csc_zta_agent builds
+                            // 5.1.20.7023). DHA can enforce a minimum version.
+                            version: "5.1.20.7023".to_string(),
                             platform: client_platform,
                             global_udid,
                         },
@@ -783,15 +870,49 @@ mod tests {
     #[test]
     fn test_macos_profile_payload() {
         let payload = AcidexPayload::with_profile(OsProfile::MacOS);
-        assert_eq!(payload.acidex.client.platform, format!("mac-{}", detect_macos_arch()));
-        assert_eq!(payload.acidex.os.name, "macOS");
-        assert_eq!(payload.acidex.os.platform, "mac");
+        // Values recovered from the official csc_zta_agent 5.1.20.333
+        // (arm64 slice): ZtnaClientInfoRetriever / Ztna... / OsInfoRetriever.
+        assert_eq!(payload.acidex.client.platform, macos_client_platform());
+        assert_eq!(payload.acidex.client.name, "Zero Trust Access");
+        assert_eq!(payload.acidex.client.version, "5.1.20.7023");
+        assert_eq!(payload.acidex.os.name, "Mac OS X");
+        assert_eq!(payload.acidex.os.platform, "darwin");
         assert_eq!(payload.acidex.os.arch, detect_macos_arch());
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(payload.acidex.os.arch, "arm64");
+            assert_eq!(payload.acidex.client.platform, "mac-arm");
+        }
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(payload.acidex.os.arch, "x86_64");
+            assert_eq!(payload.acidex.client.platform, "mac-intel");
+        }
         assert_eq!(payload.acidex.system.hardware_vendor, "Apple Inc.");
         assert!(!payload.acidex.system.udid.is_empty());
         assert_eq!(
             payload.acidex.client.global_udid,
-            payload.acidex.system.udid.replace('-', "").to_uppercase()
+            macos_device_id_from_uuid(&payload.acidex.system.udid)
+        );
+        assert_eq!(payload.acidex.client.global_udid.len(), 40);
+        assert!(payload
+            .acidex
+            .client
+            .global_udid
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+    }
+
+    #[test]
+    fn macos_version_matches_nsprocessinfo_format() {
+        assert_eq!(normalize_macos_version("15.6.1"), "15.6.1");
+        assert_eq!(normalize_macos_version("26.0\n"), "26.0.0");
+        assert_eq!(normalize_macos_version("15"), "15.0.0");
+    }
+
+    #[test]
+    fn macos_device_id_is_official_sha1_vector() {
+        assert_eq!(
+            macos_device_id_from_uuid("7B2C9F4A-1D3E-5A6B-8C7D-9E0F1A2B3C4D"),
+            "178979CD88D60E90604B91EA29EC4E331200CB15"
         );
     }
 
@@ -876,4 +997,3 @@ mod tests {
         );
     }
 }
-

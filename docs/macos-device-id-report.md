@@ -104,9 +104,9 @@ dha/DhaPostureClientFactory.cpp
 
 ## 对我们的意义
 
-1. **macOS 上做不到「姿态达标」是平台能力边界**，不是我们的实现缺陷。官方自己也做不到，因为它同样没有本机检查器可上报。租户若给 macOS 下发了 Windows 专属的检查项，服务端在 `DHARegistration` 判定失败即返回 `unsupported OS`，客户端侧无解。
+1. **2026-12-24 修订：此前把 `unsupported OS` 归为“租户平台能力边界、客户端无解”的结论已撤回。** 官方 macOS 客户端在同一租户可以注册成功；对比 arm64 二进制里的 `ZtnaClientInfoRetriever`、`OsInfoRetriever`、`Acidex` 序列化函数后确认，Rust 版本此前发的是混合了 Linux/Windows 拼写的载荷：`client.platform=mac-aarch64`、`os.name=macOS`、`os.arch=aarch64`、`os.platform=mac`、`client.version=5.1.17.5300`、`client.global_udid` 未经 SHA-1。官方值分别是 `mac-arm`（Intel 为 `mac-intel`）、`Mac OS X`、`arm64`、`darwin`、`5.1.20.7023`、`SHA1(IOPlatformUUID)` 大写 hex。2026-12-13 的字段矩阵虽然尝试过若干词，但没有按官方整组精确值一起发送，不能据此推出“服务端不读这些字段”。
 
-   2026-12-13 用 `dha-init --os-profile macos` 做过一轮字段矩阵：`os.name`（`macOS` / `Mac OS X` / `Mac OS X 15.6.1` / `macOS 15.6.1` / `Macintosh`）、`os.version`（15.6.1 / 15.0 / 14.6.1 / 26.0）、`os.arch`（aarch64 / arm64 / x86_64）、`os.platform`（mac / macOS / darwin）、`client.platform`（mac-* / macOS / darwin / Mac OS X）——**全部 HTTP 400 `unsupported OS`**。因此这项裁决不读这些可构造字段，换字段无效。可行路径是改用 Windows profile（DHA 接受 init），再用软件 P-256 key 完成 Duo 注册，见 `dha-staged-enrollment.md`。
+   官方 macOS 仍没有本地 FileVault/防火墙姿态检查器；租户若下发 Windows 专属检查项，可能确实无法满足。但“官方 Mac 注册成功而 Rust 客户端 `unsupported OS`”这一现象首先由上述载荷字段错配解释。`--os-profile windows` 的旧 workaround 会伪造 Windows 硬件并破坏后续设备身份一致性，不应再作为 macOS 默认路径。
 2. **设备标识必须复刻 SHA-1(IOPlatformUUID) 这个算法**，否则同一台机器在不同实现下会被登记成两个设备。这条对我们在 macOS 上做身份对齐是硬约束。
 3. **`client_generated_id` 由客户端生成**，所以「换实现 = 换设备 id」是必然的，除非刻意复用同一条哈希链。Windows 侧遇到的 `done_jwt` 与 `enrollment.json` 生成代不匹配（见 `posture-400-identity-generation.md`），在 macOS 上会是同一个问题的另一种表现。
 
@@ -171,3 +171,33 @@ client_generated_id = uppercase_hex( SHA1( IOPlatformUUID_UTF8 ) )
 - 姿态上报体的 `network` / `user` 两个子对象字段未展开（本次只追设备标识）。
 - `te_machine_id` 的取值来源未追（它不是 IOKit 属性，可能是 ThousandEyes 组件的自有标识）。
 - 上述结论来自静态分析，未在真机 macOS 上抓包比对。编码部分有三个独立证据（编码循环、表内容、跨函数交叉验证），可信度最高；`client_generated_id` 是否原样透传、有无二次包装，需要抓一次真实注册请求才能最终确认。
+
+## 实现状态（2026-12-24）
+
+`commands/enrollment.rs` 的首次注册/`dev-reg` 新设备路径已按本报告实现：
+
+```
+IOPlatformUUID (ioreg -rd1 -c IOPlatformExpertDevice)
+  -> SHA1(UTF-8 bytes, hyphens kept)
+  -> uppercase hex, 40 chars
+  -> client_generated_id
+```
+
+Windows/Linux 仍使用随机 UUID v4。macOS 的 `AcidexPayload` 中，`system.udid`
+保持原始 `IOPlatformUUID`（带连字符），`client.global_udid` 使用上述 SHA-1 大写
+结果；二者是不同字段，不能互相代替。`ZtnaClientInfoRetriever` 还给出官方 Acidex
+常量的其余差异：
+
+| 字段 | 官方 macOS arm64 值 | Rust 旧值 |
+|---|---|---|
+| `client.name` | `Zero Trust Access` | 相同 |
+| `client.version` | `5.1.20.7023` | `5.1.17.5300` |
+| `client.platform` | `mac-arm`（Intel 为 `mac-intel`） | `mac-aarch64` |
+| `os.name` | `Mac OS X` | `macOS` |
+| `os.version` | `NSProcessInfo.operatingSystemVersion` 的 `major.minor.patch` | `sw_vers` 原串，可能少 patch |
+| `os.arch` | `arm64` | `aarch64` |
+| `os.platform` | `darwin` | `mac` |
+
+这些值已按反编译结果修正到 `plugins/acidex.rs`。旧值很可能是 DHA 将 Rust 客户端
+判为 unsupported OS 的直接原因：平台白名单按官方常量做精确字符串匹配，而不是
+接受任意合法的 OS 描述。真机注册请求的抓包对照仍待完成。
