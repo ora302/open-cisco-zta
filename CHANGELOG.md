@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Verification
 
-`cargo test --locked`：lib 233 passed / 1 ignored，bin 21 passed。补丁系列回放结果见下。
+`cargo test --locked`：lib 233 passed / 1 ignored，bin 21 passed。`./patches/windows/replay.sh v0.2.4`：applied 144 / failed: [] / tree: identical (118 files)。
 
 ---
 
