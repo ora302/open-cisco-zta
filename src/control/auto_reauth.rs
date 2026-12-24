@@ -8,27 +8,28 @@
 //! daemon is a per-user LaunchAgent already inside the login session, and on
 //! Linux `--proxy-only` runs in the invoking user's session, so the child is
 //! spawned directly. Either way the existing `reauth` subcommand drives the
-//! persistent Chromium profile, which normally completes the IdP flow without
-//! any interaction.
+//! persistent Chromium profile: when the IdP/Duo session is still valid it
+//! completes without any interaction, and when Duo asks for a fresh approval it
+//! leaves the browser open long enough for a human to click once.
 //!
 //! Everything upstream of the hand-off is a plain state machine so the
 //! de-duplication and backoff rules are unit-tested without a browser:
 //!
 //! * one attempt per 407 burst (`BASE_INTERVAL`), never parallel;
 //! * failures back off 5m → 10m → 20m → 30m and keep retrying on their own,
-//!   because the pending demand survives a failed attempt;
-//! * after every success a refresh is scheduled from the token's own `exp`
-//!   claim (minus a small margin), so renewal tracks the real lifetime rather
-//!   than a fixed wall-clock timer;
+//!   because the pending demand survives a failed attempt -- a missed Duo
+//!   approval must never park the client indefinitely;
+//! * after every success a refresh is scheduled from the session clock
+//!   (`time-of-authn` + 24 h, falling back to `exp`) minus a lead margin, so
+//!   renewal lands before the cliff rather than on it;
 //! * the data plane holds the `407`ed request for a bounded time and replays it
 //!   with the refreshed token (`ZTA_REPLAY_HOLD_SECS`), so a renewal is
 //!   invisible to the user instead of surfacing as a failed connection;
 //! * `ZTA_AUTO_REAUTH=0` restores the old manual-only behaviour.
-//!   `ZTA_REAUTH_MARGIN_MINS` tunes how long before `exp` to refresh; a token
-//!   with no readable `exp` leaves refresh purely reactive.
+//!   `ZTA_REAUTH_MARGIN_MINS` tunes how long before the session end to refresh;
+//!   a token with no readable clock leaves refresh purely reactive.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Spacing between two successful attempts, and the floor between attempts.
@@ -37,24 +38,18 @@ const BASE_INTERVAL: Duration = Duration::from_secs(60);
 const BACKOFF_START: Duration = Duration::from_secs(5 * 60);
 /// Retry ceiling.
 const BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
-/// `reauth --timeout` handed to the child (seconds).
-const CHILD_TIMEOUT_SECS: u64 = 300;
+/// `reauth --timeout` handed to the child (seconds). Duo approvals are human
+/// paced, so 15 minutes gives a real user time to notice the browser window
+/// and finish the login before the child exits.
+const CHILD_TIMEOUT_SECS: u64 = 900;
 /// How long the supervisor waits for the child before giving up on it.
 const CHILD_WAIT: Duration = Duration::from_secs(CHILD_TIMEOUT_SECS + 120);
 /// How long an idle supervisor sleeps when there is no pending demand.
 const IDLE_POLL: Duration = Duration::from_secs(3600);
-/// Default lead time before `exp` to trigger a refresh.
-const EXPIRY_MARGIN_DEFAULT: Duration = Duration::from_secs(5 * 60);
-
-/// Browser legs a single 407 flow may spend before it must stop and wait for a
-/// human. Matches the official client's "reauth not allowed" rule: one attempt
-/// per flow. A second attempt after a successful exchange cannot succeed,
-/// because the exchange succeeded and the proxy still said no.
-const MAX_ATTEMPTS_PER_FLOW: u32 = 1;
-
-/// Written when a flow gives up, so the state outlives the process and is
-/// visible without reading the log. Removed by any successful re-auth.
-pub(crate) const EXHAUSTED_MARKER: &str = "proxy_reauth_gave_up.txt";
+/// Default lead time before the 24 h session end to trigger a refresh.
+/// An hour covers the common "away from the keyboard" gap so a Duo approval
+/// can be completed before the session actually expires.
+const EXPIRY_MARGIN_DEFAULT: Duration = Duration::from_secs(60 * 60);
 
 fn notify() -> &'static tokio::sync::Notify {
     static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
@@ -78,10 +73,6 @@ pub(crate) struct ReauthGate {
     failures: u32,
     next_allowed: Option<Instant>,
     next_proactive: Option<Instant>,
-    /// Attempts made since the last 407 burst started. Reset by `on_success`;
-    /// **not** reset by `note_demand`, so a fresh 407 arriving while a flow is
-    /// already in progress cannot buy the flow another attempt.
-    attempts_this_flow: u32,
 }
 
 impl ReauthGate {
@@ -130,7 +121,6 @@ impl ReauthGate {
             self.next_proactive = None;
         }
         self.demand = true;
-        self.attempts_this_flow = self.attempts_this_flow.saturating_add(1);
         proactive
     }
 
@@ -139,7 +129,6 @@ impl ReauthGate {
     pub(crate) fn on_success(&mut self, now: Instant) {
         self.demand = false;
         self.failures = 0;
-        self.attempts_this_flow = 0;
         self.next_allowed = Some(now + BASE_INTERVAL);
     }
 
@@ -165,87 +154,12 @@ impl ReauthGate {
     pub(crate) fn failures(&self) -> u32 {
         self.failures
     }
-
-    /// Attempts spent on the current flow.
-    pub(crate) fn attempts_this_flow(&self) -> u32 {
-        self.attempts_this_flow
-    }
-
-    /// True when this flow has used up its attempts and must not start another
-    /// browser leg on its own.
-    ///
-    /// The official client enforces exactly this via the log line `browser
-    /// authentication already done for this flow, reauth not allowed`. The
-    /// guard matters because a 407 that survives a successful exchange means
-    /// the *server* is refusing the session -- re-running SSO cannot fix that,
-    /// it only burns a browser window per retry. Backoff alone is not enough:
-    /// it bounds the rate but still retries forever.
-    pub(crate) fn exhausted(&self) -> bool {
-        self.attempts_this_flow >= MAX_ATTEMPTS_PER_FLOW
-    }
 }
 
-/// Set once the current flow has announced its give-up, so the message appears
-/// exactly once instead of every `IDLE_POLL` cycle.
-static ANNOUNCED: OnceLock<Mutex<bool>> = OnceLock::new();
-
-fn announcement() -> &'static Mutex<bool> {
-    ANNOUNCED.get_or_init(|| Mutex::new(false))
-}
-
-/// Re-arm the announcement for the next flow.
-fn reset_announcement() {
-    if let Ok(mut guard) = announcement().lock() {
-        *guard = false;
-    }
-}
-
-/// Announce that this flow has spent its attempt, and write the fact where a
-/// human will find it.
-///
-/// Called at most once per flow: the supervisor sleeps `IDLE_POLL` after this,
-/// so a naive `error!` would both repeat hourly and bury the first occurrence.
-/// The marker file is what makes the state visible without a running log
-/// reader -- `status` and the operator both have somewhere to look.
-fn announce_exhausted(base_dir: &Path, attempts: u32) {
-    let Ok(mut guard) = announcement().lock() else { return };
-    if *guard {
-        return;
-    }
-    *guard = true;
-    drop(guard);
-
-    tracing::error!(
-        "auto re-auth gave up for this flow after {attempts} attempt(s): the proxy keeps \
-         rejecting freshly exchanged tokens, so a browser login cannot fix it. This needs \
-         a human: check this device's session in the Cisco console, then run \
-         `open-cisco-zta auth` by hand to force a new SSO round-trip."
-    );
-    let marker = base_dir.join(EXHAUSTED_MARKER);
-    let body = format!(
-        "auto re-auth gave up after {attempts} attempt(s) at unix {}\n\
-         A browser login cannot fix this: the token endpoint issues a fresh token and the\n\
-         proxy still answers 407. Check the device's session in the Cisco console, then\n\
-         run `open-cisco-zta auth` by hand to force a new SSO round-trip.\n",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    );
-    let _ = std::fs::write(&marker, body);
-}
-
-/// Clear the give-up marker after a verified success, and re-arm the one-shot
-/// announcement so a *future* flow can report again. Without the re-arm the
-/// process would stay silent for its whole lifetime after the first give-up.
-fn clear_exhausted(base_dir: &Path) {
-    let _ = std::fs::remove_file(base_dir.join(EXHAUSTED_MARKER));
-    reset_announcement();
-}
-
-/// Lead time before `exp` at which to trigger a refresh, from
-/// `ZTA_REAUTH_MARGIN_MINS`. Unparseable values fall back to 5 minutes.
-fn expiry_margin() -> Duration {    match std::env::var("ZTA_REAUTH_MARGIN_MINS") {
+/// Lead time before the session end at which to trigger a refresh, from
+/// `ZTA_REAUTH_MARGIN_MINS`. Unparseable values fall back to 60 minutes.
+fn expiry_margin() -> Duration {
+    match std::env::var("ZTA_REAUTH_MARGIN_MINS") {
         Ok(v) => match v.trim().parse::<u64>() {
             Ok(mins) => Duration::from_secs(mins.saturating_mul(60)),
             Err(_) => EXPIRY_MARGIN_DEFAULT,
@@ -393,25 +307,6 @@ pub fn spawn(
                 _ = notify().notified() => gate.note_demand(),
                 _ = tokio::time::sleep(wait) => {}
             }
-            // One browser leg per flow. A 407 that survives a *successful*
-            // exchange means the server is refusing the session, and running
-            // SSO again cannot change that -- it only spends a browser window
-            // and a user's patience every backoff interval. Park the gate
-            // instead, so the caller fails fast with a clear error and a human
-            // has to look. `note_demand` cannot un-park it; only a successful
-            // attempt (`on_success`) resets the counter, and none can run.
-            //
-            // Checked before `ready()` on purpose: once the flow is spent,
-            // `next_allowed` still holds the backoff deadline, so `ready()`
-            // would stay false and this branch would not be reached until that
-            // deadline passed. Announcing the give-up immediately is the whole
-            // point -- an operator needs to know the client has stopped
-            // trying, not learn it fifteen minutes later.
-            if gate.exhausted() {
-                announce_exhausted(&base_dir, gate.attempts_this_flow());
-                tokio::time::sleep(IDLE_POLL).await;
-                continue;
-            }
             if !gate.ready(Instant::now()) {
                 continue;
             }
@@ -456,7 +351,6 @@ pub fn spawn(
                     }
                     // The child wrote a fresh token; re-arm from the session clock.
                     gate.on_success(Instant::now());
-                    clear_exhausted(&base_dir);
                     match scheduled_delay(&base_dir, margin) {
                         Some(delay) => {
                             gate.schedule_proactive(Instant::now(), delay);
@@ -1061,100 +955,33 @@ mod tests {
         assert!(gate.ready(now + BACKOFF_START));
     }
 
-    /// The official client's rule, from the log line `browser authentication
-    /// already done for this flow, reauth not allowed`: one browser leg per
-    /// flow. A second leg after a successful exchange cannot change the
-    /// server's answer, so allowing it only burns a login window per backoff.
+    /// A missed Duo approval must not park the client forever. Repeated
+    /// failures keep the demand, back off to the cap, and become ready again
+    /// so another browser window is offered on every backoff tick.
     #[test]
-    fn a_flow_gets_exactly_one_attempt() {
-        let now = at(0);
-        let mut gate = ReauthGate::default();
-        assert!(!gate.exhausted(), "a fresh gate must allow an attempt");
-        assert_eq!(gate.attempts_this_flow(), 0);
-
-        gate.note_demand();
-        gate.begin_attempt(now);
-        gate.on_failure(now);
-        assert_eq!(gate.attempts_this_flow(), 1);
-        assert!(gate.exhausted(), "the flow must be spent after one attempt");
-    }
-
-    /// A second 407 arriving while the flow is already in progress must not buy
-    /// it another attempt -- that is the whole point of the guard. Requests
-    /// keep failing while the supervisor works, so this happens constantly.
-    #[test]
-    fn fresh_demand_cannot_revive_an_exhausted_flow() {
+    fn repeated_failures_keep_retrying_instead_of_giving_up() {
         let now = at(0);
         let mut gate = ReauthGate::default();
         gate.note_demand();
-        gate.begin_attempt(now);
-        gate.on_failure(now);
-
-        for _ in 0..5 {
+        for expected in [BACKOFF_START, BACKOFF_START * 2, BACKOFF_START * 4, BACKOFF_CAP, BACKOFF_CAP] {
+            assert!(!gate.begin_attempt(now));
+            gate.on_failure(now);
+            assert_eq!(gate.wait(now), expected);
             gate.note_demand();
+            assert!(!gate.ready(now), "must not hammer the browser without backoff");
+            assert!(gate.ready(now + expected), "must retry after backoff");
         }
-        assert_eq!(gate.attempts_this_flow(), 1);
-        assert!(gate.exhausted(), "repeated demand must not reset the counter");
+        assert_eq!(gate.failures(), 5);
     }
 
-    /// Only a real success reopens the gate. `on_success` is called once the
-    /// probe confirms the proxy accepts the token, so a later expiry is a
-    /// genuinely new flow and deserves its own attempt.
+    /// The child timeout and refresh lead time are tuned for a human-paced
+    /// Duo approval: at least 10 minutes to click, at least an hour of lead
+    /// time before the 24 h session cliff.
     #[test]
-    fn success_resets_the_flow_for_the_next_expiry() {
-        let now = at(0);
-        let mut gate = ReauthGate::default();
-        gate.note_demand();
-        gate.begin_attempt(now);
-        gate.on_success(now);
-        assert_eq!(gate.attempts_this_flow(), 0);
-        assert!(!gate.exhausted(), "a new flow must be allowed an attempt");
-    }
-
-    /// A proactive refresh counts against the same budget: it is still a
-    /// browser leg, and the flow it belongs to is still the same flow.
-    #[test]
-    fn a_proactive_attempt_also_spends_the_budget() {
-        let now = at(0);
-        let mut gate = ReauthGate::default();
-        gate.schedule_proactive(now, Duration::ZERO);
-        assert!(gate.begin_attempt(now), "should be reported as proactive");
-        assert_eq!(gate.attempts_this_flow(), 1);
-        assert!(gate.exhausted());
-    }
-
-    /// Giving up must leave a trace on disk: the log scrolls, the operator is
-    /// not tailing it, and "the client stopped trying" is the one fact that
-    /// decides whether to keep waiting or to intervene by hand.
-    #[test]
-    fn giving_up_writes_a_marker_once_and_success_clears_it() {
-        let dir = std::env::temp_dir().join(format!("zta-exhausted-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let marker = dir.join(EXHAUSTED_MARKER);
-        let _ = std::fs::remove_file(&marker);
-        reset_announcement();
-
-        announce_exhausted(&dir, 1);
-        let first = std::fs::read_to_string(&marker).expect("marker written");
-        assert!(first.contains("gave up after 1 attempt"), "got: {first}");
-        assert!(first.contains("cannot fix this"), "must say a login will not help");
-
-        // A second call in the same flow must not rewrite it: the supervisor
-        // re-enters this branch every IDLE_POLL for as long as the flow is dead.
-        std::fs::remove_file(&marker).unwrap();
-        announce_exhausted(&dir, 1);
-        assert!(!marker.exists(), "the announcement must be one-shot per flow");
-
-        // A verified success clears both the marker and the one-shot flag, so
-        // the next genuine give-up is still reported. Note the marker is absent
-        // here (the previous line proved the second call was suppressed), so
-        // only the flag needs clearing before the next flow can speak.
-        clear_exhausted(&dir);
-        announce_exhausted(&dir, 1);
-        assert!(
-            marker.exists(),
-            "a later flow must be able to report again after a success"
-        );
-        let _ = std::fs::remove_file(&marker);
+    fn human_pacing_defaults_cannot_regress() {
+        assert!(CHILD_TIMEOUT_SECS >= 600);
+        assert!(CHILD_WAIT > Duration::from_secs(CHILD_TIMEOUT_SECS));
+        assert!(EXPIRY_MARGIN_DEFAULT >= Duration::from_secs(60 * 60));
+        assert!(EXPIRY_MARGIN_DEFAULT < SESSION_LIFETIME);
     }
 }

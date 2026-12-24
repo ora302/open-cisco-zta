@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use open_cisco_zta::config::ConfigManager;
 use open_cisco_zta::dataplane::proxy_auth;
 use std::path::PathBuf;
@@ -249,13 +249,10 @@ pub(crate) async fn cmd_reauth(
         println!("Complete the login in that window; the cookie is captured automatically.");
         let mut session = match cdp::BrowserSession::launch(&url) {
             Ok(session) => session,
-            Err(e) => {
-                eprintln!(
-                    "WARN: could not open a browser for automatic capture ({e:#}); \
-                     falling back to manual paste."
-                );
-                return cmd_auth(mgr, None).await;
-            }
+            Err(e) => bail!(
+                "could not open a browser for automatic capture ({e:#}); \
+                 no interactive stdin is available when reauth is launched by the service"
+            ),
         };
         // The profile is persistent and `AUTHCODE_SSO_JWT` is a session
         // cookie, so the previous re-auth's code is still sitting there. Read
@@ -290,16 +287,19 @@ pub(crate) async fn cmd_reauth(
                 );
                 return Ok(());
             }
-            Ok(None) => eprintln!(
-                "WARN: timed out after {timeout}s waiting for {}; falling back to manual paste.",
-                cdp::DEFAULT_COOKIE
+            Ok(None) => bail!(
+                "timed out after {timeout}s waiting for {}; \
+                 no interactive stdin is available when reauth is launched by the service; \
+                 browser profile kept at {}",
+                cdp::DEFAULT_COOKIE,
+                profile.display()
             ),
-            Err(e) => {
-                eprintln!("WARN: browser capture failed ({e:#}); falling back to manual paste.")
-            }
+            Err(e) => bail!(
+                "browser capture failed ({e:#}); \
+                 no interactive stdin is available when reauth is launched by the service; \
+                 browser profile kept at {}",
+                profile.display()
+            ),
         }
-        tracing::debug!("browser profile kept at {}", profile.display());
     }
-
-    cmd_auth(mgr, None).await
 }
