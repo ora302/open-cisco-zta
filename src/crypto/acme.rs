@@ -22,8 +22,23 @@ use uuid::Uuid;
 /// `ZTA_ACME_DUMP_BODY` restores the raw text for on-host debugging; it is
 /// deliberately opt-in so the default path stays clean.
 fn acme_response_error(stage: &str, status: reqwest::StatusCode, text: &str) -> anyhow::Error {
-    let code = serde_json::from_str::<serde_json::Value>(text)
+    let problem = serde_json::from_str::<serde_json::Value>(text)
         .ok()
+        .or_else(|| {
+            // The challenge endpoint base64-wraps its problem document; the other
+            // endpoints send plain JSON.
+            const DECODERS: [&base64::engine::general_purpose::GeneralPurpose; 4] = [
+                &base64::engine::general_purpose::URL_SAFE,
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                &base64::engine::general_purpose::STANDARD,
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+            ];
+            DECODERS
+                .iter()
+                .filter_map(|engine| engine.decode(text.trim()).ok())
+                .find_map(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        });
+    let code = problem
         .and_then(|body| {
             body.get("type")
                 .or_else(|| body.get("error")?.get("type"))
@@ -898,6 +913,20 @@ mod tests {
             );
             assert!(report.contains(expected), "unexpected error: {report}");
         }
+    }
+
+    /// Cisco's challenge endpoint base64-wraps the problem document; without
+    /// decoding it the report degraded to `unclassified response`.
+    #[test]
+    fn acme_response_error_decodes_base64_problem_body() {
+        let body = base64::engine::general_purpose::STANDARD.encode(
+            r#"{"type":"urn:ietf:params:acme:error:rejectedIdentifier","detail":"private-fixture"}"#,
+        );
+        let error =
+            acme_response_error("challenge response", reqwest::StatusCode::BAD_REQUEST, &body);
+        let report = format!("{error:#}");
+        assert!(report.contains("rejectedIdentifier"), "problem lost: {report}");
+        assert!(!report.contains("private-fixture"), "body leaked: {report}");
     }
 
     /// `cert_url` used to be echoed with the body. It is a CA-issued `Location`
