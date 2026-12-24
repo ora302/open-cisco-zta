@@ -1,0 +1,25 @@
+From e03107d19074e16d070d4d37b92fcf08a861f2ff Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Thu, 24 Dec 2026 09:51:13 +0800
+Subject: [PATCH] docs: record patch replay verification in 0.2.7 changelog
+
+---
+ CHANGELOG.md | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 7f85d28..e78fae4 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
+ 
+ ### Verification
+ 
+-`cargo test --locked`：lib 233 passed / 1 ignored，bin 21 passed。补丁系列回放结果见下。
++`cargo test --locked`：lib 233 passed / 1 ignored，bin 21 passed。`./patches/windows/replay.sh v0.2.4`：applied 144 / failed: [] / tree: identical (118 files)。
+ 
+ ---
+ 
+-- 
+2.55.0.windows.3
+

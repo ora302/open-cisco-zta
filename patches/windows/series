@@ -142,3 +142,4 @@
 0143-macos-acidex-payload-device-id.patch
 0144-macos-keychain-renewal-consistency.patch
 0145-release-0.2.7.patch
+0146-changelog-replay-verification.patch
