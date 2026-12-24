@@ -1,0 +1,69 @@
+From a0b95242622882977546000b67bf706cb633db88 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Thu, 24 Dec 2026 17:20:52 +0700
+Subject: [PATCH] fix(acme): decode base64 problem bodies before classifying
+ errors
+
+The challenge endpoint base64-wraps its application/problem+json response, so acme_response_error parsed no `type` and reported "unclassified response" instead of e.g. rejectedIdentifier. Decode with the same four base64 engines as the block-alert parser, and cover it with a test.
+
+Verified: cargo test --locked (lib 224 passed, bin 21 passed).
+Revert: git revert this commit.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/crypto/acme.rs | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/crypto/acme.rs b/src/crypto/acme.rs
+index f00c8ac..f25afc6 100644
+--- a/src/crypto/acme.rs
++++ b/src/crypto/acme.rs
+@@ -22,8 +22,23 @@ use uuid::Uuid;
+ /// `ZTA_ACME_DUMP_BODY` restores the raw text for on-host debugging; it is
+ /// deliberately opt-in so the default path stays clean.
+ fn acme_response_error(stage: &str, status: reqwest::StatusCode, text: &str) -> anyhow::Error {
+-    let code = serde_json::from_str::<serde_json::Value>(text)
++    let problem = serde_json::from_str::<serde_json::Value>(text)
+         .ok()
++        .or_else(|| {
++            // The challenge endpoint base64-wraps its problem document; the other
++            // endpoints send plain JSON.
++            const DECODERS: [&base64::engine::general_purpose::GeneralPurpose; 4] = [
++                &base64::engine::general_purpose::URL_SAFE,
++                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
++                &base64::engine::general_purpose::STANDARD,
++                &base64::engine::general_purpose::STANDARD_NO_PAD,
++            ];
++            DECODERS
++                .iter()
++                .filter_map(|engine| engine.decode(text.trim()).ok())
++                .find_map(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
++        });
++    let code = problem
+         .and_then(|body| {
+             body.get("type")
+                 .or_else(|| body.get("error")?.get("type"))
+@@ -900,6 +915,20 @@ mod tests {
+         }
+     }
+ 
++    /// Cisco's challenge endpoint base64-wraps the problem document; without
++    /// decoding it the report degraded to `unclassified response`.
++    #[test]
++    fn acme_response_error_decodes_base64_problem_body() {
++        let body = base64::engine::general_purpose::STANDARD.encode(
++            r#"{"type":"urn:ietf:params:acme:error:rejectedIdentifier","detail":"private-fixture"}"#,
++        );
++        let error =
++            acme_response_error("challenge response", reqwest::StatusCode::BAD_REQUEST, &body);
++        let report = format!("{error:#}");
++        assert!(report.contains("rejectedIdentifier"), "problem lost: {report}");
++        assert!(!report.contains("private-fixture"), "body leaked: {report}");
++    }
++
+     /// `cert_url` used to be echoed with the body. It is a CA-issued `Location`
+     /// and carries the account/order path, so it is as sensitive as the body.
+     #[test]
+-- 
+2.39.5 (Apple Git-154)
+
