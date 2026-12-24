@@ -471,6 +471,19 @@ fn install_renewed_pem(base_dir: &Path, cert: &Path, key: &Path) -> Result<Strin
     }
     crate::config::write_private(&key_dst, &key_bytes)?;
     std::fs::write(&cert_dst, &cert_bytes)?;
+    // On macOS the TLS layer prefers the login-Keychain copy. Renewing only
+    // the PEM files would leave the live handshake on the old certificate (and
+    // renewal-status would keep reporting the old expiry). Seal the renewed
+    // pair into the same Keychain item that enrollment created.
+    #[cfg(target_os = "macos")]
+    if crate::crypto::keychain::enabled() {
+        let cert_pem = std::str::from_utf8(&cert_bytes)
+            .context("renewed certificate PEM is not UTF-8")?;
+        let key_pem = std::str::from_utf8(&key_bytes)
+            .context("renewed private key PEM is not UTF-8")?;
+        crate::crypto::keychain::store(cert_pem, key_pem)
+            .context("update macOS Keychain after PEM renewal")?;
+    }
     tracing::info!(
         "renew-watch: installed renewed PEM identity for device {} ({} days left)",
         device_id,

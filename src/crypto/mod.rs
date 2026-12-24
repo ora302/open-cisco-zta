@@ -561,20 +561,22 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
         }
     }
 
-    // Load Client Key
-    // `key_loaded` is only read by the Linux TPM/PKCS#11 and macOS Keychain
-    // fallbacks below; keep it cfg-gated so Windows has no dead variable.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut key_loaded = false;
-    if let Some(ref key_path) = config.key_path {
-        if key_path.exists() {
-            builder
-                .set_private_key_file(key_path, SslFiletype::PEM)
-                .with_context(|| format!("Failed to load client private key from {:?}", key_path))?;
-            tracing::info!("Loaded client private key from {:?}", key_path);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                key_loaded = true;
+    // Load Client Key. On macOS a successfully loaded Keychain identity is a
+    // complete cert+key pair; overwriting its key with a PEM file (which may
+    // belong to a newer renewal) would pair the old Keychain leaf with a new
+    // private key and break the handshake. Keep the previously computed
+    // `key_loaded` flag instead of shadowing it.
+    if !key_loaded {
+        if let Some(ref key_path) = config.key_path {
+            if key_path.exists() {
+                builder
+                    .set_private_key_file(key_path, SslFiletype::PEM)
+                    .with_context(|| format!("Failed to load client private key from {:?}", key_path))?;
+                tracing::info!("Loaded client private key from {:?}", key_path);
+                #[cfg(target_os = "linux")]
+                {
+                    key_loaded = true;
+                }
             }
         }
     }
